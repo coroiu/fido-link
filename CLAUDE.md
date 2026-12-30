@@ -21,7 +21,7 @@ Work is done by a small team of specialized agents plus one main-thread persona.
 | **Vision partner** | Vera | `vision-session` **skill** (main thread) | Long-term product direction & priorities. Talks to Andreas directly. Run via `Skill(vision-session)` — never a subagent. |
 | **Task manager / gatekeeper** | Tao | `task-manager` agent (read-only) | Audits the beads board: status hygiene, dependency correctness, orphans, stale work. Reports; does not mutate the board. |
 | **Architect** | Ada | `architect` agent | System design + architectural sustainability / anti-quick-fix guardian. |
-| **Implementer(s)** | created by Daphne | `{tech}-supervisor` agents | Write the code in a worktree. None yet — `discovery` creates them once the stack exists. |
+| **Implementer** | Ruby | `rust-supervisor` agent | All firmware code, in a worktree. |
 | **Tester** | Tess | `tester` agent | Run modes + proving changes work via builds, tests, and evidence. |
 | **Discovery** | Daphne | `discovery` agent | Detects the tech stack and creates/injects supervisors. |
 | Support | scout / detective / scribe / code-reviewer / merge-supervisor | agents | Search / bug investigation / docs / code review / merge conflicts. |
