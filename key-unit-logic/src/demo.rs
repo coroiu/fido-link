@@ -50,12 +50,10 @@ impl Demo {
     /// Status screen, then each scene in turn, then the status screen again.
     pub fn next(&mut self, now: Duration) {
         let scene = match self.current {
-            None => Some(Scene::Searching),
-            Some((Scene::Searching, _)) => Some(Scene::Relaying),
-            Some((Scene::Relaying, _)) => Some(Scene::Touch),
-            Some((Scene::Touch, _)) => Some(Scene::Done),
-            Some((Scene::Done, _)) => None,
-        };
+            None => Scene::ALL.first(),
+            Some((current, _)) => Scene::ALL.iter().skip_while(|&&s| s != current).nth(1),
+        }
+        .copied();
         self.current = scene.map(|scene| (scene, now));
     }
 
@@ -116,7 +114,7 @@ mod tests {
     fn cycles_through_the_scenes_and_back() {
         let mut demo = Demo::default();
         assert_eq!(demo.frame(Supply::Ready, ms(0)), None);
-        for scene in [Scene::Searching, Scene::Relaying, Scene::Touch, Scene::Done] {
+        for scene in Scene::ALL {
             demo.next(ms(1000));
             assert_eq!(demo.frame(Supply::Ready, ms(1000)), Some((scene, 0)));
         }

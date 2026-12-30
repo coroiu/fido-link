@@ -1,5 +1,5 @@
-//! ST7796 screen. Either the status screen (landscape, fixed text lines) or the
-//! pixel art (portrait). Both redraw only what has changed.
+//! ST7796 screen, portrait. Either the status screen (text) or the pixel art.
+//! Both redraw only what has changed.
 
 use std::error::Error;
 
@@ -15,30 +15,25 @@ use esp_idf_svc::hal::spi::config::{Config, DriverConfig};
 use esp_idf_svc::hal::spi::{SpiDeviceDriver, SpiDriver, SPI2};
 use esp_idf_svc::hal::units::Hertz;
 use key_unit_logic::scene::{Frame, Ink, Scene, HEIGHT, SCALE};
+use key_unit_logic::status::{Status, COLUMNS, ROWS};
 use mipidsi::interface::SpiInterface;
 use mipidsi::models::ST7796;
-use mipidsi::options::{ColorInversion, ColorOrder, Orientation, Rotation};
+use mipidsi::options::{ColorInversion, ColorOrder, Orientation};
 use mipidsi::Builder;
 
-const COLUMNS: usize = 47;
 const LINE_HEIGHT: i32 = 20;
-/// 222 pixel high screen.
-const ROWS: usize = 11;
-const DEVICE_FIRST_ROW: usize = 5;
 
-/// Matches TFT_eSPI rotation 1 (MADCTL: MV only).
-const LANDSCAPE: Orientation = Orientation::new().rotate(Rotation::Deg90).flip_vertical();
 /// Matches TFT_eSPI rotation 0 (MADCTL: MX only).
 const PORTRAIT: Orientation = Orientation::new().flip_horizontal();
 
 #[derive(Clone, Copy)]
 pub enum Line {
-    Title = 0,
-    Boot = 1,
-    Wifi = 2,
-    Battery = 3,
-    Power = 4,
-    Detail = 10,
+    Title,
+    Boot,
+    Wifi,
+    Battery,
+    Power,
+    Detail,
 }
 
 type Panel = mipidsi::Display<
@@ -49,8 +44,11 @@ type Panel = mipidsi::Display<
 
 pub struct Screen {
     panel: Panel,
-    /// The status text. On the panel unless the pixel art is showing.
-    lines: [String; ROWS],
+    status: Status,
+    /// The status rows on the panel, unless the pixel art is showing.
+    shown: [String; ROWS],
+    /// `shown` may be behind `status`.
+    stale: bool,
     art: bool,
     /// The pixel art on the panel, if `art` and `drawn_valid`.
     drawn: Frame,
@@ -87,7 +85,7 @@ impl Screen {
             .display_offset(49, 0)
             .color_order(ColorOrder::Bgr)
             .invert_colors(ColorInversion::Inverted)
-            .orientation(LANDSCAPE)
+            .orientation(PORTRAIT)
             .init(&mut Ets)
             .map_err(|e| format!("display init: {e:?}"))?;
         panel
@@ -100,7 +98,9 @@ impl Screen {
 
         Ok(Self {
             panel,
-            lines: Default::default(),
+            status: Status::default(),
+            shown: Default::default(),
+            stale: false,
             art: false,
             drawn: Frame::new(),
             drawn_valid: false,
@@ -110,13 +110,26 @@ impl Screen {
     }
 
     pub fn set(&mut self, line: Line, text: &str) {
-        self.row(line as usize, text);
+        let field = match line {
+            Line::Title => &mut self.status.title,
+            Line::Boot => &mut self.status.boot,
+            Line::Wifi => &mut self.status.wifi,
+            Line::Battery => &mut self.status.battery,
+            Line::Power => &mut self.status.power,
+            Line::Detail => &mut self.status.detail,
+        };
+        if field != text {
+            text.clone_into(field);
+            self.stale = true;
+            self.draw_status();
+        }
     }
 
     pub fn set_device(&mut self, lines: &[String]) {
-        let rows = DEVICE_FIRST_ROW..Line::Detail as usize;
-        for (i, row) in rows.enumerate() {
-            self.row(row, lines.get(i).map_or("", String::as_str));
+        if self.status.device != lines {
+            self.status.device = lines.to_vec();
+            self.stale = true;
+            self.draw_status();
         }
     }
 
@@ -128,10 +141,6 @@ impl Screen {
     /// meanwhile is kept for [`Screen::show_status`].
     pub fn show_scene(&mut self, scene: Scene, tick: u32) {
         if !self.art {
-            if let Err(e) = self.panel.set_orientation(PORTRAIT) {
-                log::warn!("display: {e:?}");
-                return;
-            }
             self.art = true;
             self.drawn_valid = false;
         }
@@ -143,24 +152,19 @@ impl Screen {
         }
     }
 
-    /// Puts the status screen back. Does nothing if it is already showing, so
-    /// it can be called on every pass to retry after an error.
+    /// Puts the status screen back and finishes any row that failed to draw,
+    /// so call it on every pass to retry after an error.
     pub fn show_status(&mut self) {
-        if !self.art {
-            return;
+        if self.art {
+            if let Err(e) = self.panel.clear(Rgb565::BLACK) {
+                log::warn!("display: {e:?}");
+                return;
+            }
+            self.art = false;
+            self.shown = Default::default();
+            self.stale = true;
         }
-        let restored = self
-            .panel
-            .set_orientation(LANDSCAPE)
-            .and_then(|()| self.panel.clear(Rgb565::BLACK));
-        if let Err(e) = restored {
-            log::warn!("display: {e:?}");
-            return;
-        }
-        self.art = false;
-        for (row, text) in std::mem::take(&mut self.lines).into_iter().enumerate() {
-            self.row(row, &text);
-        }
+        self.draw_status();
     }
 
     /// Sends the changes between `drawn` and `next` to the panel.
@@ -180,14 +184,10 @@ impl Screen {
         Ok(())
     }
 
-    fn row(&mut self, row: usize, text: &str) {
-        // Padded, so that drawing overwrites the previous text.
-        let text = format!("{text:<COLUMNS$.COLUMNS$}");
-        if self.lines[row] == text {
-            return;
-        }
-        if self.art {
-            self.lines[row] = text;
+    /// Draws the status rows that differ from those on the panel. Does nothing
+    /// while the pixel art is showing.
+    fn draw_status(&mut self) {
+        if self.art || !self.stale {
             return;
         }
         let style = MonoTextStyleBuilder::new()
@@ -195,10 +195,21 @@ impl Screen {
             .text_color(Rgb565::WHITE)
             .background_color(Rgb565::BLACK)
             .build();
-        let origin = Point::new(4, row as i32 * LINE_HEIGHT);
-        match Text::with_baseline(&text, origin, style, Baseline::Top).draw(&mut self.panel) {
-            Ok(_) => self.lines[row] = text,
-            Err(e) => log::warn!("display: {e:?}"),
+        self.stale = false;
+        for (row, (text, shown)) in (0..).zip(self.status.rows().into_iter().zip(&mut self.shown)) {
+            if *shown == text {
+                continue;
+            }
+            // Padded, so that drawing overwrites the previous text.
+            let padded = format!("{text:<COLUMNS$}");
+            let origin = Point::new(4, row * LINE_HEIGHT);
+            match Text::with_baseline(&padded, origin, style, Baseline::Top).draw(&mut self.panel) {
+                Ok(_) => *shown = text,
+                Err(e) => {
+                    log::warn!("display: {e:?}");
+                    self.stale = true;
+                }
+            }
         }
     }
 }

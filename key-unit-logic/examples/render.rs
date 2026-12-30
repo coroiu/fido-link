@@ -9,13 +9,21 @@ use std::path::{Path, PathBuf};
 use key_unit_logic::scene::{Frame, Scene, HEIGHT, SCALE, WIDTH};
 
 /// Scene, tick and file name.
-const SHOTS: [(Scene, u32, &str); 5] = [
-    (Scene::Searching, 12, "1-searching"),
-    (Scene::Relaying, 16, "2-request"),
-    (Scene::Relaying, 52, "3-reply"),
-    (Scene::Touch, 0, "4-touch"),
-    (Scene::Done, 6, "5-done"),
+const SHOTS: [(Scene, u32, &str); 11] = [
+    (Scene::Searching, 12, "01-searching"),
+    (Scene::Idle, 12, "02-idle"),
+    (Scene::Relaying, 16, "03-request"),
+    (Scene::Relaying, 52, "04-reply"),
+    (Scene::Touch, 0, "05-touch"),
+    (Scene::Done, 6, "06-done"),
+    (Scene::Confirm, 0, "07-confirm"),
+    (Scene::Dongle, 0, "08-dongle"),
+    (Scene::Swapping, 12, "09-swapping"),
+    (Scene::Paired, 6, "10-paired"),
+    (Scene::PairingFailed, 0, "11-failed"),
 ];
+/// Screens per row of the overview.
+const COLUMNS: usize = 6;
 /// Space between the screens of the overview.
 const GAP: usize = 24;
 const PANEL_WIDTH: usize = WIDTH * SCALE;
@@ -27,8 +35,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         .map_or_else(|| PathBuf::from("target/screens"), PathBuf::from);
     fs::create_dir_all(&directory)?;
 
-    let sheet_width = SHOTS.len() * (PANEL_WIDTH + GAP) + GAP;
-    let sheet_height = PANEL_HEIGHT + 2 * GAP;
+    let sheet_width = COLUMNS * (PANEL_WIDTH + GAP) + GAP;
+    let sheet_height = SHOTS.len().div_ceil(COLUMNS) * (PANEL_HEIGHT + GAP) + GAP;
     let mut sheet = vec![0x60; sheet_width * sheet_height * 3];
     let mut frame = Frame::new();
     for (i, (scene, tick, name)) in SHOTS.into_iter().enumerate() {
@@ -38,9 +46,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         write_png(&path, PANEL_WIDTH, &pixels)?;
         println!("{}", path.display());
 
-        let left = GAP + i * (PANEL_WIDTH + GAP);
+        let left = GAP + i % COLUMNS * (PANEL_WIDTH + GAP);
+        let top = GAP + i / COLUMNS * (PANEL_HEIGHT + GAP);
         for (y, row) in pixels.chunks(PANEL_WIDTH * 3).enumerate() {
-            let start = ((GAP + y) * sheet_width + left) * 3;
+            let start = ((top + y) * sheet_width + left) * 3;
             sheet[start..start + row.len()].copy_from_slice(row);
         }
     }

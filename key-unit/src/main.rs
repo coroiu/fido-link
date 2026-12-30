@@ -47,7 +47,7 @@ const HEALTH_PERIOD: Duration = Duration::from_secs(1);
 const WATCHDOG_TIMEOUT: Duration = Duration::from_secs(10);
 const PMU_RETRY_PERIOD: Duration = Duration::from_secs(1);
 const MAY_BE_ON: &str = "5V MAY BE ON: do not plug in USB";
-const OFF_PROMPT: &str = "5V off. Press button for 5V";
+const OFF_PROMPT: &str = "5V off. Press GPIO12 for 5V";
 
 fn main() {
     esp_idf_svc::sys::link_patches();
@@ -182,12 +182,12 @@ fn control_loop(
                 }
                 Err(PowerOnError::Pmu(sy6970::Error::InputPresent(status))) => {
                     warn!("refusing 5V, port is powered: {status:?}");
-                    screen.set(Line::Power, "REFUSED: unplug USB, then press");
+                    screen.set(Line::Power, "REFUSED: unplug USB, then press GPIO12");
                     screen.set(Line::Detail, &format!("VBUS {} mV", status.vbus_mv));
                 }
                 Err(e) => {
                     error!("5V on failed: {e:?}");
-                    screen.set(Line::Power, "5V failed. Press to retry");
+                    screen.set(Line::Power, "5V failed. Press GPIO12 to retry");
                     screen.set(Line::Detail, &format!("{e:?}"));
                 }
             }
@@ -231,7 +231,7 @@ fn control_loop(
             if state != State::Off {
                 if let Err(e) = pmu.check_boost() {
                     error!("5V lost: {e:?}");
-                    state = power_off(pmu, screen, state, "5V FAULT. Press to retry", now);
+                    state = power_off(pmu, screen, state, "5V FAULT. Press GPIO12 to retry", now);
                     screen.set(Line::Detail, &format!("{e:?}"));
                 }
             }
@@ -306,7 +306,7 @@ fn power_off(
 /// Switches off after the session logic has already moved to `Off`.
 fn turn_off(pmu: &mut Pmu, screen: &mut Screen, reason: OffReason) {
     let message = match reason {
-        OffReason::NoDevice => "5V off: no device. Press to retry",
+        OffReason::NoDevice => "5V off: no device. Press GPIO12 to retry",
         OffReason::DeviceGone => "5V off: device removed",
     };
     switch_off(pmu, screen, message);
