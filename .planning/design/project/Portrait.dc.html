@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Radio link animation, portrait</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<style>
+body{margin:0}
+a{color:#9ad1ff}a:hover{color:#fff}
+canvas{image-rendering:pixelated;display:block}
+</style>
+</helmet>
+<div style="width: 640px; height: 760px; box-sizing: border-box; padding: 32px; background: #15161c; color: #e8e8f0; font-family: ui-monospace, Menlo, monospace; display: flex; gap: 32px">
+  <canvas ref="{{ setBig }}" width="74" height="160" role="img" aria-label="Pixel art, portrait: radio signals between a laptop dongle above and a handheld key below" style="width: 296px; height: 640px; border: 1px solid #3a3c4a; flex: none"></canvas>
+  <div style="display: flex; flex-direction: column; gap: 8px; flex: 1">
+    <h1 style="margin: 0 0 12px; font-size: 20px">Portrait</h1>
+    <span style="font-size: 13px; color: #a9abbb; margin-top: 12px">State</span>
+    <sc-for list="{{ states }}" as="s" hint-placeholder-count="4">
+      <button type="button" onClick="{{ s.pick }}" aria-pressed="{{ s.on }}" style="min-height: 44px; border: 2px solid {{ s.line }}; background: #222430; color: #e8e8f0; font: inherit; cursor: pointer">{{ s.label }}</button>
+    </sc-for>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":640,"height":760}}'>
+const FONT = {J:'11152',Q:'25563',V:'55552',X:'55255',Z:'71247','0':'75557','1':'26227','2':'71747','3':'71717','4':'55711','5':'74717','6':'74757','7':'71111','8':'75757','9':'75717','-':'00700',A:'25755',B:'65656',C:'34443',D:'65556',E:'74647',F:'74644',G:'34553',H:'55755',I:'72227',K:'55655',L:'44447',M:'57755',N:'65555',O:'25552',P:'65644',R:'65655',S:'34216',T:'72222',U:'55557',W:'55775',Y:'55222','.':'00002',' ':'00000'};
+const C = {bg:'#0d0f1f',star:'#3b3f66',ground:'#1c2040',metal:'#8b93b8',dark:'#2a2f52',screen:'#14203a',req:'#4de1ff',res:'#ffb347',gold:'#ffd75e',ok:'#6dff9c',text:'#e8e8f0',skin:'#e0a98a'};
+
+class Component extends DCLogic {
+  state = { style: 'rings', mode: 'relay' };
+  setBig = (el) => { this.cv = el; this.draw(); };
+
+  componentDidMount() {
+    this.t = 0;
+    this.mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    this.timer = setInterval(() => { if (!this.mq.matches) this.t += 1; this.draw(); }, 80);
+  }
+  componentWillUnmount() { clearInterval(this.timer); }
+
+  rect(x, y, w, h, c) { this.g.fillStyle = c; this.g.fillRect(Math.round(x), Math.round(y), w, h); }
+  text(s, cx, y, c, z = 1) {
+    let x = Math.round(cx - (s.length * 4 - 1) * z / 2);
+    for (const ch of s) {
+      const rows = FONT[ch] || FONT[' '];
+      for (let r = 0; r < 5; r++) for (let b = 0; b < 3; b++)
+        if (Number(rows[r]) & (4 >> b)) this.rect(x + b * z, y + r * z, z, z, c);
+      x += 4 * z;
+    }
+  }
+
+  scenery() {
+    const t = this.t || 0;
+    this.rect(0, 0, 74, 160, C.bg);
+    for (let i = 0; i < 40; i++) {
+      if ((t + i * 7) % 40 > 4) this.rect((i * 29) % 74, (i * 47) % 140 + 2, 1, 1, C.star);
+    }
+    this.rect(0, 148, 74, 12, C.ground);
+    // laptop with dongle
+    this.rect(23, 20, 28, 19, C.metal); this.rect(25, 22, 24, 15, C.screen);
+    this.rect(28, 25, 10, 1, C.req); this.rect(28, 28, 16, 1, C.metal); this.rect(28, 31, 7, 1, C.res);
+    this.rect(19, 39, 36, 3, C.metal); this.rect(32, 39, 10, 1, C.dark);
+    this.rect(55, 39, 3, 2, C.gold); this.rect(58, 37, 6, 8, C.dark);
+    this.rect(60, 39, 2, 2, t % 12 < 6 ? C.req : C.screen);
+    // key unit with YubiKey on top
+    this.rect(25, 110, 24, 36, C.metal); this.rect(26, 111, 22, 34, C.dark);
+    this.rect(29, 115, 16, 22, C.screen);
+    this.rect(30, 140, 3, 3, C.metal); this.rect(41, 140, 3, 3, C.metal);
+    this.rect(34, 107, 6, 3, C.metal);
+    this.rect(32, 93, 10, 14, C.dark); this.rect(35, 95, 4, 2, C.bg);
+    this.rect(35, 100, 4, 4, C.gold);
+  }
+
+  waves(dir, color, t, strength) {
+    const from = dir > 0 ? 46 : 90, to = dir > 0 ? 90 : 46, x0 = 37;
+    if (this.state.style === 'rings') {
+      for (let k = 0; k < 3; k++) {
+        const r = (t * 1.5 + k * 16) % 48;
+        if (r < 3 || r > 46 * strength) continue;
+        for (let a = -0.7; a <= 0.7; a += 1.4 / (r * 1.6))
+          this.rect(x0 + r * Math.sin(a), from + dir * r * Math.cos(a), r < 24 ? 2 : 1, 1, color);
+      }
+    } else if (this.state.style === 'bounce') {
+      for (let k = 7; k >= 0; k--) {
+        const p = Math.max(0, ((t - k) % 36) / 36);
+        const y = from + (to - from) * p * strength;
+        const x = x0 + Math.asin(Math.sin(p * Math.PI * 3)) * 17;
+        const z = k === 0 ? 4 : k < 4 ? 2 : 1;
+        this.rect(x - z / 2, y - z / 2, z, z, color);
+      }
+    } else {
+      for (let i = 0; i < 45 * strength; i++) {
+        const phase = (i - t * 3) / 4;
+        const amp = 3 + 7 * Math.sin(Math.PI * i / 45);
+        this.rect(x0 + Math.round(Math.sin(phase) * amp), from + dir * i, 2, 1, color);
+      }
+    }
+  }
+
+  draw() {
+    if (!this.cv) return;
+    this.g = this.cv.getContext('2d');
+    const t = this.t || 0, mode = this.state.mode;
+    this.scenery();
+    if (mode === 'search') {
+      this.waves(-1, C.res, t, 0.55);
+      this.text('LOOKING FOR', 37, 4, C.text);
+      this.text('HOST', 37, 11, C.text);
+      this.text('...'.slice(0, 1 + Math.floor(t / 6) % 3), 37, 151, C.res);
+    } else if (mode === 'relay') {
+      const out = t % 72 < 36;
+      this.waves(out ? 1 : -1, out ? C.req : C.res, t % 36, 1);
+      this.text(out ? 'REQUEST' : 'REPLY', 37, 5, out ? C.req : C.res, 2);
+      this.text('WEBAUTHN.IO', 37, 151, C.text);
+    } else if (mode === 'touch') {
+      const on = t % 10 < 5;
+      this.rect(35, 100, 4, 4, on ? '#fff6c8' : C.gold);
+      if (on) { this.rect(29, 101, 2, 1, C.gold); this.rect(44, 101, 2, 1, C.gold); this.rect(29, 95, 2, 1, C.gold); this.rect(44, 95, 2, 1, C.gold); }
+      const fx = 43 + (on ? 0 : 5);
+      this.rect(fx - 3, 100, 9, 4, C.skin); this.rect(fx + 6, 98, 8, 9, C.skin);
+      this.text('TOUCH', 37, 52, C.gold, 3);
+      this.text('YOUR KEY', 37, 71, C.gold, 2);
+      this.text('WEBAUTHN.IO', 37, 151, C.text);
+    } else {
+      for (let i = 0; i < 6; i++) this.rect(27 + i, 66 + i, 3, 3, C.ok);
+      for (let i = 0; i < 12; i++) this.rect(32 + i, 71 - i, 3, 3, C.ok);
+      for (let i = 0; i < 8; i++) {
+        const a = i * Math.PI / 4, r = 14 + (t % 14);
+        this.rect(37 + Math.cos(a) * r, 66 + Math.sin(a) * r, 1, 1, C.ok);
+      }
+      this.text('SIGNED IN', 37, 6, C.ok);
+      this.text('SLEEPING SOON', 37, 151, C.text);
+    }
+  }
+
+  renderVals() {
+    const make = (key, list) => list.map(([id, label]) => ({
+      label, on: this.state[key] === id,
+      line: this.state[key] === id ? C.req : '#3a3c4a',
+      pick: () => this.setState({ [key]: id }, () => this.draw()),
+    }));
+    return {
+      setBig: this.setBig,
+      states: make('mode', [['search', 'Searching'], ['relay', 'Relaying'], ['touch', 'Touch'], ['done', 'Done']]),
+    };
+  }
+}
+</script>
+</body>
+</html>
