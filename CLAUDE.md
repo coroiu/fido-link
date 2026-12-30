@@ -225,6 +225,7 @@ This project keeps durable knowledge in version-controlled markdown, separate fr
 
 ## Project-Specific Operational Notes
 
+- **Push authority (Andreas, 2026-12-30):** without asking, push bead branches and the beads board (`bd dolt push`), and push `main` after a reviewed merge. Force pushes and history rewrites still need approval.
 - **Never burn the `USB_PHY_SEL` eFuse.** USB host/TinyUSB switch the PHY in registers.
 - Flash encryption, NVS encryption and secure boot are irreversible: only on Andreas's say-so, spare boards first.
 - Key unit PMU SY6970 (I2C 0x6A, SDA 5, SCL 6): enable OTG for 5V and disable its watchdog. No 5V while USB input is connected. See `.research/findings/2026-12-30-t-display-s3-pro.md`.
