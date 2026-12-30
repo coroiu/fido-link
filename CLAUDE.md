@@ -209,7 +209,7 @@ Log learnings: `bd comments add {ID} "LEARNED: [insight]"` — captured automati
 
 Supervisors implement in worktrees under the beads workflow. Advisory agents (see The Team) do not.
 
-- `{tech}-supervisor` — implementers, created by the `discovery` agent once the stack is chosen
+- `rust-supervisor` (Ruby) — all firmware: `key-unit`, `dongle`, `bridge-core`
 - tester (Tess) — test harness / the three run modes
 - merge-supervisor — merge conflict resolution
 
