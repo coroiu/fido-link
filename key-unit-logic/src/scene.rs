@@ -1,7 +1,7 @@
 //! The pixel art screens, drawn on a 74x160 grid that the panel shows at 3x.
 //!
-//! A port of `.planning/design/project/Portrait.dc.html` (rings style). The
-//! numbers are the mock's; keep the two in step.
+//! A port of `Portrait.dc.html` (rings style) and `Pairing.dc.html` in
+//! `.planning/design/project/`. The numbers are the mocks'; keep them in step.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -23,10 +23,36 @@ const CENTRE: i32 = 37;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scene {
     Searching,
+    /// Linked, with nothing to relay.
+    Idle,
     /// Alternates between a request and its reply.
     Relaying,
     Touch,
     Done,
+    /// Pairing over the cable: confirm on the key unit.
+    Confirm,
+    /// Then confirm on the dongle.
+    Dongle,
+    /// The two swap keys.
+    Swapping,
+    Paired,
+    PairingFailed,
+}
+
+impl Scene {
+    /// In the order the demo shows them.
+    pub const ALL: [Scene; 10] = [
+        Scene::Searching,
+        Scene::Idle,
+        Scene::Relaying,
+        Scene::Touch,
+        Scene::Done,
+        Scene::Confirm,
+        Scene::Dongle,
+        Scene::Swapping,
+        Scene::Paired,
+        Scene::PairingFailed,
+    ];
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +70,7 @@ pub enum Ink {
     Text,
     Skin,
     Flash,
+    Bad,
 }
 
 impl Ink {
@@ -62,6 +89,7 @@ impl Ink {
             Ink::Text => (0xe8, 0xe8, 0xf0),
             Ink::Skin => (0xe0, 0xa9, 0x8a),
             Ink::Flash => (0xff, 0xf6, 0xc8),
+            Ink::Bad => (0xff, 0x6b, 0x7a),
         }
     }
 }
@@ -107,7 +135,18 @@ impl Frame {
 
     /// Draws `scene` as it looks `tick` ticks after it appeared.
     pub fn render(&mut self, scene: Scene, tick: u32) {
-        self.scenery(tick);
+        self.backdrop(tick);
+        match scene {
+            Scene::Searching | Scene::Idle | Scene::Relaying | Scene::Touch | Scene::Done => {
+                self.radio_devices(tick)
+            }
+            Scene::Confirm
+            | Scene::Dongle
+            | Scene::Swapping
+            | Scene::Paired
+            | Scene::PairingFailed => self.cabled_devices(scene, tick),
+        }
+        let blink = tick % 10 < 5;
         match scene {
             Scene::Searching => {
                 self.rings(Direction::Up, Ink::Reply, tick, 0.55);
@@ -115,6 +154,18 @@ impl Frame {
                 self.text("HOST", 11, Ink::Text, 1);
                 let dots = 1 + (tick / 6) as usize % 3;
                 self.text(&"..."[..dots], 151, Ink::Reply, 1);
+            }
+            Scene::Idle => {
+                for y in (48..=88).step_by(5) {
+                    self.rect(CENTRE, y, 1, 1, Ink::Star);
+                }
+                // Down and back up, one row a tick.
+                let phase = (tick % 80) as i32;
+                let y = if phase < 40 { 48 + phase } else { 128 - phase };
+                self.rect(36, y - 1, 3, 3, Ink::Ok);
+                self.rect(60, 39, 2, 2, Ink::Ok);
+                self.text("READY", 5, Ink::Ok, 3);
+                self.text("CONNECTED", 151, Ink::Text, 1);
             }
             Scene::Relaying => {
                 let (direction, ink, word) = if tick % 72 < 36 {
@@ -158,11 +209,55 @@ impl Frame {
                 self.text("SIGNED IN", 6, Ink::Ok, 1);
                 self.text("SLEEPING SOON", 151, Ink::Text, 1);
             }
+            Scene::Confirm => {
+                self.text("PRESS", 5, Ink::Gold, 2);
+                self.text("TO PAIR", 17, Ink::Gold, 2);
+                if blink {
+                    self.rect(41, 140, 3, 3, Ink::Gold);
+                }
+                self.finger(if blink { 45 } else { 49 }, 139);
+                self.text("OR UNPLUG", 151, Ink::Text, 1);
+            }
+            Scene::Dongle => {
+                self.text("NOW PRESS", 5, Ink::Gold, 1);
+                self.text("DONGLE", 14, Ink::Gold, 2);
+                if blink {
+                    self.rect(32, 54, 3, 3, Ink::Gold);
+                }
+                self.finger(if blink { 36 } else { 40 }, 54);
+                // A tick on the key unit's screen.
+                self.rect(33, 122, 3, 3, Ink::Ok);
+                self.rect(36, 125, 2, 2, Ink::Ok);
+                self.rect(38, 120, 3, 5, Ink::Ok);
+                self.text("KEY UNIT OK", 151, Ink::Ok, 1);
+            }
+            Scene::Swapping => {
+                self.text("SWAPPING", 5, Ink::Text, 1);
+                self.text("KEYS", 14, Ink::Text, 2);
+                self.orbit(tick);
+                self.text("KEEP PLUGGED", 151, Ink::Text, 1);
+            }
+            Scene::Paired => {
+                self.text("PAIRED", 8, Ink::Ok, 2);
+                let radius = f64::from(10 + tick % 16);
+                for i in 0..10 {
+                    let angle = f64::from(i) * core::f64::consts::PI / 5.0;
+                    let x = round(f64::from(CENTRE) + cos(angle) * radius);
+                    let y = round(84.0 + sin(angle) * radius);
+                    self.rect(x, y, 1, 1, Ink::Ok);
+                }
+                self.text("UNPLUG NOW", 151, Ink::Text, 1);
+            }
+            Scene::PairingFailed => {
+                self.text("PAIRING", 5, Ink::Bad, 2);
+                self.text("FAILED", 17, Ink::Bad, 2);
+                self.text("REPLUG CABLE", 151, Ink::Text, 1);
+            }
         }
     }
 
-    /// Background, stars, the laptop with the dongle and the key unit.
-    fn scenery(&mut self, tick: u32) {
+    /// Background, stars and ground.
+    fn backdrop(&mut self, tick: u32) {
         self.pixels.fill(Ink::Bg);
         for i in 0..40 {
             if (tick % 40 + i as u32 * 7) % 40 > 4 {
@@ -170,7 +265,10 @@ impl Frame {
             }
         }
         self.rect(0, 148, 74, 12, Ink::Ground);
+    }
 
+    /// The laptop with the dongle above, the key unit below.
+    fn radio_devices(&mut self, tick: u32) {
         // Laptop with dongle.
         self.rect(23, 20, 28, 19, Ink::Metal);
         self.rect(25, 22, 24, 15, Ink::Screen);
@@ -198,6 +296,86 @@ impl Frame {
         self.rect(32, 93, 10, 14, Ink::Dark);
         self.rect(35, 95, 4, 2, Ink::Bg);
         self.rect(35, 100, 4, 4, Ink::Gold);
+    }
+
+    /// The dongle and the key unit, joined by a cable.
+    fn cabled_devices(&mut self, scene: Scene, tick: u32) {
+        let tone = match scene {
+            Scene::PairingFailed => Ink::Bad,
+            Scene::Paired => Ink::Ok,
+            _ => Ink::Request,
+        };
+
+        // Dongle. Its light blinks while it waits for the button.
+        self.rect(30, 40, 14, 20, Ink::Dark);
+        self.rect(32, 42, 10, 3, Ink::Metal);
+        self.rect(34, 60, 6, 3, Ink::Metal);
+        let off = scene == Scene::Dongle && tick % 10 >= 5;
+        self.rect(36, 49, 2, 2, if off { Ink::Screen } else { tone });
+        self.rect(32, 54, 3, 3, Ink::Metal);
+
+        // Key unit.
+        self.rect(25, 108, 24, 38, Ink::Metal);
+        self.rect(26, 109, 22, 36, Ink::Dark);
+        self.rect(29, 113, 16, 24, Ink::Screen);
+        self.rect(30, 140, 3, 3, Ink::Metal);
+        self.rect(41, 140, 3, 3, Ink::Metal);
+        self.rect(34, 105, 6, 3, Ink::Metal);
+
+        // Cable.
+        self.rect(35, 63, 4, 5, Ink::Metal);
+        self.rect(35, 100, 4, 5, Ink::Metal);
+        if scene == Scene::PairingFailed {
+            self.rect(36, 68, 2, 12, Ink::Metal);
+            self.rect(36, 88, 2, 12, Ink::Metal);
+            for (dx, dy) in [(-5, -3), (5, -3), (-7, 2), (7, 2)] {
+                self.rect(36 + dx, 83 + dy, 2, 1, Ink::Bad);
+            }
+        } else {
+            self.rect(36, 68, 2, 32, Ink::Metal);
+        }
+    }
+
+    /// Two keys circling each other, each with a trail.
+    fn orbit(&mut self, tick: u32) {
+        const KEYS: [(f64, Ink); 2] = [(0.0, Ink::Request), (core::f64::consts::PI, Ink::Reply)];
+        let turn = f64::from(tick) * 0.18;
+        for k in (1..=8).rev() {
+            for (offset, ink) in KEYS {
+                let angle = turn + offset - f64::from(k) * 0.16;
+                let x = round(f64::from(CENTRE) + cos(angle) * 19.0);
+                let y = round(84.0 + sin(angle) * 12.0);
+                self.rect(x, y, 1, 1, ink);
+            }
+        }
+        for (offset, ink) in KEYS {
+            let x = round(31.0 + cos(turn + offset) * 19.0);
+            let y = round(82.0 + sin(turn + offset) * 12.0);
+            self.key(x, y, ink);
+        }
+    }
+
+    fn key(&mut self, x: i32, y: i32, ink: Ink) {
+        const SHAPE: [&[u8; 12]; 5] = [
+            b".###........",
+            b"##.##.......",
+            b"#...########",
+            b"##.##...#.#.",
+            b".###....#.#.",
+        ];
+        for (row, cells) in (0..).zip(SHAPE) {
+            for (column, &cell) in (0..).zip(cells) {
+                if cell == b'#' {
+                    self.rect(x + column, y + row, 1, 1, ink);
+                }
+            }
+        }
+    }
+
+    /// A finger pressing from the right.
+    fn finger(&mut self, x: i32, y: i32) {
+        self.rect(x, y, 9, 4, Ink::Skin);
+        self.rect(x + 9, y - 2, 8, 9, Ink::Skin);
     }
 
     /// Three arcs travelling from one device to the other. `strength` is the
@@ -311,8 +489,6 @@ fn glyph(ch: char) -> [u8; 5] {
 mod tests {
     use super::*;
 
-    const SCENES: [Scene; 4] = [Scene::Searching, Scene::Relaying, Scene::Touch, Scene::Done];
-
     fn frame(scene: Scene, tick: u32) -> Frame {
         let mut frame = Frame::new();
         frame.render(scene, tick);
@@ -327,7 +503,7 @@ mod tests {
     #[test]
     fn every_scene_renders_at_any_tick() {
         let mut frame = Frame::new();
-        for scene in SCENES {
+        for scene in Scene::ALL {
             for tick in (0..1000).chain([u32::MAX - 1, u32::MAX]) {
                 frame.render(scene, tick);
             }
@@ -351,6 +527,25 @@ mod tests {
         let reply = frame(Scene::Relaying, 40);
         assert!(count(&reply, Ink::Reply, gap.clone()) > 0);
         assert_eq!(count(&reply, Ink::Request, gap), 0);
+    }
+
+    #[test]
+    fn the_idle_dot_goes_down_and_back() {
+        let top = |tick| {
+            let frame = frame(Scene::Idle, tick);
+            (47..90).find(|&y| frame.row(y).contains(&Ink::Ok))
+        };
+        assert_eq!(top(0), Some(47));
+        assert_eq!(top(40), Some(87));
+        assert_eq!(top(79), Some(48));
+        assert_eq!(top(80), Some(47));
+    }
+
+    #[test]
+    fn only_a_failed_pairing_breaks_the_cable() {
+        let cable = |scene| frame(scene, 0).row(83)[36];
+        assert_eq!(cable(Scene::Confirm), Ink::Metal);
+        assert_ne!(cable(Scene::PairingFailed), Ink::Metal);
     }
 
     #[test]
