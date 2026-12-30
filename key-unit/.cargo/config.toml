@@ -1,0 +1,17 @@
+[build]
+target = "xtensa-esp32s3-espidf"
+
+[target.xtensa-esp32s3-espidf]
+linker = "ldproxy"
+# Needs download mode (BOOT + RESET) once USB host has been started.
+runner = "espflash flash"
+rustflags = ["--cfg", "espidf_time64"]
+
+[unstable]
+build-std = ["std", "panic_abort"]
+
+[env]
+MCU = "esp32s3"
+ESP_IDF_VERSION = "v5.5.5"
+# Use the ESP-IDF already in ~/.espressif.
+ESP_IDF_TOOLS_INSTALL_DIR = "global"

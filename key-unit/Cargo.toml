@@ -1,0 +1,29 @@
+[package]
+name = "key-unit"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "key-unit"
+harness = false # no host tests; they live in ../key-unit-logic
+
+[dependencies]
+embedded-graphics = "0.8.2"
+embedded-hal = "1.0"
+esp-idf-svc = { version = "0.54.2", features = ["binstart", "std"] }
+esp-idf-sys = { version = "0.39.0", features = ["binstart", "std"] }
+key-unit-logic = { path = "../key-unit-logic" }
+log = "0.4"
+mipidsi = "0.10.0"
+
+[build-dependencies]
+embuild = { version = "0.33", features = ["espidf"] }
+
+[profile.dev]
+opt-level = "z"
+
+[profile.release]
+opt-level = "s"
+
+[workspace]

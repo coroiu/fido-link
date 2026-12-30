@@ -1,0 +1,12 @@
+[package]
+name = "key-unit-logic"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Hardware-independent parts of the key unit, kept out of `key-unit/` so they
+# build and test on the PC (that directory's cargo config targets the ESP32-S3).
+[dependencies]
+embedded-hal = "1.0"
+
+[workspace]

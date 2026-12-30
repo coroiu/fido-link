@@ -1,0 +1,14 @@
+# Never enable secure boot, flash encryption or NVS encryption here: they are
+# irreversible.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+# WiFi does not fit the default 1 MB app partition.
+CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
+# Readable only until the first 5V enable hands the USB PHY to the host driver.
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+# A hang of the main task reboots, and boot switches 5V off.
+CONFIG_ESP_TASK_WDT_EN=y
+CONFIG_ESP_TASK_WDT_INIT=y
+CONFIG_ESP_TASK_WDT_PANIC=y
+# Longer than the slowest step, switching 5V on (about 5 s).
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=10
