@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TODO Product design proposals</title>
+<meta name="claude:search" content="TODO one sentence: what this proposal covers (surfaces, three directions, recommendation, language, today vs proposed).">
+<!-- One external stylesheet is allowed in the mock. Production must self-host fonts. TODO pick families. -->
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+:root{--ink0:#0c0f10;--ink1:#141a1b;--ink2:#1c2526;--line:rgba(238,242,241,.13);--text:#eef2f1;--soft:#d3dbda;--dim:#a3b0b1;--acc:#f0b67f;--link:#8cc9d6;--bad:#ff8f85;
+--sans:"Geist",ui-sans-serif,system-ui,sans-serif;--mono:"Geist Mono",ui-monospace,Menlo,monospace;color-scheme:dark}
+/* Review page shell: one column of prose at 68ch; mockups break out to full width. Phones 390 px, desktop frames 1280 px, both zoomed down to fit. */
+*{box-sizing:border-box}html{background:var(--ink0)}
+body{margin:0;background:radial-gradient(1100px 480px at 14% -90px,#123a40 0,#0f2326 42%,transparent 74%),var(--ink0);background-repeat:no-repeat;color:var(--text);font:400 17px/1.55 var(--sans)}
+main{max-width:1420px;margin:0 auto;padding:0 28px 120px}
+header{padding:84px 0 28px}
+.kick{font:500 12px var(--mono);letter-spacing:.16em;text-transform:uppercase;color:var(--acc)}
+h1{font:600 clamp(40px,6.6vw,84px)/1 var(--sans);letter-spacing:-.035em;margin:18px 0 22px;text-wrap:balance;max-width:15ch}
+.lede{font-size:21px;line-height:1.45;max-width:62ch;color:#e3e9e8}
+header nav{display:flex;flex-wrap:wrap;gap:6px 18px;margin-top:30px;font:500 12px var(--mono);letter-spacing:.08em;text-transform:uppercase}
+a{color:var(--link);text-decoration:none}a:hover{color:var(--text);text-decoration:underline}a:focus-visible{outline:2px solid var(--acc);outline-offset:3px;border-radius:2px}
+h2{font:600 38px/1.05 var(--sans);letter-spacing:-.025em;margin:108px 0 10px;padding-top:22px;border-top:1px solid var(--line);text-wrap:balance}
+h2 small{display:block;font:500 12px var(--mono);letter-spacing:.16em;text-transform:uppercase;color:var(--dim);margin-bottom:12px}
+h3{font:600 22px/1.2 var(--sans);letter-spacing:-.01em;margin:0 0 8px;text-wrap:balance}
+h4{font:600 16px/1.3 var(--sans);margin:0 0 6px}
+p{max-width:68ch;margin:0 0 14px}.dim{color:var(--dim)}
+.kds{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:14px;margin-top:22px}
+.kd{background:var(--ink1);border:1px solid var(--line);border-radius:14px;padding:18px 20px}
+.kd p{font-size:15px;color:var(--soft);margin:0}
+.kd .n{font:500 12px var(--mono);color:var(--acc);letter-spacing:.1em;display:block;margin-bottom:10px}
+/* mockup frames */
+.gal{display:flex;flex-wrap:wrap;gap:26px 22px;margin-top:22px;min-width:0}
+.m{margin:0;min-width:0;max-width:100%}.m.d{flex-basis:100%}
+.fr{box-sizing:content-box;border:1px solid rgba(238,242,241,.2);border-radius:12px;overflow:hidden;background:#000}.fr.ph{width:390px}.fr.dk{width:1280px}
+.m.new .fr{border-color:rgba(240,182,127,.6)}
+figcaption{font:500 11px var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--dim);margin-top:9px;max-width:390px}
+figcaption b{font-weight:600;color:#dfe6e5}.m.new figcaption b{color:var(--acc)}
+.dir{margin-top:54px;padding-top:26px;border-top:1px solid var(--line)}
+.dhead{display:flex;gap:18px;align-items:flex-start}.dl{font:600 54px/1 var(--sans);color:var(--acc);letter-spacing:-.04em;min-width:44px}
+.facts{list-style:none;padding:0;margin:10px 0 0;display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:8px 28px;font-size:15px;color:var(--soft)}
+.facts b{font:500 11px var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--dim);display:block}
+.pr{margin-top:44px;padding-top:24px;border-top:1px solid var(--line)}.pr .gal{margin-top:8px}.ptx p{color:var(--soft);font-size:16px}
+.rec{background:linear-gradient(135deg,rgba(240,182,127,.13),rgba(140,201,214,.09));border:1px solid rgba(240,182,127,.42);border-radius:16px;padding:24px 26px;margin-top:22px}
+.rec p{max-width:80ch}.rec ul{margin:0;padding-left:20px;max-width:84ch}.rec li{margin-bottom:8px}
+.tw{overflow-x:auto}.dt{border-collapse:collapse;width:100%;font-size:15px;margin-top:16px}
+.dt th{font:500 11px var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--dim);text-align:left;padding:10px 14px 10px 0;border-bottom:1px solid var(--line);white-space:nowrap}
+.dt td{padding:11px 14px 11px 0;border-bottom:1px solid rgba(238,242,241,.07);vertical-align:top;color:var(--soft)}.dt td:first-child{color:var(--text);font-weight:500;white-space:nowrap}
+.dt .num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.sw{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;margin:14px 0 26px}
+.sw div{display:flex;gap:12px;align-items:center;font-size:14px}.sw i{width:44px;height:44px;border-radius:10px;border:1px solid rgba(238,242,241,.25);flex:none}
+.sw p{margin:0}.sw span{display:block;font:500 11px var(--mono);color:var(--dim);letter-spacing:.04em}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:26px 40px;align-items:start;margin-top:20px}
+.cols ul{margin:0;padding-left:18px;color:var(--soft);font-size:16px}.cols li{margin-bottom:8px;max-width:62ch}
+.hon{border:1px solid rgba(255,143,133,.5);background:rgba(255,143,133,.06);border-radius:14px;padding:20px 24px;margin-top:20px}
+.hon ul{margin:0;padding-left:18px}.hon li{margin:0 0 9px;max-width:86ch;color:#f2dedb}
+ol.dec{padding-left:22px}ol.dec li{margin:0 0 12px;max-width:80ch}
+code{font:500 .86em var(--mono);color:#dcebe9}
+.todo{border:1px dashed var(--dim);border-radius:10px;padding:10px 14px;color:var(--dim);font:500 13px var(--mono);margin:14px 0}
+@media(max-width:760px){h2{font-size:30px;margin-top:80px}main{padding:0 16px 80px}header{padding-top:56px}}
+@media(prefers-reduced-motion:no-preference){html{scroll-behavior:smooth}}
+
+/* ---------- mockups: shared reset, then ONE scoped block per skin ---------- */
+.sk{text-align:left;font-synthesis:none;-webkit-font-smoothing:antialiased}
+.sk :is(p,ol,ul,dl,dd,dt,li,table,small,b,i){margin:0;padding:0;max-width:none}.sk :is(ol,ul){list-style:none}.sk i{font-style:normal}
+/* TODO .old : today's mock stylesheet, copied from the current mock and scoped under .old */
+.old{--bg:#f6f7f9;--ink:#1c2230;background:var(--bg);color:var(--ink);font:14px/1.45 system-ui,sans-serif;padding:14px;min-height:300px}
+/* TODO one block per direction: .da, .db, .dc. Each defines its own tokens (--bg --sf --ink --ink2 --acc --ok --warn --bad ...), plus a .dkm dark variant. */
+.da{--bg:#f4f6f6;--ink:#142123;--ink2:#4a5a5d;--acc:#0c5c68;background:var(--bg);color:var(--ink);font:400 15px/1.5 var(--sans);padding:24px;min-height:300px}
+.da.dkm{--bg:#0e1516;--ink:#e6eded;--ink2:#a3b3b6;--acc:#74c7d3}
+</style></head><body><main>
+
+<header>
+<div class="kick">TODO Product // design proposals // for review</div>
+<h1>TODO one-line thesis.</h1>
+<p class="lede">TODO two sentences: what works today, what does not, what this page proposes.</p>
+<nav><a href="#diagnosis">Diagnosis</a><a href="#principles">Principles</a><a href="#directions">Directions</a><a href="#recommendation">Recommendation</a><a href="#language">Language</a><a href="#compare">Today vs new</a><a href="#small">Small face</a><a href="#cost">Cost</a><a href="#notreal">Not real</a><a href="#decisions">Decisions</a></nav>
+</header>
+
+<section id="diagnosis"><h2><small>01</small>Diagnosis</h2>
+<p>TODO what is wrong today, with evidence from the mock (named elements, contrast, density, hierarchy).</p>
+<div class="kds"><div class="kd"><span class="n">01</span><h4>TODO finding</h4><p>TODO evidence.</p></div></div></section>
+
+<section id="principles"><h2><small>02</small>Principles</h2>
+<p>TODO 4-6 principles, each testable. State density per surface here (airy public page vs dense operator screen).</p>
+<div class="kds"><div class="kd"><span class="n">P1</span><h4>TODO principle</h4><p>TODO how to test it.</p></div></div></section>
+
+<section id="directions"><h2><small>03</small>Three directions</h2>
+<p>Each direction is drawn on the same key screens with the same mock data. Today first, for reference.</p>
+<div class="dir"><div class="dhead"><span class="dl">A</span><div><h3>TODO name</h3><p>TODO one-line idea.</p></div></div>
+<ul class="facts"><li><b>Feels like</b>TODO</li><li><b>Density</b>TODO</li><li><b>Risk</b>TODO</li></ul>
+<div class="gal"><figure class="m d" data-r="old.screen1"><figcaption><b>Today</b> TODO screen</figcaption></figure>
+<figure class="m new d" data-r="da.screen1"><figcaption><b>A</b> TODO screen</figcaption></figure></div></div>
+<div class="todo">TODO repeat the .dir block for B and C. Directions must differ in structure, not only in colour.</div></section>
+
+<section id="recommendation"><h2><small>04</small>Recommendation</h2>
+<div class="rec"><p>TODO which direction, in two sentences.</p><ul><li>TODO why it wins</li><li>TODO why the others lose</li><li>TODO what it costs the dense screens (be honest)</li></ul></div></section>
+
+<section id="language"><h2><small>05</small>The language</h2>
+<h3>Type</h3><div class="tw"><table class="dt"><thead><tr><th>Role</th><th>Family</th><th class="num">Size / line</th><th>Use</th></tr></thead><tbody><tr><td>TODO</td><td>TODO</td><td class="num">TODO</td><td>TODO</td></tr></tbody></table></div>
+<h3 style="margin-top:28px">Colour, light and dark, AA-checked</h3>
+<div class="sw"><div><i style="background:#0c5c68"></i><p>Accent<span>#0c5c68 on #f4f6f6: TODO ratio</span></p></div></div>
+<div class="todo">TODO every text/background pair with its computed ratio, light and dark. State which were computed and which eyeballed.</div>
+<h3>Spacing and shape</h3><p>TODO scale, radii, row heights, tap targets (44 px touch).</p>
+<h3>Motion</h3><p>TODO durations, easing, what moves, and the prefers-reduced-motion fallback.</p></section>
+
+<section id="compare"><h2><small>06</small>Before and after</h2>
+<p>EVERY screen, today beside proposed, same data, realistic volume on tables and timelines.</p>
+<div class="pr"><h3>TODO screen name</h3><div class="gal">
+<figure class="m" data-r="old.screen1"><figcaption><b>Today</b></figcaption></figure>
+<figure class="m new" data-r="da.screen1"><figcaption><b>New</b></figcaption></figure></div></div>
+<div class="todo">TODO one .pr block per screen. Phone figures use class "p" (390 px); desktop figures are 1280 px.</div></section>
+
+<section id="small"><h2><small>07</small>Small-face variant</h2>
+<p>TODO only if a device or narrow screen is in scope; otherwise delete this section.</p></section>
+
+<section id="cost"><h2><small>08</small>Cost and order</h2>
+<div class="tw"><table class="dt"><thead><tr><th>Step</th><th>What</th><th class="num">Size</th><th>Depends on</th></tr></thead><tbody><tr><td>1</td><td>Tokens and shell</td><td class="num">TODO</td><td>none</td></tr><tr><td>2</td><td>TODO surface</td><td class="num">TODO</td><td>1</td></tr></tbody></table></div>
+<p class="dim">Dense surfaces come last and wait for owner feedback.</p></section>
+
+<section id="notreal"><h2><small>09</small>What is not real</h2>
+<div class="hon"><ul><li>TODO: whether anything was rendered or tested in a real browser (say "never rendered" if so).</li><li>TODO: which data is invented.</li><li>TODO: which contrasts were computed and which eyeballed.</li><li>TODO: fonts load from a third party here; production self-hosts them.</li></ul></div></section>
+
+<section id="decisions"><h2><small>10</small>Decisions</h2>
+<ol class="dec"><li><b>TODO decision.</b> Recommendation: TODO. Why: TODO.</li></ol></section>
+
+</main>
+<!-- Single probe element for zoom-to-fit -->
+<div id="probe" style="position:absolute;left:0;right:0;height:0;margin:0 auto;max-width:1364px;visibility:hidden"></div>
+<script>
+(function(){
+/* Renderers: one function per figure key "<skin>.<screen>", returning an HTML string. TODO fill in with mock data. */
+const OLD={screen1:()=>`<div class="h1">TODO today's screen</div>`};
+const R={"da.screen1":()=>`<h3>TODO proposed screen</h3><p>TODO</p>`};
+document.querySelectorAll("figure[data-r]").forEach(f=>{
+  const k=f.dataset.r,sk=k.split(".")[0],name=k.slice(sk.length+1),ph=f.classList.contains("p");
+  const fr=document.createElement("div");fr.className="fr "+(ph?"ph":"dk");
+  const body=sk==="old"?(OLD[name]||(()=>"MISSING RENDERER"))():(R[k]||(()=>"MISSING RENDERER"))();
+  fr.innerHTML='<div class="sk '+sk+(f.dataset.dk?" dkm":"")+'">'+body+'</div>';
+  f.prepend(fr);
+  const c=f.querySelector("figcaption");
+  c.insertAdjacentText("beforeend"," \u00b7 "+(ph?"390 px":"1280 px")+" \u00b7 mock data");
+});
+function fit(){const a=document.getElementById("probe").clientWidth||1280;
+  document.querySelectorAll(".fr").forEach(f=>{f.style.zoom=Math.min(1,a/(f.classList.contains("dk")?1282:392))})}
+fit();addEventListener("resize",fit);
+})();
+</script>
+</body></html>

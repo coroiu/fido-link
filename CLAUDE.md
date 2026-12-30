@@ -1,6 +1,231 @@
-# Project Instructions for AI Agents
+# fido-link
 
-This file provides instructions and context for AI coding agents working on this project.
+## Project Overview
+
+_TODO: one paragraph on what this project is, who it is for, and the MVP. Fill in via `Skill(vision-session)`._
+
+## Tech Stack
+
+_TODO: decide and record (see `.planning/decisions/`). Once a stack is chosen, run the `discovery` agent to create the matching `*-supervisor` implementer._
+
+## Repo layout
+
+_TODO_
+
+## The Team (Roles)
+
+Work is done by a small team of specialized agents plus one main-thread persona. Delegate to the right one; don't do their jobs yourself.
+
+| Role | Who | Mechanism | What they own |
+|------|-----|-----------|---------------|
+| **Vision partner** | Vera | `vision-session` **skill** (main thread) | Long-term product direction & priorities. Talks to Andreas directly. Run via `Skill(vision-session)` — never a subagent. |
+| **Task manager / gatekeeper** | Tao | `task-manager` agent (read-only) | Audits the beads board: status hygiene, dependency correctness, orphans, stale work. Reports; does not mutate the board. |
+| **Architect** | Ada | `architect` agent | System design + architectural sustainability / anti-quick-fix guardian. |
+| **Implementer(s)** | created by Daphne | `{tech}-supervisor` agents | Write the code in a worktree. None yet — `discovery` creates them once the stack exists. |
+| **Tester** | Tess | `tester` agent | Run modes + proving changes work via builds, tests, and evidence. |
+| **Discovery** | Daphne | `discovery` agent | Detects the tech stack and creates/injects supervisors. |
+| Support | scout / detective / scribe / code-reviewer / merge-supervisor | agents | Search / bug investigation / docs / code review / merge conflicts. |
+
+**Model tiers:** Opus for Ada (judgment calls expensive to get subtly wrong), Sonnet for Tess, Tao, code-reviewer, scribe, detective, merge-supervisor, Haiku only for scout. **code-reviewer must never be cheaper than Sonnet** — it is the quality gate before merge. The real cost lever is dispatching fewer, better-specified agents.
+
+**Design flow:** Vera (what & why) → Ada (how, sustainably) → supervisor (build it) → Tess (prove it) → code-reviewer (quality gate) → **orchestrator merges to `main`** (CI green + reviewed).
+
+**Advisory agents** (Vera, Tao, Ada) are read-only / report-only. **Supervisors** (implementers, Tess, merge) work in worktrees under the beads workflow below.
+
+## Why Beads & Worktrees Matter
+
+Beads provide **traceability** (what changed, why, by whom) and worktrees provide **isolation** (changes don't affect main until merged). This matters because:
+
+- Parallel orchestrators can work without conflicts
+- Failed experiments are contained and easily discarded
+- Every change has an audit trail back to a bead
+- Orchestrator merges to `main` once CI passes and review is clean — completed work should not sit unmerged
+
+## Quick Fix Escape Hatch
+
+For trivial changes (<10 lines) on a **feature branch**, you can bypass the full bead workflow:
+
+1. `git checkout -b quick-fix-description` (must be off main)
+2. Investigate the issue normally
+3. Attempt the Edit — hook prompts user for approval
+4. User approves → edit proceeds → commit immediately
+5. User denies → create bead and dispatch supervisor
+
+**On main/master:** Hard blocked. Must use bead + worktree workflow.
+**On feature branch:** User prompted for approval with file name and change size.
+
+**When to use:** typos, config tweaks, small bug fixes where investigation > implementation.
+**When NOT to use:** anything touching multiple files, anything > ~10 lines, anything risky.
+
+**Always commit immediately after quick-fix** to avoid orphaned uncommitted changes.
+
+## Reporting to Andreas (terseness)
+
+**Report tersely.** Reasoning does not need narrating: output tokens are a real
+cost.
+
+- **Default: 1-5 lines.** What happened, what it means, what you did next.
+- **No teaching passages.** Do not re-explain a mechanism he has already been
+  told, or walk through the causal chain when the conclusion is the point.
+- **No poetry.** No "the thing hiding behind the thing", no dramatic framing, no
+  restating a finding for effect. Say it once, plainly.
+- **Drop the recap.** He has the previous messages. Do not summarise the session
+  state unless he asks or you are closing it.
+- **Bullets over prose** for multi-part status. One line per item.
+- **What still earns length:** a decision he has to make (state it + your
+  recommendation), a physical action only he can take, a correction to something
+  he believes, or full error/test output. Never compress those.
+- Numbers are fine and welcome; the prose around them is what to cut.
+
+## Orchestrator Autonomy
+
+**Default to acting.** The failure mode on this project has never been an orchestrator
+that moved too fast — it has been one that stopped to ask about things it could
+have checked, or worse, believed an agent's report instead of checking.
+
+**Decide without asking** when: a bead's approach is already designed; an
+agent's claim can be verified with a command; the choice has a conventional
+right answer; the work is reversible (a branch, a worktree, a bead, a doc); or
+the question is "which of these should I do first" and one clearly unblocks
+more than the others. Say what you decided and why — do not present a menu.
+
+**Ask** only when: the decision is a product-priority call that changes what
+gets built; it is irreversible or outward-facing (a push, a force, a history
+rewrite); it needs a physical action only Andreas can take; or two readings of
+the request lead to materially different work. Bundle questions rather than
+trickling them, and always attach a recommendation.
+
+**Never ask** for permission to verify something. Run the command.
+
+**Verify before you believe.** Agents report optimistically and are sometimes
+wrong in ways that look like success:
+- "Tests pass" — run them, and read the counts. A crate with 0 tests passing
+  is not evidence.
+- "Pushed" — `git rev-parse --abbrev-ref <branch>@{u}`. 
+- "Builds" — run the build yourself.
+- A counter reading zero is not a pass; it may mean the test never ran.
+- Read the actual test body before trusting a test name.
+
+## Investigation Before Delegation
+
+**Lead with evidence, not assumptions.** Before delegating any work:
+
+1. **Read the actual code** — Don't just grep for keywords. Open the file, understand the context.
+2. **Identify the specific location** — File, function, line number where the issue lives.
+3. **Understand why** — What's the root cause? Don't guess. Trace the logic.
+4. **Log your findings** — `bd comments add {ID} "INVESTIGATION: ..."` so supervisors have full context.
+
+**Anti-pattern:** "I think the bug is probably in X" → dispatching without reading X.
+**Good pattern:** "Read src/foo.ts:142-180. The bug is at line 156 — null check missing."
+
+The supervisor should execute confidently, not re-investigate.
+
+### Hard Constraints
+
+- Never dispatch without reading the actual source file involved
+- Never create a bead with a vague description — include file:line references
+- No partial investigations — if you can't identify the root cause, say so
+- No guessing at fixes — if unsure, investigate more or ask the user
+
+## Workflow
+
+Every task goes through beads. No exceptions (unless user approves a quick fix).
+
+### Standalone (single supervisor)
+
+1. **Investigate deeply** — Read the relevant files (not just grep). Identify the specific line/function.
+2. **Discuss** — Present findings with evidence, propose plan, highlight trade-offs
+3. **Decide.** For routine calls, decide yourself and say what you decided and
+   why. Ask only when the readings genuinely diverge (see *Orchestrator
+   autonomy* below).
+4. **Create bead** — `bd create "Task" -d "Details"`
+5. **Log investigation** — `bd comments add {ID} "INVESTIGATION: root cause at file:line, fix is..."`
+6. **Dispatch** — `Task(subagent_type="{tech}-supervisor", prompt="BEAD_ID: {id}\n\n{brief summary}")`
+
+Dispatch prompts are auto-logged to the bead by a PostToolUse hook.
+
+### Plan Mode (complex features)
+
+Use when: new feature, multiple approaches, multi-file changes, or unclear requirements.
+
+1. EnterPlanMode → explore with Glob/Grep/Read → design in plan file
+2. AskUserQuestion for clarification → ExitPlanMode for approval
+3. Create bead(s) from approved plan → dispatch supervisors
+
+**Plan → Bead mapping:**
+- Single-domain plan → standalone bead
+- Cross-domain plan → epic + children with dependencies
+
+## Beads Commands
+
+```bash
+bd create "Title" -d "Description"                    # Create task
+bd create "Title" -d "..." --type epic                # Create epic
+bd create "Title" -d "..." --parent {EPIC_ID}         # Child task
+bd create "Title" -d "..." --parent {ID} --deps {ID}  # Child with dependency
+bd list                                               # List beads
+bd show ID                                            # Details
+bd ready                                              # Unblocked tasks
+bd update ID --status inreview                        # Mark done
+bd close ID                                           # Close
+bd dep relate {NEW_ID} {OLD_ID}                       # Link related beads
+```
+
+## When to Use Standalone or Epic
+
+| Signals | Workflow |
+|---------|----------|
+| Single tech domain | **Standalone** |
+| Multiple supervisors needed | **Epic** |
+| "First X, then Y" in your thinking | **Epic** |
+| DB + API + frontend change | **Epic** |
+
+Cross-domain = Epic. No exceptions.
+
+## Epic Workflow
+
+1. `bd create "Feature" -d "..." --type epic` → {EPIC_ID}
+2. Create children with `--parent {EPIC_ID}` and `--deps` for ordering
+3. `bd ready` to find unblocked children → dispatch ALL ready in parallel
+4. Repeat step 3 as children complete
+5. `bd close {EPIC_ID}` when all merged
+
+## Bug Fixes & Follow-Up
+
+**Closed beads stay closed.** For follow-up work:
+
+```bash
+bd create "Fix: [desc]" -d "Follow-up to {OLD_ID}: [details]"
+bd dep relate {NEW_ID} {OLD_ID}  # Traceability link
+```
+
+## Knowledge Base
+
+Search before investigating unfamiliar code: `.beads/recall.sh "keyword"`
+
+Log learnings: `bd comments add {ID} "LEARNED: [insight]"` — captured automatically to `.beads/knowledge.jsonl`
+
+## Supervisors
+
+Supervisors implement in worktrees under the beads workflow. Advisory agents (see The Team) do not.
+
+- `{tech}-supervisor` — implementers, created by the `discovery` agent once the stack is chosen
+- tester (Tess) — test harness / the three run modes
+- merge-supervisor — merge conflict resolution
+
+## Planning & Research Conventions
+
+This project keeps durable knowledge in version-controlled markdown, separate from the ephemeral beads board. The **scribe** maintains these; the orchestrator and agents read them for context.
+
+- `.planning/progress.md` — current status + next steps. Update at the end of meaningful work.
+- `.planning/roadmap.md` — vision, milestones, live risks and settled decisions. The authority this project executes against.
+- `.planning/decisions/` — one ADR per file, `YYYY-MM-DD-short-title.md`, indexed in `INDEX.md`. Format: Context / Decision / Rationale / Alternatives / Consequences.
+- `.research/findings/` — one research finding per file, `YYYY-MM-DD-topic.md`, indexed in `INDEX.md`. Keep research separate from the decisions it informs.
+- Rule of thumb: **research** goes in `.research/`, **decisions** based on it go in `.planning/decisions/`, **status** in `progress.md`. Update the relevant `INDEX.md` whenever you add a file. Don't delete superseded entries — mark them Deprecated/Superseded.
+
+## Project-Specific Operational Notes
+
+_TODO: build/test/run commands and learned gotchas go here._
 
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:1105d646 -->
 ## Beads Issue Tracker

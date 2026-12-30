@@ -5,3 +5,8 @@
 .beads-credential-key
 .beads/proxieddb/
 *.gate.lock*
+
+# local git worktrees for bead work
+.worktrees/
+.mcp.json
+.DS_Store
