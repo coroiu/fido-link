@@ -2,15 +2,15 @@
 
 ## Project Overview
 
-_TODO: one paragraph on what this project is, who it is for, and the MVP. Fill in via `Skill(vision-session)`._
+Wireless YubiKey bridge for Andreas: an ESP32-S3 dongle appears to the computer as a FIDO2 key and relays raw CTAPHID reports to a battery-powered key unit holding the YubiKey. MVP: register and sign in at webauthn.io through the bridge. Full handoff: `.research/findings/2026-12-30-project-handoff.md`.
 
 ## Tech Stack
 
-_TODO: decide and record (see `.planning/decisions/`). Once a stack is chosen, run the `discovery` agent to create the matching `*-supervisor` implementer._
+Rust. Key unit (LilyGO T-Display-S3-Pro): ESP-IDF, `std`. Dongle (ESP32-S3 Mini): esp-hal + embassy, `no_std`. Shared `bridge-core`: `no_std`. See `.planning/decisions/2026-12-30-stack-and-architecture.md`.
 
 ## Repo layout
 
-_TODO_
+Planned: `bridge-core/`, `key-unit/`, `dongle/`. No code yet.
 
 ## The Team (Roles)
 
@@ -225,7 +225,10 @@ This project keeps durable knowledge in version-controlled markdown, separate fr
 
 ## Project-Specific Operational Notes
 
-_TODO: build/test/run commands and learned gotchas go here._
+- **Never burn the `USB_PHY_SEL` eFuse.** USB host/TinyUSB switch the PHY in registers.
+- Flash encryption, NVS encryption and secure boot are irreversible: only on Andreas's say-so, spare boards first.
+- Key unit PMU SY6970 (I2C 0x6A, SDA 5, SCL 6): enable OTG for 5V and disable its watchdog. No 5V while USB input is connected. See `.research/findings/2026-12-30-t-display-s3-pro.md`.
+- No UART adapter: log over WiFi, show boot errors on the display. With USB in host mode, reflash via BOOT + RESET.
 
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:1105d646 -->
 ## Beads Issue Tracker
