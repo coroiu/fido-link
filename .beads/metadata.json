@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "fido_link",
+  "project_id": "4af9c21b-4c27-40c1-b125-2f576743c402"
+}
