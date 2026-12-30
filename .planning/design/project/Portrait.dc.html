@@ -109,6 +109,13 @@ class Component extends DCLogic {
       this.text('LOOKING FOR', 37, 4, C.text);
       this.text('HOST', 37, 11, C.text);
       this.text('...'.slice(0, 1 + Math.floor(t / 6) % 3), 37, 151, C.res);
+    } else if (mode === 'idle') {
+      for (let y = 48; y <= 88; y += 5) this.rect(37, y, 1, 1, C.star);
+      const p = (t % 80) / 40, y = p < 1 ? 48 + 40 * p : 88 - 40 * (p - 1);
+      this.rect(36, y - 1, 3, 3, C.ok);
+      this.rect(60, 39, 2, 2, C.ok);
+      this.text('READY', 37, 5, C.ok, 3);
+      this.text('CONNECTED', 37, 151, C.text);
     } else if (mode === 'relay') {
       const out = t % 72 < 36;
       this.waves(out ? 1 : -1, out ? C.req : C.res, t % 36, 1);
@@ -143,7 +150,7 @@ class Component extends DCLogic {
     }));
     return {
       setBig: this.setBig,
-      states: make('mode', [['search', 'Searching'], ['relay', 'Relaying'], ['touch', 'Touch'], ['done', 'Done']]),
+      states: make('mode', [['search', 'Searching'], ['idle', 'Idle'], ['relay', 'Relaying'], ['touch', 'Touch'], ['done', 'Done']]),
     };
   }
 }

@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Cable pairing screens</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<style>
+body{margin:0}
+a{color:#9ad1ff}a:hover{color:#fff}
+canvas{image-rendering:pixelated;display:block}
+</style>
+</helmet>
+<div style="width: 640px; height: 760px; box-sizing: border-box; padding: 32px; background: #15161c; color: #e8e8f0; font-family: ui-monospace, Menlo, monospace; display: flex; gap: 32px">
+  <canvas ref="{{ setBig }}" width="74" height="160" role="img" aria-label="Pixel art of the dongle connected by cable to the key unit while they pair" style="width: 296px; height: 640px; border: 1px solid #3a3c4a; flex: none"></canvas>
+  <div style="display: flex; flex-direction: column; gap: 8px; flex: 1">
+    <h1 style="margin: 0 0 12px; font-size: 20px">Pairing</h1>
+    <sc-for list="{{ states }}" as="s" hint-placeholder-count="5">
+      <button type="button" onClick="{{ s.pick }}" aria-pressed="{{ s.on }}" style="min-height: 44px; border: 2px solid {{ s.line }}; background: #222430; color: #e8e8f0; font: inherit; cursor: pointer">{{ s.label }}</button>
+    </sc-for>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":640,"height":760}}'>
+const FONT = {A:'25755',B:'65656',C:'34443',D:'65556',E:'74647',F:'74644',G:'34553',H:'55755',I:'72227',J:'11152',K:'55655',L:'44447',M:'57755',N:'65555',O:'25552',P:'65644',Q:'25563',R:'65655',S:'34216',T:'72222',U:'55557',V:'55552',W:'55775',X:'55255',Y:'55222',Z:'71247','.':'00002',' ':'00000'};
+const C = {bg:'#0d0f1f',star:'#3b3f66',ground:'#1c2040',metal:'#8b93b8',dark:'#2a2f52',screen:'#14203a',req:'#4de1ff',res:'#ffb347',gold:'#ffd75e',ok:'#6dff9c',bad:'#ff6b7a',text:'#e8e8f0',skin:'#e0a98a'};
+
+class Component extends DCLogic {
+  state = { mode: 'confirm' };
+  setBig = (el) => { this.cv = el; this.draw(); };
+  componentDidMount() {
+    this.t = 0;
+    this.mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    this.timer = setInterval(() => { if (!this.mq.matches) this.t += 1; this.draw(); }, 80);
+  }
+  componentWillUnmount() { clearInterval(this.timer); }
+
+  rect(x, y, w, h, c) { this.g.fillStyle = c; this.g.fillRect(Math.round(x), Math.round(y), w, h); }
+  text(s, y, c, z = 1) {
+    let x = Math.round(37 - (s.length * 4 - 1) * z / 2);
+    for (const ch of s) {
+      const rows = FONT[ch] || FONT[' '];
+      for (let r = 0; r < 5; r++) for (let b = 0; b < 3; b++)
+        if (Number(rows[r]) & (4 >> b)) this.rect(x + b * z, y + r * z, z, z, c);
+      x += 4 * z;
+    }
+  }
+  finger(x, y) { this.rect(x, y, 9, 4, C.skin); this.rect(x + 9, y - 2, 8, 9, C.skin); }
+
+  key(x, y, c) {
+    ['.###........', '##.##.......', '#...########', '##.##...#.#.', '.###....#.#.'].forEach((row, r) => {
+      for (let i = 0; i < row.length; i++) if (row[i] === '#') this.rect(Math.round(x) + i, Math.round(y) + r, 1, 1, c);
+    });
+  }
+
+  draw() {
+    if (!this.cv) return;
+    this.g = this.cv.getContext('2d');
+    const t = this.t || 0, mode = this.state.mode, blink = t % 10 < 5;
+    const tone = mode === 'failed' ? C.bad : mode === 'paired' ? C.ok : C.req;
+    this.rect(0, 0, 74, 160, C.bg);
+    for (let i = 0; i < 40; i++) if ((t + i * 7) % 40 > 4) this.rect((i * 29) % 74, (i * 47) % 140 + 2, 1, 1, C.star);
+    this.rect(0, 148, 74, 12, C.ground);
+    // dongle
+    this.rect(30, 40, 14, 20, C.dark); this.rect(32, 42, 10, 3, C.metal); this.rect(34, 60, 6, 3, C.metal);
+    this.rect(36, 49, 2, 2, mode === 'dongle' && !blink ? C.screen : tone);
+    this.rect(32, 54, 3, 3, C.metal);
+    // key unit
+    this.rect(25, 108, 24, 38, C.metal); this.rect(26, 109, 22, 36, C.dark);
+    this.rect(29, 113, 16, 24, C.screen); this.rect(30, 140, 3, 3, C.metal); this.rect(41, 140, 3, 3, C.metal);
+    this.rect(34, 105, 6, 3, C.metal);
+    // cable
+    const broken = mode === 'failed';
+    this.rect(35, 63, 4, 5, C.metal); this.rect(35, 100, 4, 5, C.metal);
+    this.rect(36, 68, 2, broken ? 12 : 32, C.metal);
+    if (broken) { this.rect(36, 88, 2, 12, C.metal); for (const [dx, dy] of [[-5,-3],[5,-3],[-7,2],[7,2]]) this.rect(36 + dx, 83 + dy, 2, 1, C.bad); }
+
+    if (mode === 'confirm') {
+      this.text('PRESS', 5, C.gold, 2); this.text('TO PAIR', 17, C.gold, 2);
+      if (blink) this.rect(41, 140, 3, 3, C.gold);
+      this.finger(45 + (blink ? 0 : 4), 139);
+      this.text('OR UNPLUG', 151, C.text);
+    } else if (mode === 'dongle') {
+      this.text('NOW PRESS', 5, C.gold); this.text('DONGLE', 14, C.gold, 2);
+      if (blink) this.rect(32, 54, 3, 3, C.gold);
+      this.finger(36 + (blink ? 0 : 4), 54);
+      this.rect(33, 122, 3, 3, C.ok); this.rect(36, 125, 2, 2, C.ok); this.rect(38, 120, 3, 5, C.ok);
+      this.text('KEY UNIT OK', 151, C.ok);
+    } else if (mode === 'orbit') {
+      this.text('SWAPPING', 5, C.text); this.text('KEYS', 14, C.text, 2);
+        const a = t * 0.18;
+        for (let k = 8; k > 0; k--) {
+          for (const [off, c] of [[0, C.req], [Math.PI, C.res]])
+            this.rect(37 + Math.cos(a + off - k * 0.16) * 19, 84 + Math.sin(a + off - k * 0.16) * 12, 1, 1, c);
+        }
+        for (const [off, c] of [[0, C.req], [Math.PI, C.res]])
+          this.key(31 + Math.cos(a + off) * 19, 82 + Math.sin(a + off) * 12, c);
+      this.text('KEEP PLUGGED', 151, C.text);
+    } else if (mode === 'paired') {
+      this.text('PAIRED', 8, C.ok, 2);
+      for (let i = 0; i < 10; i++) {
+        const a = i * Math.PI / 5, r = 10 + (t % 16);
+        this.rect(37 + Math.cos(a) * r, 84 + Math.sin(a) * r, 1, 1, C.ok);
+      }
+      this.text('UNPLUG NOW', 151, C.text);
+    } else {
+      this.text('PAIRING', 5, C.bad, 2); this.text('FAILED', 17, C.bad, 2);
+      this.text('REPLUG CABLE', 151, C.text);
+    }
+  }
+
+  renderVals() {
+    return {
+      setBig: this.setBig,
+      states: [['confirm', '1. Confirm here'], ['dongle', '2. Confirm dongle'], ['orbit', '3. Swapping keys'], ['paired', '4. Paired'], ['failed', 'Failed']].map(([id, label]) => ({
+        label, on: this.state.mode === id,
+        line: this.state.mode === id ? C.req : '#3a3c4a',
+        pick: () => this.setState({ mode: id }, () => this.draw()),
+      })),
+    };
+  }
+}
+</script>
+</body>
+</html>
