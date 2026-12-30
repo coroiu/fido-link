@@ -1,5 +1,5 @@
 //! Key unit, milestone 1: supply 5V from the battery, start the USB host and
-//! show what enumerates.
+//! show what enumerates. A second button shows a demo of the screen design.
 
 mod display;
 mod pmu_bus;
@@ -18,6 +18,7 @@ use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::hal::task::watchdog::{TWDTConfig, TWDTDriver, WatchdogSubscription};
 use esp_idf_svc::hal::units::Hertz;
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
+use key_unit_logic::demo::{self, Action, Demo, Supply};
 use key_unit_logic::session::{self, Event, OffReason, State};
 use key_unit_logic::sy6970::{self, Sy6970};
 use log::{error, info, warn};
@@ -39,6 +40,8 @@ impl Drop for OffOnDrop {
 }
 
 const POLL: Duration = Duration::from_millis(50);
+/// One FreeRTOS tick; a shorter sleep would busy-wait.
+const MIN_SLEEP: Duration = Duration::from_millis(10);
 const HEALTH_PERIOD: Duration = Duration::from_secs(1);
 /// Longer than the slowest step, switching 5V on (about 5 s).
 const WATCHDOG_TIMEOUT: Duration = Duration::from_secs(10);
@@ -121,7 +124,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    // Either of the two non-strapping buttons.
+    // The two non-strapping buttons: 5V on GPIO12, demo on GPIO16. Both switch
+    // 5V off.
     let buttons = [
         PinDriver::input(AnyIOPin::from(pins.gpio12), Pull::Up)?,
         PinDriver::input(AnyIOPin::from(pins.gpio16), Pull::Up)?,
@@ -142,7 +146,8 @@ fn control_loop(
     let mut usb = usb_host::UsbHost::default();
     let started = Instant::now();
     let mut state = State::Off;
-    let mut was_pressed = false;
+    let mut was_pressed = [false; 2];
+    let mut demo = Demo::default();
     let mut next_health = Duration::ZERO;
     let mut next_retry = Duration::ZERO;
     let mut warned = false;
@@ -154,12 +159,16 @@ fn control_loop(
     loop {
         watchdog.feed()?;
         let now = started.elapsed();
-        let pressed = buttons.iter().any(|b| b.is_low());
-        let clicked = pressed && !was_pressed;
+        let pressed = [buttons[0].is_low(), buttons[1].is_low()];
+        let clicked = [0, 1].map(|i| pressed[i] && !was_pressed[i]);
         was_pressed = pressed;
-
         // No switching on while the last switch-off is unconfirmed.
-        if clicked && state == State::Off && !pmu.maybe_on() {
+        let action = demo::action(clicked[0], clicked[1], supply(pmu, state));
+
+        if action == Some(Action::PowerOn) {
+            // Before the slow part: its progress and result are status text.
+            demo.stop();
+            screen.show_status();
             screen.set(Line::Power, "Checking the USB port...");
             screen.clear_device();
             // Left over from the last time 5V was on.
@@ -183,9 +192,11 @@ fn control_loop(
                 }
             }
             // The press that started this may still be held.
-            was_pressed = true;
-        } else if clicked && state != State::Off {
+            was_pressed = [true; 2];
+        } else if action == Some(Action::PowerOff) {
             state = power_off(pmu, screen, state, "5V off (button)", now);
+        } else if action == Some(Action::NextScene) {
+            demo.next(now);
         }
 
         state = handle_usb(pmu, screen, &usb_rx, state, started);
@@ -230,7 +241,30 @@ fn control_loop(
             }
         }
 
-        std::thread::sleep(POLL);
+        // Last, so that everything above has had its say: the demo gives way
+        // to the status screen unless 5V is confirmed off.
+        let now = started.elapsed();
+        match demo.frame(supply(pmu, state), now) {
+            Some((scene, tick)) => screen.show_scene(scene, tick),
+            None => screen.show_status(),
+        }
+
+        let wait = demo
+            .until_next_tick(started.elapsed())
+            .map_or(POLL, |left| left.clamp(MIN_SLEEP, POLL));
+        std::thread::sleep(wait);
+    }
+}
+
+fn supply(pmu: &Pmu, state: State) -> Supply {
+    if state != State::Off {
+        Supply::On
+    } else if pmu.maybe_on() {
+        Supply::Unconfirmed
+    } else if pmu.is_ready() {
+        Supply::Ready
+    } else {
+        Supply::Off
     }
 }
 

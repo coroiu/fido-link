@@ -8,5 +8,9 @@ publish = false
 # build and test on the PC (that directory's cargo config targets the ESP32-S3).
 [dependencies]
 embedded-hal = "1.0"
+libm = "0.2"
+
+[dev-dependencies]
+png = "0.18"
 
 [workspace]

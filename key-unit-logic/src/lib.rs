@@ -3,6 +3,8 @@
 
 extern crate alloc;
 
+pub mod demo;
+pub mod scene;
 pub mod session;
 pub mod sy6970;
 pub mod usb_desc;

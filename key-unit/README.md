@@ -36,12 +36,18 @@ hold BOOT, press RESET, release BOOT, then connect the cable and flash.
 
 ## Behaviour
 
-- Buttons GPIO12 or GPIO16: switch 5V on; press again to switch it off.
+- Button GPIO12: switch 5V on. GPIO12 or GPIO16 switches it off.
+- Button GPIO16 while 5V is off: demo of the screen design (there is no radio
+  yet, so nothing shown is real). Each press steps through searching,
+  request/reply, touch, done and back to the status screen. GPIO12 leaves the
+  demo and switches 5V on. The demo only runs while the PMU is set up and 5V is
+  confirmed off, so `5V MAY BE ON` always replaces it.
 - 5V goes off when the device is removed, or if nothing enumerates in 30 s.
 - `5V MAY BE ON` means the PMU has not confirmed the output off; it retries
   every second.
 - Charge current is 256 mA, precharge and termination 64 mA. The cell's limits
   are unverified.
+- The status screen is landscape and the pixel art portrait.
 - The screen shows boot state, reset reason, battery, 5V state and the device's
   VID:PID, product name and interfaces.
 
@@ -57,7 +63,7 @@ Battery connected. Note what you see at each step.
 
 1. Flash over USB. Screen is lit, text is upright, not mirrored, not clipped,
    white on black. Battery voltage is plausible.
-2. With USB still connected, press the button: it must show `REFUSED`.
+2. With USB still connected, press the 5V button (GPIO12; "the button" below): it must show `REFUSED`.
    Measure that VBUS stays at the computer's voltage.
 3. Unplug USB (board stays on by battery), nothing in the port. Press the
    button: `5V on`. Measure about 5 V on VBUS. After 30 s: `5V off`, 0 V.
@@ -69,3 +75,12 @@ Battery connected. Note what you see at each step.
 7. Unplug the YubiKey: `5V off: device removed`, 0 V. Repeat step 5 twice.
 8. Press RESET while 5V is on: 5V goes off at boot.
 9. Power cycle and check that step 5 also works from a cold start on battery.
+10. With 5V off, press GPIO16 (note which physical button it is): the art is
+    upright with the laptop at the top, not mirrored or clipped, and the colours
+    match `all.png` (below). The animation is smooth and buttons still react.
+    The fifth press brings back the status screen, upright and complete.
+
+## Screens without a board
+
+From `../key-unit-logic`, `cargo run --example render` writes each screen and an
+overview (`all.png`) to `target/screens/`.
