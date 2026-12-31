@@ -15,43 +15,74 @@ const ROTATE_LABEL: &[u8] = b"fido-link next pairing secret";
 
 type Secret = Zeroizing<[u8; KEY_LEN]>;
 
-/// The key unit's side of a handshake.
-pub struct Initiator {
-    /// The record this handshake started from.
-    record: PairingRecord,
+/// The key unit's side of the handshake.
+///
+/// Owns the pairing store and holds at most one handshake: two alive at once
+/// could store their secrets out of order and lock the boards out. Keep exactly
+/// one `Initiator` for a stored record.
+pub struct Initiator<S> {
+    store: S,
     state: InitiatorState,
 }
 
-// There is no allocator to box the larger variant with.
+// There is no allocator to box the larger variants with.
 #[allow(clippy::large_enum_variant)]
 enum InitiatorState {
-    AwaitReply(Noise),
-    AwaitAck { session: Session, next: Secret },
-    Done,
+    Idle,
+    AwaitReply {
+        noise: Noise,
+        /// The record this handshake started from.
+        record: PairingRecord,
+    },
+    AwaitAck {
+        session: Session,
+        record: PairingRecord,
+        next: Secret,
+    },
 }
 
-impl Initiator {
-    /// Writes a hello into `out` and returns the handshake and its length.
+impl<S: PairingStore> Initiator<S> {
+    pub fn new(store: S) -> Self {
+        Self {
+            store,
+            state: InitiatorState::Idle,
+        }
+    }
+
+    pub fn store(&self) -> &S {
+        &self.store
+    }
+
+    /// For pairing anew. A handshake in progress then ends with
+    /// [`LinkError::Stale`].
+    pub fn store_mut(&mut self) -> &mut S {
+        &mut self.store
+    }
+
+    /// Writes a hello into `out` and returns its length. Any earlier handshake
+    /// is abandoned, so its reply and ack are no longer accepted.
     pub fn start(
-        record: &PairingRecord,
+        &mut self,
         entropy: &mut impl Entropy,
         out: &mut [u8],
-    ) -> Result<(Self, usize), LinkError> {
+    ) -> Result<usize, LinkError<S::Error>> {
+        self.state = InitiatorState::Idle;
         let out = out.get_mut(..HELLO_LEN).ok_or(LinkError::BufferTooSmall)?;
-        let mut noise = noise_state(record, &record.current, true, entropy)?;
+        let record = self.store.load().map_err(LinkError::Store)?;
+        let mut noise =
+            noise_state(&record, &record.current, true, entropy).map_err(LinkError::widen)?;
         out[0] = MessageType::Hello as u8;
         noise
             .write_message(&[], &mut out[TYPE_LEN..])
             .map_err(|_| LinkError::Rejected)?;
-        let state = InitiatorState::AwaitReply(noise);
-        let record = record.clone();
-        Ok((Self { record, state }, HELLO_LEN))
+        self.state = InitiatorState::AwaitReply { noise, record };
+        Ok(HELLO_LEN)
     }
 
     /// Takes the reply and writes the confirm into `out`. A rejected reply
     /// leaves the handshake waiting for the real one.
     pub fn read_reply(&mut self, message: &[u8], out: &mut [u8]) -> Result<usize, LinkError> {
-        let InitiatorState::AwaitReply(waiting) = &self.state else {
+        let InitiatorState::AwaitReply { noise, record } = &self.state else {
             return Err(LinkError::OutOfOrder);
         };
         check(message, MessageType::Reply, REPLY_LEN)?;
@@ -59,7 +90,7 @@ impl Initiator {
             return Err(LinkError::BufferTooSmall);
         }
         // A failed read spoils the Noise state, so work on a copy.
-        let mut noise = waiting.clone();
+        let mut noise = noise.clone();
         let mut contribution = Zeroizing::new([0; KEY_LEN]);
         noise
             .read_message(&message[TYPE_LEN..], &mut *contribution)
@@ -67,20 +98,26 @@ impl Initiator {
         let next = next_secret(&noise, &contribution);
         let mut session = Session::from_handshake(&noise, true);
         let len = session.seal_as(MessageType::Confirm, &[], out)?;
-        self.state = InitiatorState::AwaitAck { session, next };
+        let record = record.clone();
+        self.state = InitiatorState::AwaitAck {
+            session,
+            record,
+            next,
+        };
         Ok(len)
     }
 
     /// Takes the ack, stores the new secret and returns the session.
     ///
     /// On a store error the old secret stays, which the responder still
-    /// accepts; drop this handshake and start again.
-    pub fn read_ack<S: PairingStore>(
-        &mut self,
-        message: &[u8],
-        store: &mut S,
-    ) -> Result<Session, LinkError<S::Error>> {
-        let InitiatorState::AwaitAck { session, next } = &mut self.state else {
+    /// accepts; start again.
+    pub fn read_ack(&mut self, message: &[u8]) -> Result<Session, LinkError<S::Error>> {
+        let InitiatorState::AwaitAck {
+            session,
+            record: started_from,
+            next,
+        } = &mut self.state
+        else {
             return Err(LinkError::OutOfOrder);
         };
         check(message, MessageType::Ack, ACK_LEN).map_err(LinkError::widen)?;
@@ -88,14 +125,14 @@ impl Initiator {
             .open_as(MessageType::Ack, message, &mut [])
             .map_err(LinkError::widen)?;
         // Never write over a pairing made since this handshake began.
-        let mut record = store.load().map_err(LinkError::Store)?;
-        if record != self.record {
+        let mut record = self.store.load().map_err(LinkError::Store)?;
+        if record != *started_from {
             return Err(LinkError::Stale);
         }
         record.current = **next;
         record.previous = None;
-        store.save(&record).map_err(LinkError::Store)?;
-        match core::mem::replace(&mut self.state, InitiatorState::Done) {
+        self.store.save(&record).map_err(LinkError::Store)?;
+        match core::mem::replace(&mut self.state, InitiatorState::Idle) {
             InitiatorState::AwaitAck { session, .. } => Ok(session),
             _ => Err(LinkError::OutOfOrder),
         }
@@ -158,7 +195,7 @@ impl Responder {
         message: &[u8],
         store: &mut S,
         out: &mut [u8],
-    ) -> Result<(Session, usize), LinkError<S::Error>> {
+    ) -> Result<(ResponderSession, usize), LinkError<S::Error>> {
         let pending = self.pending.as_mut().ok_or(LinkError::OutOfOrder)?;
         check(message, MessageType::Confirm, CONFIRM_LEN).map_err(LinkError::widen)?;
         if out.len() < ACK_LEN {
@@ -184,8 +221,59 @@ impl Responder {
         let len = session
             .seal_as(MessageType::Ack, &[], out)
             .map_err(LinkError::widen)?;
+        let session = ResponderSession {
+            session,
+            secret: pending.next,
+            retiring: true,
+        };
         Ok((session, len))
     }
+}
+
+/// The dongle's established session.
+pub struct ResponderSession {
+    session: Session,
+    /// The secret this handshake stored as `current`.
+    secret: Secret,
+    /// Whether the previous secret may still need to be dropped.
+    retiring: bool,
+}
+
+impl ResponderSession {
+    /// As [`Session::seal`].
+    pub fn seal(&mut self, plaintext: &[u8], out: &mut [u8]) -> Result<usize, LinkError> {
+        self.session.seal(plaintext, out)
+    }
+
+    /// As [`Session::open`]. The first valid message shows that the initiator
+    /// has stored the new secret, so the previous one is dropped from `store`.
+    /// If the store fails, the message is still returned and the next one tries
+    /// again.
+    pub fn open<S: PairingStore>(
+        &mut self,
+        message: &[u8],
+        out: &mut [u8],
+        store: &mut S,
+    ) -> Result<usize, LinkError> {
+        let len = self.session.open(message, out)?;
+        if self.retiring {
+            self.retiring = !retire_previous(&self.secret, store);
+        }
+        Ok(len)
+    }
+}
+
+/// Returns whether nothing is left to do.
+fn retire_previous(secret: &Secret, store: &mut impl PairingStore) -> bool {
+    let Ok(mut record) = store.load() else {
+        return false;
+    };
+    // A newer handshake or pairing has its own previous secret.
+    if record.current != **secret || record.previous.is_none() {
+        return true;
+    }
+    record.previous = None;
+    store.save(&record).is_ok()
 }
 
 fn check(message: &[u8], kind: MessageType, len: usize) -> Result<(), LinkError> {

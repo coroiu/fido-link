@@ -26,13 +26,22 @@
 //! valid confirm, keeping the secret just used as `previous`; the initiator
 //! stores it on a valid ack. So the initiator's secret is always the
 //! responder's `current` or `previous`, wherever the exchange is cut off.
-//! Nothing replayed changes stored state.
+//! The first data message from the initiator shows that it has the new secret,
+//! and the responder drops `previous`. Nothing replayed changes stored state.
+//!
+//! This relies on [`PairingStore::save`] being durable when it returns: a
+//! record lost to a power cut after the other board has moved on means pairing
+//! again. It also relies on there being one [`Initiator`] per stored record.
 //!
 //! # Caller's part
 //!
-//! * Time out an unfinished handshake, drop it and start a new one.
-//! * Keep an established [`Session`] until a new handshake has produced the
-//!   next one: a replayed hello gets a reply but never a confirm.
+//! * Time out an unfinished handshake and start a new one.
+//! * Keep an established session until a new handshake has produced the next
+//!   one: a replayed hello gets a reply but never a confirm.
+//! * For the same reason a new hello must not displace a pending [`Responder`],
+//!   or replaying old hellos would keep the real confirm from ever fitting.
+//!   Hold more than one and try the confirm on each, or ignore hellos until the
+//!   pending one times out.
 //! * Data messages need [`DATA_OVERHEAD`] extra bytes: negotiate an MTU that
 //!   fits a report plus that.
 //! * The link must deliver in order; a message older than one already accepted
@@ -43,7 +52,7 @@ mod record;
 mod session;
 mod suite;
 
-pub use handshake::{Initiator, Responder};
+pub use handshake::{Initiator, Responder, ResponderSession};
 pub use record::{Identity, PairingRecord, PairingStore, RECORD_LEN};
 pub use session::Session;
 

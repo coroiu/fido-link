@@ -101,7 +101,11 @@ pub trait PairingStore {
 
     fn load(&mut self) -> Result<PairingRecord, Self::Error>;
 
-    /// Must be atomic: after a power cut the old or the new record is loaded,
-    /// never a mix. Must not return before the record is durable.
+    /// Must be durable: once this returns `Ok`, a power cut must not bring back
+    /// the old record. The other board is told to move on right afterwards, so
+    /// a write still in a cache or queue can lock the boards out.
+    ///
+    /// Must also be atomic: after a power cut during the call, the old or the
+    /// new record is loaded, never a mix.
     fn save(&mut self, record: &PairingRecord) -> Result<(), Self::Error>;
 }
