@@ -18,6 +18,7 @@ Rust. Key unit (LilyGO T-Display-S3-Pro): ESP-IDF, `std`. Dongle (ESP32-S3 Mini)
 - `fake-yubikey/`: test authenticator for the emulator and `key-unit-logic` tests; never in firmware
 - `ble-peer/`: macOS test tool standing in for the key unit
 - `dev-push/`: pushes firmware to a key unit in WiFi developer mode and prints its logs
+- `companion-web/`: the settings page and flasher (plain JavaScript, no build step), deployed to GitHub Pages
 
 Each crate is its own Cargo workspace: run cargo from its directory.
 
@@ -318,6 +319,8 @@ cargo test --locked
 `key-unit` (toolchain `esp`, `. ~/export-esp.sh`, see `key-unit/README.md`):
 
 - `cargo fmt --check`; `cargo build --release --locked`; `cargo clippy --release --locked -- -D warnings`, also with `--features plaintext-link`.
+
+`companion-web` (no dependencies), in it: `node --test`. `npm run serve` serves the page on http://127.0.0.1:8000.
 
 UI without a board: `emulator/README.md`.
 

@@ -49,7 +49,8 @@ unencrypted in the first two sectors of the `nvs` partition; flashing the app
 leaves it, `espflash erase-flash` removes it. A new pairing replaces the old
 one and drops its connection.
 
-To test without a key unit board, see `../ble-peer`.
+To test without a key unit board, see `../ble-peer`, and for a full pass
+`../.planning/dongle-test-sequence.md`.
 
 ## Plaintext link (development only)
 
