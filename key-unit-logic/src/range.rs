@@ -27,13 +27,32 @@ pub const LEAVE_AFTER: Duration = Duration::from_secs(3);
 pub struct Range {
     near: bool,
     weak_since: Option<Duration>,
+    /// Links lost before the one being judged.
+    link_drops: u32,
 }
 
 impl Range {
+    /// Call before [`update`](Self::update) with the number of links lost so
+    /// far, read before the signal. True if one has gone since the last call,
+    /// seen as [`Link::Down`] or not: what was measured on it no longer counts.
+    pub fn lost(&mut self, link_drops: u32) -> bool {
+        let lost = link_drops != self.link_drops;
+        if lost {
+            *self = Self {
+                link_drops,
+                ..Self::default()
+            };
+        }
+        lost
+    }
+
     /// Call on every pass. Returns whether the dongle is in range.
     pub fn update(&mut self, link: Link, now: Duration) -> bool {
         match link {
-            Link::Down { .. } => *self = Self::default(),
+            Link::Down { .. } => {
+                self.near = false;
+                self.weak_since = None;
+            }
             Link::Up { rssi: Some(dbm) } if dbm >= ENTER_DBM => {
                 self.near = true;
                 self.weak_since = None;
@@ -107,5 +126,16 @@ mod tests {
         assert!(!range.update(Link::Down { fault: None }, s(1)));
         // And has to prove itself again.
         assert!(!range.update(up(LEAVE_DBM), s(2)));
+    }
+
+    #[test]
+    fn a_link_lost_unseen_has_to_be_proved_again() {
+        let mut range = Range::default();
+        assert!(!range.lost(0));
+        range.update(up(-50), s(0));
+        assert!(range.lost(1));
+        assert!(!range.lost(1));
+        assert!(!range.update(up(LEAVE_DBM), s(5)));
+        assert!(range.update(up(ENTER_DBM), s(6)));
     }
 }

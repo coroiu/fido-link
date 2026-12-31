@@ -155,10 +155,13 @@ pub trait Platform {
     /// Whether the relay has the user approve registrations and sign-ins
     /// ([`KeyRelay::set_approval`](crate::relay::KeyRelay::set_approval)).
     fn relay_approval(&mut self, on: bool);
-    /// Whether the relay has to refuse requests, the dongle being out of range
-    /// ([`KeyRelay::set_out_of_range`](crate::relay::KeyRelay::set_out_of_range)).
-    /// It starts in range.
-    fn relay_out_of_range(&mut self, away: bool);
+    /// How many links to the dongle have been lost
+    /// ([`KeyRelay::link_drops`](crate::relay::KeyRelay::link_drops)).
+    fn link_drops(&mut self) -> u32;
+    /// Whether the range lock is on, and on which link the dongle is near
+    /// ([`KeyRelay::set_range`](crate::relay::KeyRelay::set_range)). It starts
+    /// off.
+    fn relay_range(&mut self, lock: bool, near_on: Option<u32>);
     /// What the relay waits for the user on, if anything.
     fn asking(&mut self) -> Option<Ask>;
     /// How the oldest ended request not yet taken came out
@@ -312,9 +315,10 @@ pub struct App {
     /// What the relay was last told about approval.
     approval_told: Option<bool>,
     range: Range,
-    /// The range lock is on and the dongle out of range, as the relay was last
-    /// told.
+    /// The range lock is on and the dongle out of range.
     out_of_range: bool,
+    /// What the relay was last told about the range.
+    range_told: (bool, Option<u32>),
     /// A dongle is in the port.
     pairing: Option<pairing::Flow>,
     /// Until when the failure of a pairing cut off by unplugging is shown.
@@ -404,6 +408,7 @@ impl App {
             approval_told: None,
             range: Range::default(),
             out_of_range: false,
+            range_told: (false, None),
             pairing: None,
             cut_off: None,
             paired: None,
@@ -559,6 +564,8 @@ impl App {
         if self.paired.is_none() {
             self.paired = Some(board.paired());
         }
+        // Before the link: a signal is never taken for a later link's.
+        let link_drops = board.link_drops();
         let link = board.link();
         self.note_link(link, now);
         self.link = link;
@@ -575,7 +582,7 @@ impl App {
             board.relay_approval(self.settings.approval());
         }
         // Before the tap below: no answer counts once out of range.
-        self.follow_range(board, link, now);
+        self.follow_range(board, link_drops, link, now);
         if let Some((id, allow)) = self.prompt.as_mut().and_then(Prompt::take_tap) {
             board.decide(id, allow);
         }
@@ -1073,14 +1080,32 @@ impl App {
     }
 
     /// Keeps the relay told whether the range lock keeps it closed.
-    fn follow_range<B: Platform>(&mut self, board: &mut B, link: Link, now: Duration) {
+    fn follow_range<B: Platform>(
+        &mut self,
+        board: &mut B,
+        link_drops: u32,
+        link: Link,
+        now: Duration,
+    ) {
+        let lock = self.settings.range_lock();
+        // A loss that came and went between two passes is one all the same.
+        if self.range.lost(link_drops) && lock {
+            self.note_range(true, false, now);
+        }
         let near = self.range.update(link, now);
-        let away = self.settings.range_lock() && !near;
+        self.note_range(lock && !near, near, now);
+        let told = (lock, near.then_some(link_drops));
+        if told != self.range_told {
+            self.range_told = told;
+            board.relay_range(told.0, told.1);
+        }
+    }
+
+    fn note_range(&mut self, away: bool, near: bool, now: Duration) {
         if away == self.out_of_range {
             return;
         }
         self.out_of_range = away;
-        board.relay_out_of_range(away);
         if away {
             // PIN mode (fido-link-81j.4): drop the cached PIN here.
             self.recent.note("OUT OF RANGE", now);

@@ -384,8 +384,12 @@ impl Platform for Board {
         ble::set_approval(on);
     }
 
-    fn relay_out_of_range(&mut self, away: bool) {
-        ble::set_out_of_range(away);
+    fn link_drops(&mut self) -> u32 {
+        ble::link_drops()
+    }
+
+    fn relay_range(&mut self, lock: bool, near_on: Option<u32>) {
+        ble::set_range(lock, near_on);
     }
 
     fn asking(&mut self) -> Option<Ask> {

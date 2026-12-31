@@ -11,9 +11,13 @@
 //! [held](KeyRelay::hold): requests are answered `CHANNEL_BUSY`, nothing is
 //! handed out and no reply is passed on.
 //!
-//! While the dongle is [out of range](KeyRelay::set_out_of_range), no new
+//! While the dongle is [out of range](KeyRelay::set_range), no new
 //! request is taken and nothing waits for the user. What has already been passed
 //! on goes on to its end: its reply is relayed, and `CANCEL` still reaches it.
+//!
+//! With the range lock on, a lost link closes the relay at once, until the
+//! control loop has found the dongle near on a later link: it may be busy for
+//! seconds, and a new link must not inherit the old one's verdict.
 //!
 //! With approval on, which it is until
 //! [`set_approval`](KeyRelay::set_approval) says otherwise, a registration or
@@ -56,8 +60,13 @@ pub struct KeyRelay {
     open: bool,
     /// The key unit is using the authenticator itself.
     held: bool,
-    /// The dongle is out of range and the range lock is on.
-    away: bool,
+    /// The range lock is on.
+    range_lock: bool,
+    /// The [link](Self::link_drops) on which the dongle was last found near;
+    /// `None` if it is not.
+    near_on: Option<u32>,
+    /// Links lost so far.
+    link_drops: u32,
     to_usb: VecDeque<Report>,
     /// `CANCEL` reports, which go ahead of everything.
     cancels: VecDeque<Report>,
@@ -78,7 +87,9 @@ impl KeyRelay {
             gate: Gate::new(),
             open: false,
             held: false,
-            away: false,
+            range_lock: false,
+            near_on: None,
+            link_drops: 0,
             to_usb: VecDeque::new(),
             cancels: VecDeque::new(),
             outstanding: Outstanding::new(),
@@ -100,7 +111,7 @@ impl KeyRelay {
         if !self.open || self.to_usb.len() >= QUEUE {
             return refusal(&report);
         }
-        if self.away {
+        if self.away() {
             // Only what belongs to a request already taken.
             let belongs = match Packet::parse(&report) {
                 Packet::Init { command, .. } => command == Command::CANCEL,
@@ -162,17 +173,28 @@ impl KeyRelay {
         }
     }
 
-    /// Whether the dongle is out of range with the range lock on. Returns what
-    /// to send to the dongle: going out of range ends what waits for the user
-    /// or is only partly read.
-    pub fn set_out_of_range(&mut self, away: bool) -> Vec<Report> {
-        self.away = away;
-        if !away {
+    /// How many links have been lost, to tell one from the next.
+    pub fn link_drops(&self) -> u32 {
+        self.link_drops
+    }
+
+    /// Whether the range lock is on, and on which link the dongle is near, if it
+    /// is: the [`link_drops`](Self::link_drops) read before its signal was.
+    /// Returns what to send to the dongle: going out of range ends what waits
+    /// for the user or is only partly read.
+    pub fn set_range(&mut self, lock: bool, near_on: Option<u32>) -> Vec<Report> {
+        self.range_lock = lock;
+        self.near_on = near_on;
+        if !self.away() {
             return Vec::new();
         }
         let (partial, held) = self.gate.refuse_all();
         let held = self.answer(held);
         partial.into_iter().chain(held).collect()
+    }
+
+    fn away(&self) -> bool {
+        self.range_lock && self.near_on != Some(self.link_drops)
     }
 
     /// What waits for the user, if anything.
@@ -291,6 +313,7 @@ impl KeyRelay {
 
     /// The dongle is gone: give up what it was waiting for.
     pub fn link_down(&mut self, now: Duration) {
+        self.link_drops = self.link_drops.wrapping_add(1);
         let cancels = &mut self.cancels;
         self.sent
             .give_up(&mut self.cancelled, millis(now + DRAIN_TIMEOUT), |id| {
@@ -711,13 +734,13 @@ mod tests {
     #[test]
     fn out_of_range_refuses_new_requests_until_back() {
         let mut relay = open();
-        assert!(relay.set_out_of_range(true).is_empty());
+        assert!(relay.set_range(true, None).is_empty());
         assert_eq!(relay.from_link(request(), T0), Some(other(5)));
         let long = message(5, Command::CBOR, &[2; 100]);
         assert_eq!(relay.from_link(long[0], T0), Some(other(5)));
         assert_eq!(relay.from_link(long[1], T0), None);
         assert_eq!(relay.next_to_usb(T0), None);
-        assert!(relay.set_out_of_range(false).is_empty());
+        assert!(relay.set_range(false, None).is_empty());
         assert_eq!(relay.from_link(request(), T0), None);
         assert_eq!(relay.next_to_usb(T0), Some(request()));
     }
@@ -728,7 +751,7 @@ mod tests {
         let long = message(5, Command::CBOR, &[2; 100]);
         relay.from_link(long[0], T0);
         assert_eq!(relay.next_to_usb(T0), Some(long[0]));
-        assert!(relay.set_out_of_range(true).is_empty());
+        assert!(relay.set_range(true, None).is_empty());
         // The rest of the message, then a cancel, then the reply.
         assert_eq!(relay.from_link(long[1], T0), None);
         assert_eq!(relay.next_to_usb(T0), Some(long[1]));
@@ -743,7 +766,7 @@ mod tests {
         relay.from_link(sign_in(5), T0);
         let id = relay.asking().unwrap().id;
         assert_eq!(
-            relay.set_out_of_range(true),
+            relay.set_range(true, None),
             [cbor_status(5, Status::OPERATION_DENIED)]
         );
         assert_eq!(relay.asking(), None);
@@ -751,7 +774,7 @@ mod tests {
         // A late tap, keepalives and a second look do nothing.
         assert_eq!(relay.decide(id, true, T0), None);
         assert_eq!(relay.poll(T0 + Duration::from_secs(1)), None);
-        assert!(relay.set_out_of_range(true).is_empty());
+        assert!(relay.set_range(true, None).is_empty());
         assert_eq!(relay.next_to_usb(T0), None);
         // Nothing is owed any more.
         assert!(relay.close().is_empty());
@@ -762,8 +785,8 @@ mod tests {
         let mut relay = asking();
         let long = message(5, Command::CBOR, &[2; 100]);
         assert_eq!(relay.from_link(long[0], T0), None);
-        assert_eq!(relay.set_out_of_range(true), [other(5)]);
-        relay.set_out_of_range(false);
+        assert_eq!(relay.set_range(true, None), [other(5)]);
+        relay.set_range(false, None);
         // Its rest does not bring it back.
         relay.from_link(long[1], T0);
         assert_eq!(relay.asking(), None);
@@ -783,13 +806,35 @@ mod tests {
         send(&mut relay);
         let id = relay.asking().unwrap().id;
         relay.decide(id, true, T0);
-        relay.set_out_of_range(true);
+        relay.set_range(true, None);
         send(&mut relay);
         assert_eq!(relay.next_to_usb(T0), None);
-        relay.set_out_of_range(false);
+        relay.set_range(false, None);
         // Asked again.
         send(&mut relay);
         assert!(relay.asking().is_some());
         assert_eq!(relay.next_to_usb(T0), None);
+    }
+
+    #[test]
+    fn a_new_link_is_out_of_range_until_found_near() {
+        let mut relay = open();
+        let before = relay.link_drops();
+        assert!(relay.set_range(true, Some(before)).is_empty());
+        assert_eq!(relay.from_link(request(), T0), None);
+        relay.link_down(T0);
+        assert_eq!(relay.from_link(request(), T0), Some(other(5)));
+        // A verdict on the old link, arriving late.
+        relay.set_range(true, Some(before));
+        assert_eq!(relay.from_link(request(), T0), Some(other(5)));
+        relay.set_range(true, Some(relay.link_drops()));
+        assert_eq!(relay.from_link(request(), T0), None);
+    }
+
+    #[test]
+    fn a_lost_link_does_not_close_the_relay_without_the_lock() {
+        let mut relay = open();
+        relay.link_down(T0);
+        assert_eq!(relay.from_link(request(), T0), None);
     }
 }
