@@ -67,24 +67,30 @@ FEATURES=plaintext-link ./dev.sh build         # with WiFi developer mode
 
 ## Approval
 
-On by default (menu, Device, `APPROVAL`). A registration or sign-in from the
-computer (CTAP2 `makeCredential` and `getAssertion`, U2F register and
-authenticate) does not reach the YubiKey until it is allowed: the screen shows
-which and the site, and `ALLOW` and `DENY`. GPIO12 also allows and GPIO16
-denies; while the question is up neither switches 5V off. No answer in 30 s is
-a denial. The YubiKey's own touch is still needed afterwards. Silent pre-flight
-requests pass without asking. U2F names no site, only its hash.
+On by default (menu, Device, `APPROVAL`). A registration, sign-in or reset from
+the computer (CTAP2 `makeCredential`, `getAssertion` and `reset`, U2F register
+and authenticate) does not reach the YubiKey until it is allowed: the screen
+shows which and the site, and `ALLOW` and `DENY`. **Only a tap allows.** GPIO16
+denies; GPIO12 denies and switches 5V off, as it always does. No answer in 30 s
+is a denial, and for 3 s after a denial nothing more is asked. A question that
+follows another arms `ALLOW` after 1 s. The YubiKey's own touch is still needed
+afterwards. U2F names no site, only its hash. A wrapped site name has `>` at the
+end of each line that goes on.
+
+Passed without asking: silent pre-flight requests, U2F version and check-only,
+`getInfo`, `clientPIN`, `getNextAssertion`, `selection` and the PIN-protected
+management commands. Refused: other CBOR commands, other U2F instructions
+(CTAP2 wrapped in an APDU included) and CTAPHID vendor commands, so vendor
+tools such as `ykman`'s FIDO-interface extras do not work through the bridge
+while approval is on.
 
 Requests only reach a powered YubiKey, so this changes nothing while 5V is off:
 the computer gets an error, and 5V is not switched on for it.
 
 The touch controller shares the PMU's I2C bus and is otherwise held in reset
-while 5V is on; while a question is up it runs. If it jams the bus, switching 5V
-off fails once, the controller goes back into reset and the retry follows a
-second later. **Unverified on hardware.**
-
-A computer's `authenticatorReset` is not asked about; the YubiKey's own rules
-(touch, just after power-up) apply.
+while 5V is on; while a question is up it runs, and it is put back in reset
+before 5V is switched off. **Unverified on hardware**, as is the touch driver
+itself: if touch does not work, nothing can be allowed until approval is off.
 
 ## WiFi developer mode
 
@@ -213,9 +219,9 @@ Battery connected. Note what you see at each step.
 14. Backlight: brightness changes through its five steps and the screen goes
     dark on time. A V1.0 board only switches on and off.
 15a. Approval, with 5V on and the dongle linked: sign in on a test site. The
-    question shows, `ALLOW` by tap works and 5V stays on. Repeat with GPIO12,
-    GPIO16 and by waiting 30 s. Then press GPIO12 with no question up: 5V goes
-    off and reads 0 V.
+    question shows, `ALLOW` by tap works and 5V stays on. Deny by tap, by
+    GPIO16 and by waiting 30 s. Press GPIO12 during a question: 5V goes off and
+    reads 0 V. Repeat with a finger on the screen.
 15. Touch: a tap opens the menu where you touch (rows are hit under the finger,
     not mirrored), lifting is seen, and a dark screen wakes. Press GPIO12 while
     a finger is on the screen: 5V still comes on and goes off.

@@ -16,16 +16,26 @@ use crate::ui::{Gesture, Gestures, TouchButton};
 
 const ALLOW: TouchButton = TouchButton::new(4, 92, 66, 30, Ink::Ok, Ink::Bg);
 const DENY: TouchButton = TouchButton::new(4, 132, 66, 22, Ink::Bad, Ink::Bg);
-/// Characters of the site on a line, and lines of it.
-const SITE_COLUMNS: usize = 18;
+/// How long a question that follows another ignores `ALLOW`: long enough to
+/// see that it is not the one that was being answered.
+const FOLLOW_ARM: Duration = Duration::from_secs(1);
+/// A question this soon after the last one follows it.
+const FOLLOWS: Duration = Duration::from_secs(10);
+/// Characters of the site on a line, one fewer than fit so that a line that
+/// goes on can be marked, and lines of it.
+const SITE_COLUMNS: usize = 17;
 const SITE_LINES: usize = 6;
 
 /// A question on screen.
 pub(crate) struct Prompt {
     ask: Ask,
     since: Duration,
-    /// Up long enough that what lands on it was meant for it.
-    settled: bool,
+    /// How long `ALLOW` does nothing.
+    arm: Duration,
+    /// `ALLOW` counts for a finger that lands now.
+    armed: bool,
+    /// The finger now down landed while armed.
+    landed_armed: bool,
     gestures: Gestures,
     /// A tap on a button, not yet taken.
     tapped: Option<bool>,
@@ -33,20 +43,31 @@ pub(crate) struct Prompt {
 
 impl Prompt {
     /// The prompt for what is asked now, keeping the one on screen if that is
-    /// the same question.
-    pub(crate) fn follow(current: Option<Self>, ask: Option<Ask>, now: Duration) -> Option<Self> {
+    /// the same question. `last` is when a question was last on screen.
+    pub(crate) fn follow(
+        current: Option<Self>,
+        ask: Option<Ask>,
+        last: Option<Duration>,
+        now: Duration,
+    ) -> Option<Self> {
         let ask = ask?;
         let mut prompt = match current {
             Some(prompt) if prompt.ask.id == ask.id => prompt,
             _ => Self {
                 ask,
                 since: now,
-                settled: false,
+                arm: if last.is_some_and(|at| now.saturating_sub(at) < FOLLOWS) {
+                    FOLLOW_ARM
+                } else {
+                    SETTLE_TIME
+                },
+                armed: false,
+                landed_armed: false,
                 gestures: Gestures::default(),
                 tapped: None,
             },
         };
-        prompt.settled = now.saturating_sub(prompt.since) >= SETTLE_TIME;
+        prompt.armed = now.saturating_sub(prompt.since) >= prompt.arm;
         Some(prompt)
     }
 
@@ -54,18 +75,14 @@ impl Prompt {
         &self.ask
     }
 
-    pub(crate) fn settled(&self) -> bool {
-        self.settled
-    }
-
+    /// `DENY` counts at once; `ALLOW` only for a finger that landed on an
+    /// armed question.
     pub(crate) fn touch(&mut self, touch: Touch) {
-        if matches!(touch, Touch::Down(_)) && !self.settled {
-            // The whole contact does nothing.
-            self.gestures.cancel();
-            return;
+        if matches!(touch, Touch::Down(_)) {
+            self.landed_armed = self.armed;
         }
         if let Some(Gesture::Tap(at)) = self.gestures.feed(touch) {
-            if ALLOW.hit(at) {
+            if ALLOW.hit(at) && self.landed_armed {
                 self.tapped = Some(true);
             } else if DENY.hit(at) {
                 self.tapped = Some(false);
@@ -89,6 +106,7 @@ impl Prompt {
         let title = match self.ask.operation {
             Operation::Register => "REGISTER?",
             Operation::SignIn => "SIGN IN?",
+            Operation::Reset => "RESET?",
         };
         centred(frame, title, 5, Ink::Gold, 2);
         let (lines, ink) = match &self.ask.site {
@@ -101,17 +119,39 @@ impl Prompt {
                 ]),
                 Ink::Reply,
             ),
+            Name::Key => (
+                Vec::from([String::from("ERASES ALL"), String::from("PASSKEYS")]),
+                Ink::Bad,
+            ),
         };
         let top = 49 - 4 * lines.len() as i32;
+        // Only a site's name wraps.
+        let wraps = matches!(self.ask.site, Name::Domain(_));
         for (row, line) in (0..).zip(&lines) {
-            centred(frame, line, top + 8 * row, ink, 1);
+            let y = top + 8 * row;
+            if wraps && row + 1 < lines.len() as i32 {
+                frame.text_at(line, 2, y, ink, 1);
+                frame.text_at(">", 2 + SITE_COLUMNS as i32 * 4, y, Ink::Gold, 1);
+            } else {
+                centred(frame, line, y, ink, 1);
+            }
         }
         // Time left.
         let left = APPROVAL_TIMEOUT.saturating_sub(now.saturating_sub(self.since));
         let width = (left.as_millis() * 66 / APPROVAL_TIMEOUT.as_millis()) as i32;
         frame.rect(4, 80, width, 2, Ink::Metal);
         let pressed = self.gestures.pressed();
-        ALLOW.draw(frame, "ALLOW", pressed);
+        // Dim until it counts.
+        let allow = if self.armed {
+            ALLOW
+        } else {
+            TouchButton {
+                fill: Ink::Dark,
+                ink: Ink::Metal,
+                ..ALLOW
+            }
+        };
+        allow.draw(frame, "ALLOW", pressed);
         DENY.draw(frame, "DENY", pressed);
     }
 }
@@ -166,25 +206,47 @@ mod tests {
         prompt.take_tap()
     }
 
+    fn follow(prompt: Option<Prompt>, id: u32, last: Option<u64>, now: u64) -> Prompt {
+        Prompt::follow(prompt, Some(ask(id)), last.map(ms), ms(now)).unwrap()
+    }
+
     #[test]
-    fn taps_answer_the_question_shown_once_it_has_settled() {
-        let mut prompt = Prompt::follow(None, Some(ask(1)), ms(0)).unwrap();
+    fn allow_waits_and_deny_does_not() {
+        let mut prompt = follow(None, 1, None, 0);
         assert_eq!(tap(&mut prompt, ALLOW_AT), None);
-        let mut prompt = Prompt::follow(Some(prompt), Some(ask(1)), ms(400)).unwrap();
+        assert_eq!(tap(&mut prompt, DENY_AT), Some((1, false)));
+        let mut prompt = follow(Some(prompt), 1, Some(0), 300);
         assert_eq!(tap(&mut prompt, Point::new(111, 60)), None);
         assert_eq!(tap(&mut prompt, ALLOW_AT), Some((1, true)));
-        assert_eq!(tap(&mut prompt, DENY_AT), Some((1, false)));
+    }
+
+    #[test]
+    fn a_question_that_follows_another_arms_later() {
+        for (id, last) in [(2, 500), (3, 100)] {
+            let mut prompt = follow(None, id, Some(last), 500);
+            prompt = follow(Some(prompt), id, Some(1499), 1499);
+            assert_eq!(tap(&mut prompt, ALLOW_AT), None);
+            // Landed too early, lifted after.
+            prompt.touch(Touch::Down(ALLOW_AT));
+            prompt = follow(Some(prompt), id, Some(1500), 1500);
+            prompt.touch(Touch::Up(ALLOW_AT));
+            assert_eq!(prompt.take_tap(), None);
+            assert_eq!(tap(&mut prompt, ALLOW_AT), Some((id, true)));
+        }
+        // Long after the last one, it is a first question again.
+        let prompt = follow(None, 4, Some(0), 10_000);
+        let mut prompt = follow(Some(prompt), 4, Some(10_000), 10_300);
+        assert_eq!(tap(&mut prompt, ALLOW_AT), Some((4, true)));
     }
 
     #[test]
     fn a_finger_down_across_two_questions_answers_neither() {
-        let prompt = Prompt::follow(None, Some(ask(1)), ms(0));
-        let mut prompt = Prompt::follow(prompt, Some(ask(1)), ms(400)).unwrap();
+        let prompt = follow(None, 1, None, 0);
+        let mut prompt = follow(Some(prompt), 1, Some(0), 400);
         prompt.touch(Touch::Down(ALLOW_AT));
-        let mut prompt = Prompt::follow(Some(prompt), Some(ask(2)), ms(500)).unwrap();
+        let mut prompt = follow(Some(prompt), 2, Some(400), 500);
         prompt.touch(Touch::Up(ALLOW_AT));
         assert_eq!(prompt.take_tap(), None);
-        assert!(!prompt.settled());
     }
 
     #[test]
@@ -196,5 +258,25 @@ mod tests {
         assert_eq!(lines.len(), SITE_LINES);
         assert!(lines[0].starts_with("..."));
         assert!(lines.concat().ends_with(".EVIL.EXAMPLE"));
+    }
+
+    #[test]
+    fn only_a_line_that_goes_on_is_marked() {
+        let marked = |site: &str| {
+            let question = Ask {
+                site: Name::Domain(site.into()),
+                ..ask(1)
+            };
+            let prompt = Prompt::follow(None, Some(question), None, ms(0)).unwrap();
+            let mut frame = Frame::new();
+            prompt.draw(&mut frame, ms(0));
+            // The marker's column, between the title and the time bar.
+            (20..80)
+                .filter(|&y| frame.row(y)[70..73].contains(&Ink::Gold))
+                .count()
+        };
+        assert_eq!(marked("webauthn.io"), 0);
+        assert_eq!(marked("abcdefghijklmnopq"), 0);
+        assert!(marked("abcdefghijklmnopqr") > 0);
     }
 }

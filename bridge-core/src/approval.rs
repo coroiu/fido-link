@@ -1,9 +1,11 @@
 //! Which requests from the computer the user has to approve before they reach
 //! the authenticator, read from a whole, reassembled message.
 //!
-//! What can make a credential or a signature with the user's presence asks:
-//! CTAP2 `authenticatorMakeCredential` and `authenticatorGetAssertion`, and
-//! U2F register and authenticate. What cannot passes without asking.
+//! What can make a credential or a signature with the user's presence, or
+//! erase them, asks: CTAP2 `authenticatorMakeCredential`,
+//! `authenticatorGetAssertion` and `authenticatorReset`, and U2F register and
+//! authenticate. A short list of what cannot passes without asking. Everything
+//! else is [`Class::Unsupported`]: a command not known here might do either.
 //!
 //! One of those requests that cannot be read is [`Class::Invalid`], not passed
 //! on: the authenticator might read it differently.
@@ -16,14 +18,20 @@ use crate::ctap2::cbor::{text_map, uint_map, Invalid};
 const MAKE_CREDENTIAL: u8 = 0x01;
 /// `authenticatorGetAssertion`, section 6.2.
 const GET_ASSERTION: u8 = 0x02;
+/// `authenticatorReset`, section 6.6.
+const RESET: u8 = 0x07;
+/// The commands that pass: `getInfo`, `clientPIN`, `getNextAssertion`,
+/// `selection`, and the management commands the PIN protects
+/// (`bioEnrollment`, `credentialManagement`, `largeBlobs`, `config`, and the
+/// preview forms of the first two).
+const PASSED: [u8; 10] = [0x04, 0x06, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x40, 0x41];
 
 /// U2F raw message instructions.
 const U2F_REGISTER: u8 = 0x01;
 const U2F_AUTHENTICATE: u8 = 0x02;
+const U2F_VERSION: u8 = 0x03;
 /// `P1` of an authentication: only asks whether the key handle is known.
 const CHECK_ONLY: u8 = 0x07;
-/// `P1` of an authentication that signs without user presence.
-const NO_PRESENCE: u8 = 0x08;
 /// Challenge and application parameter.
 const APP_ID_END: usize = 64;
 
@@ -31,6 +39,8 @@ const APP_ID_END: usize = 64;
 pub enum Operation {
     Register,
     SignIn,
+    /// Erases every credential.
+    Reset,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +49,8 @@ pub enum Site<'a> {
     RpId(&'a str),
     /// U2F only names the site by the hash of its application ID.
     AppIdHash(&'a [u8; 32]),
+    /// The authenticator as a whole.
+    Key,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +58,7 @@ pub enum Class<'a> {
     Forward,
     Ask(Operation, Site<'a>),
     Invalid,
+    Unsupported,
 }
 
 /// The data of a `CTAPHID_CBOR` message: the command byte and its parameters.
@@ -57,12 +70,14 @@ pub enum Class<'a> {
 /// 6.2.2).
 pub fn ctap2(data: &[u8]) -> Class<'_> {
     let Some((&command, parameters)) = data.split_first() else {
-        return Class::Forward;
+        return Class::Invalid;
     };
     let read = match command {
         MAKE_CREDENTIAL => make_credential(parameters),
         GET_ASSERTION => get_assertion(parameters),
-        _ => return Class::Forward,
+        RESET => return Class::Ask(Operation::Reset, Site::Key),
+        _ if PASSED.contains(&command) => return Class::Forward,
+        _ => return Class::Unsupported,
     };
     read.unwrap_or(Class::Invalid)
 }
@@ -123,17 +138,23 @@ fn get_assertion(parameters: &[u8]) -> Result<Class<'_>, Invalid> {
     })
 }
 
-/// The data of a `CTAPHID_MSG` message: a U2F request APDU. The class byte is
-/// not looked at.
+/// The data of a `CTAPHID_MSG` message: a U2F request APDU. Only `VERSION`
+/// and a check-only authentication pass; registering and every other
+/// authentication ask. Anything else, another class byte included, is not U2F
+/// and is refused: a YubiKey also takes CTAP2 requests wrapped in APDUs.
 pub fn u2f(data: &[u8]) -> Class<'_> {
-    let [_, instruction, p1, _, rest @ ..] = data else {
-        return Class::Forward;
+    let [class, instruction, p1, _, rest @ ..] = data else {
+        return Class::Invalid;
     };
+    if *class != 0 {
+        return Class::Unsupported;
+    }
     let operation = match (*instruction, *p1) {
         (U2F_REGISTER, _) => Operation::Register,
-        (U2F_AUTHENTICATE, CHECK_ONLY | NO_PRESENCE) => return Class::Forward,
+        (U2F_AUTHENTICATE, CHECK_ONLY) => return Class::Forward,
         (U2F_AUTHENTICATE, _) => Operation::SignIn,
-        _ => return Class::Forward,
+        (U2F_VERSION, _) => return Class::Forward,
+        _ => return Class::Unsupported,
     };
     // Extended length, as CTAPHID uses it, or short.
     let body = match rest {

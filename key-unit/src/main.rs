@@ -15,7 +15,9 @@ mod usb_host;
 mod usb_link;
 mod wifi_log;
 
+use std::cell::RefCell;
 use std::error::Error;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
@@ -134,11 +136,18 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
     )?;
     let bus = Bus::new(i2c, PMU_TIMEOUT);
     // In reset, off the bus, before the PMU is touched.
-    let mut touch: TouchPanel = Cst226se::new(
+    // Shared with the PMU driver, both on this thread.
+    let touch: Rc<RefCell<TouchPanel>> = Rc::new(RefCell::new(Cst226se::new(
         bus.with_timeout(TOUCH_TIMEOUT),
         PinDriver::output(AnyIOPin::from(pins.gpio13))?,
-    );
+    )));
     let mut guard = OffOnDrop(Sy6970::new(bus, FreeRtos));
+    // It runs with 5V on while a request waits for approval, and must not be
+    // able to jam the switching off.
+    let held = touch.clone();
+    guard
+        .0
+        .before_off(move || held.borrow_mut().hold_now(uptime()));
     let pmu = &mut guard.0;
     let pmu_init = pmu.init();
 
@@ -252,15 +261,21 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
     loop {
         watchdog.feed()?;
         let now = uptime();
-        touch.set_enabled(app.wants_touch(pmu), now);
-        if let Some(event) = touch.poll(now) {
+        // No borrow is kept over `step`: switching 5V off takes one.
+        let wanted = app.wants_touch(pmu);
+        let (event, contact) = {
+            let mut touch = touch.borrow_mut();
+            touch.set_enabled(wanted, now);
+            (touch.poll(now), touch.contact())
+        };
+        if let Some(event) = event {
             app.touch(event);
         }
-        if !touch.contact() {
+        if !contact {
             app.touch_lost();
         }
         let mut wait = app.step(&mut hardware, pmu, &mut screen);
-        if touch.is_enabled() {
+        if touch.borrow().is_enabled() {
             wait = wait.min(cst226se::POLL);
         }
         std::thread::sleep(wait);

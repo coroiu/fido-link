@@ -130,6 +130,10 @@ pub struct World {
     pub dongle: bool,
     /// The dongle's BOOT button is held down.
     pub dongle_button: bool,
+    /// The touch controller is out of reset, and so on the PMU's bus.
+    pub touch_live: bool,
+    /// Times 5V was switched off with it there.
+    pub off_with_touch_live: usize,
     /// The pairing each board has stored.
     pub key_pairing: MemorySlots,
     pub dongle_pairing: MemorySlots,
@@ -194,6 +198,8 @@ impl Default for World {
             yubikey: true,
             dongle: false,
             dongle_button: false,
+            touch_live: false,
+            off_with_touch_live: 0,
             key_pairing: MemorySlots::default(),
             dongle_pairing: MemorySlots::default(),
             link_paused: false,
@@ -269,6 +275,9 @@ impl World {
     fn write(&mut self, register: u8, mut value: u8) {
         if register == REG_POWER && self.stuck_on && self.five_volts() {
             value |= OTG;
+        }
+        if register == REG_POWER && value & OTG == 0 && self.five_volts() && self.touch_live {
+            self.off_with_touch_live += 1;
         }
         if register == REG_POWER && value & OTG != 0 && self.cable {
             log::error!("HAZARD: 5V enabled while the port is powered");
@@ -800,6 +809,9 @@ pub struct Sim {
 impl Sim {
     pub fn new(world: Arc<Mutex<World>>, pixels: Pixels, clock: Clock) -> Self {
         let mut pmu = Sy6970::new(FakePmu(world.clone()), clock.clone());
+        // What the firmware does to the touch controller's reset pin.
+        let held = world.clone();
+        pmu.before_off(move || lock(&held).touch_live = false);
         let pmu_init = pmu.init();
         let Ok(mut screen) = Screen::new(Panel(pixels.clone()));
         app::show_boot(&mut screen, 1, &pmu, pmu_init);
@@ -873,6 +885,8 @@ impl Sim {
                 None => break,
             }
         }
+        let wanted = self.wants_touch();
+        lock(&self.world).touch_live = wanted;
         self.board.relay_reports();
         self.board.dongle_tick();
         self.app

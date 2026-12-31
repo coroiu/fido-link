@@ -264,6 +264,8 @@ pub struct App {
     run: Option<Run>,
     /// A request from the computer is on screen, waiting for the user.
     prompt: Option<Prompt>,
+    /// When a question was last on screen.
+    asked_at: Option<Duration>,
     /// What the relay was last told about approval.
     approval_told: Option<bool>,
     /// A dongle is in the port.
@@ -319,6 +321,7 @@ impl App {
             command: None,
             run: None,
             prompt: None,
+            asked_at: None,
             approval_told: None,
             pairing: None,
             cut_off: None,
@@ -384,9 +387,9 @@ impl App {
 
     /// Whether the touch controller may run: only with 5V confirmed off, so
     /// that it cannot disturb the PMU's bus while 5V is on. The exception is a
-    /// request waiting for approval, which can only happen with 5V on; a
-    /// controller that then jams the bus is held in reset again as soon as 5V
-    /// has to be switched off.
+    /// request waiting for approval, which can only happen with 5V on; the PMU
+    /// driver then puts it back in reset before it switches 5V off
+    /// ([`Sy6970::before_off`]).
     pub fn wants_touch<I: I2c, D: DelayNs>(&self, pmu: &Sy6970<I, D>) -> bool {
         let off = self.state == State::Off && !pmu.maybe_on() && self.run.is_none();
         let asking = self.state != State::Off && self.prompt.is_some();
@@ -484,11 +487,13 @@ impl App {
         // No switching on while the last switch-off is unconfirmed, or with a
         // reboot due.
         let action = match self.reboot {
-            // A question has the buttons to itself: GPIO12 allows, GPIO16
-            // denies, neither switches 5V off.
-            None if self.prompt.is_some() => {
-                self.prompt_buttons(board, clicked);
-                None
+            // Only the touchscreen allows. Either button denies, and GPIO12
+            // still switches 5V off.
+            None if self.prompt.is_some() && (clicked[0] || clicked[1]) => {
+                if let Some(prompt) = self.prompt.as_ref() {
+                    board.decide(prompt.ask().id, false);
+                }
+                clicked[Button::Power as usize].then_some(Action::PowerOff)
             }
             // The dongle's screens have the buttons to themselves.
             None if self.pairing.is_some() => self.pairing_buttons(board, screen, clicked, now),
@@ -644,7 +649,10 @@ impl App {
         } else {
             None
         };
-        self.prompt = Prompt::follow(self.prompt.take(), ask, now);
+        self.prompt = Prompt::follow(self.prompt.take(), ask, self.asked_at, now);
+        if self.prompt.is_some() {
+            self.asked_at = Some(now);
+        }
         self.menu_allowed =
             (supply == Supply::Ready || self.run.is_some()) && self.reboot.is_none() && !warning;
         if !self.menu_allowed {
@@ -1022,19 +1030,6 @@ impl App {
             if let Some(reason) = off {
                 turn_off(pmu, screen, reason);
             }
-        }
-    }
-
-    /// What a click means while a request waits for approval.
-    fn prompt_buttons<B: Platform>(&mut self, board: &mut B, clicked: [bool; 2]) {
-        let Some(prompt) = self.prompt.as_ref() else {
-            return;
-        };
-        // Denying wins, and is never too early.
-        if clicked[Button::Demo as usize] {
-            board.decide(prompt.ask().id, false);
-        } else if clicked[Button::Power as usize] && prompt.settled() {
-            board.decide(prompt.ask().id, true);
         }
     }
 

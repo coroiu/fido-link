@@ -82,6 +82,7 @@ impl Script {
             ["computer", "preflight", site] => {
                 self.computer_cbor(&request::assertion(site, false)?)?
             }
+            ["computer", "reset"] => self.computer_cbor(&[0x07])?,
             ["computer", "cancel"] => self.computer_message(Command::CANCEL, &[])?,
             ["update"] => {
                 lock(&self.sim.world).image = Image::Installed;
@@ -144,10 +145,12 @@ impl Script {
                         let operation = match ask.operation {
                             Operation::Register => "register",
                             Operation::SignIn => "signin",
+                            Operation::Reset => "reset",
                         };
                         match &ask.site {
                             Name::Domain(site) => format!("{operation} {site}"),
                             Name::Hash(_) => format!("{operation} u2f"),
+                            Name::Key => operation.into(),
                         }
                     }
                 };
@@ -159,6 +162,12 @@ impl Script {
                 let on = self.sim.wants_touch();
                 if on != switch(value)? {
                     return Err(format!("touch is {}", if on { "on" } else { "off" }).into());
+                }
+            }
+            ["expect", "bus", "clean"] => {
+                let count = lock(&self.sim.world).off_with_touch_live;
+                if count != 0 {
+                    return Err(format!("5V switched off {count} times with touch live").into());
                 }
             }
             ["expect", "keepalives"] => {
@@ -1210,19 +1219,69 @@ mod tests {
         );
         run(
             &mut script,
-            "computer register github.com; wait 31000; expect computer timeout; \
+            "wait 3000; computer register github.com; wait 31000; expect computer timeout; \
              expect prompt none; expect relayed 0",
         );
     }
 
     #[test]
-    fn the_buttons_answer_instead_of_switching_5v_off() {
+    fn nothing_is_asked_for_a_moment_after_a_denial() {
+        let mut script = relaying();
+        run(&mut script, "computer signin webauthn.io");
+        run(&mut script, DENY);
+        run(
+            &mut script,
+            "expect computer denied; computer signin webauthn.io; expect computer denied; \
+             expect prompt none; computer reset; expect computer denied; expect relayed 0; \
+             wait 3000; computer reset; expect prompt reset",
+        );
+    }
+
+    #[test]
+    fn a_button_denies_and_the_power_button_still_switches_5v_off() {
         let mut script = relaying();
         run(
             &mut script,
             "computer signin webauthn.io; press demo; expect computer denied; expect 5v on; \
-             computer signin webauthn.io; press power; expect computer reply; expect 5v on; \
-             expect relayed 1; press power; expect 5v off",
+             expect relayed 0; wait 3000; computer signin webauthn.io; expect touch on; \
+             press power; expect computer denied; expect 5v off; expect relayed 0; \
+             expect bus clean",
+        );
+    }
+
+    #[test]
+    fn requests_that_keep_coming_cannot_keep_5v_on() {
+        let mut script = relaying();
+        run(
+            &mut script,
+            "computer signin a.example; computer cancel; computer signin b.example; \
+             press power; expect 5v off; expect bus clean",
+        );
+    }
+
+    #[test]
+    fn a_question_that_replaces_another_is_not_allowed_by_the_same_tap() {
+        let mut script = relaying();
+        run(
+            &mut script,
+            "computer signin webauthn.io; computer cancel; expect computer cancelled; \
+             computer signin evil.example",
+        );
+        run(&mut script, ALLOW);
+        run(
+            &mut script,
+            "expect prompt signin evil.example; expect relayed 0; wait 1000",
+        );
+        run(&mut script, ALLOW);
+        run(&mut script, "expect prompt none; expect relayed 1");
+    }
+
+    #[test]
+    fn a_key_that_leaves_during_a_question_is_switched_off_with_touch_held() {
+        run(
+            &mut relaying(),
+            "computer signin webauthn.io; expect touch on; set yubikey off; expect 5v off; \
+             expect bus clean",
         );
     }
 

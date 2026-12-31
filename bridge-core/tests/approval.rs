@@ -68,11 +68,19 @@ fn silent_and_selection_requests_pass() {
 }
 
 #[test]
-fn other_commands_pass() {
-    for command in [0x04, 0x06, 0x07, 0x08, 0x0a, 0x0b, 0x41] {
-        assert_eq!(ctap2(&[command]), Class::Forward);
+fn only_the_listed_commands_pass() {
+    let passed = [0x04, 0x06, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x40, 0x41];
+    for command in 0..=u8::MAX {
+        let data = [command];
+        let class = ctap2(&data);
+        match command {
+            0x01 | 0x02 => assert_eq!(class, Class::Invalid),
+            0x07 => assert_eq!(class, Class::Ask(Operation::Reset, Site::Key)),
+            _ if passed.contains(&command) => assert_eq!(class, Class::Forward),
+            _ => assert_eq!(class, Class::Unsupported, "{command:#x}"),
+        }
     }
-    assert_eq!(ctap2(&[]), Class::Forward);
+    assert_eq!(ctap2(&[]), Class::Invalid);
 }
 
 #[test]
@@ -112,21 +120,38 @@ fn apdu(instruction: u8, p1: u8, extended: bool) -> Vec<u8> {
 }
 
 #[test]
-fn u2f_register_and_enforced_authenticate_ask() {
+fn u2f_register_and_authenticate_ask() {
     for extended in [true, false] {
         assert_eq!(
             u2f(&apdu(1, 0, extended)),
             Class::Ask(Operation::Register, Site::AppIdHash(&[2; 32]))
         );
-        assert_eq!(
-            u2f(&apdu(2, 3, extended)),
-            Class::Ask(Operation::SignIn, Site::AppIdHash(&[2; 32]))
-        );
+        // Also the one that signs without user presence.
+        for p1 in [3, 8] {
+            assert_eq!(
+                u2f(&apdu(2, p1, extended)),
+                Class::Ask(Operation::SignIn, Site::AppIdHash(&[2; 32]))
+            );
+        }
         assert_eq!(u2f(&apdu(2, 7, extended)), Class::Forward);
-        assert_eq!(u2f(&apdu(2, 8, extended)), Class::Forward);
     }
     // Version.
     assert_eq!(u2f(&[0, 3, 0, 0, 0, 0, 0]), Class::Forward);
+}
+
+#[test]
+fn apdus_that_are_not_u2f_are_refused() {
+    for instruction in (0..=u8::MAX).filter(|i| !(1..=3).contains(i)) {
+        assert_eq!(u2f(&[0, instruction, 0, 0]), Class::Unsupported);
+    }
+    // `NFCCTAP_MSG` and any other class.
+    assert_eq!(u2f(&[0x80, 0x10, 0, 0, 1, 1]), Class::Unsupported);
+    assert_eq!(u2f(&[0x80, 3, 0, 0]), Class::Unsupported);
+    assert_eq!(u2f(&[0, 1]), Class::Invalid);
+}
+
+#[test]
+fn u2f_requests_that_cannot_be_read_are_not_passed_on() {
     assert_eq!(u2f(&[0, 1, 0, 0]), Class::Invalid);
     assert_eq!(u2f(&apdu(2, 3, true)[..40]), Class::Invalid);
 }

@@ -6,13 +6,19 @@
 //! `CTAPHID_CBOR` and `CTAPHID_MSG` messages are reassembled here first, so the
 //! authenticator sees nothing of one until all of it has been read.
 //!
+//! Only `PING`, `MSG`, `CBOR`, `LOCK`, `WINK`, `INIT` and `CANCEL` reach the
+//! authenticator; vendor and other commands are refused. After a denial or a
+//! timeout nothing is asked for a moment, and what would ask is refused, so
+//! that the computer cannot keep a question on screen.
+//!
 //! - **CTAP2**: the request waits, with `UPNEEDED` keepalives to the computer.
 //!   Deny answers `OPERATION_DENIED`, silence `USER_ACTION_TIMEOUT`, and
 //!   `CTAPHID_CANCEL` `KEEPALIVE_CANCEL`. Other requests meanwhile are answered
 //!   `CHANNEL_BUSY`.
 //! - **U2F**: nothing can wait; the computer asks again and again. It is told
 //!   "conditions not satisfied" (user presence needed) until the user allows,
-//!   and then that one request passes until the authenticator has answered it.
+//!   and then that very message, on its channel, passes one at a time until the
+//!   authenticator has answered it.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -38,9 +44,12 @@ const U2F_ABANDONED: Duration = Duration::from_secs(3);
 const U2F_GRANT: Duration = Duration::from_secs(30);
 /// A denied U2F request does not ask again while it is repeated within this.
 const U2F_REFUSED: Duration = Duration::from_secs(5);
+/// Nothing is asked for this long after a denial or a timeout.
+pub const DENIAL_PAUSE: Duration = Duration::from_secs(3);
 /// U2F status words.
 const PRESENCE_NEEDED: [u8; 2] = [0x69, 0x85];
 const WRONG_LENGTH: [u8; 2] = [0x67, 0x00];
+const UNSUPPORTED: [u8; 2] = [0x6d, 0x00];
 
 /// What the user is asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +66,8 @@ pub enum Name {
     Domain(String),
     /// U2F: the start of the application ID's hash.
     Hash([u8; 4]),
+    /// The request is about the authenticator, not a site.
+    Key,
 }
 
 impl From<Site<'_>> for Name {
@@ -64,6 +75,7 @@ impl From<Site<'_>> for Name {
         match site {
             Site::RpId(id) => Name::Domain(id.into()),
             Site::AppIdHash(&[a, b, c, d, ..]) => Name::Hash([a, b, c, d]),
+            Site::Key => Name::Key,
         }
     }
 }
@@ -90,19 +102,37 @@ enum Waiting {
         keepalive: Duration,
     },
     U2f {
-        app_id: [u8; 32],
+        request: U2fRequest,
         deadline: Duration,
         /// When the computer last asked.
         asked: Duration,
     },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// One U2F message on one channel: what a permission is for.
+#[derive(Clone, PartialEq, Eq)]
+struct U2fRequest {
+    cid: u32,
+    message: Vec<u8>,
+}
+
 struct U2fDecision {
-    app_id: [u8; 32],
-    operation: Operation,
+    request: U2fRequest,
     allowed: bool,
     until: Duration,
+    /// Passed on and not yet answered.
+    in_flight: bool,
+}
+
+impl U2fDecision {
+    fn refused(request: U2fRequest, now: Duration) -> Self {
+        Self {
+            request,
+            allowed: false,
+            until: now + U2F_REFUSED,
+            in_flight: false,
+        }
+    }
 }
 
 /// Puts a new question, with its own `id`.
@@ -133,6 +163,8 @@ pub(crate) struct Gate {
     waiting: Option<(Ask, Waiting)>,
     u2f: Option<U2fDecision>,
     ids: u32,
+    /// Nothing is asked before this.
+    quiet_until: Duration,
 }
 
 /// A message of one report.
@@ -152,6 +184,7 @@ impl Gate {
             waiting: None,
             u2f: None,
             ids: 0,
+            quiet_until: Duration::ZERO,
         }
     }
 
@@ -207,13 +240,20 @@ impl Gate {
             return Gated::Pass;
         }
         if command == Command::ERROR {
-            return Gated::Pass;
+            // Not the computer's to send, and never answered.
+            return Gated::Reply(None);
         }
         if self.held_channel().is_some() {
             return Gated::Reply(Some(error_packet(cid, ErrorCode::CHANNEL_BUSY)));
         }
         if command == Command::CBOR || command == Command::MSG {
             return self.collect(report, now);
+        }
+        if ![Command::PING, Command::LOCK, Command::WINK].contains(&command) {
+            if self.partial.pending_cid() == Some(cid) {
+                self.partial.reset();
+            }
+            return Gated::Reply(Some(error_packet(cid, ErrorCode::INVALID_CMD)));
         }
         match self.partial.pending_cid() {
             Some(pending) if pending == cid => {
@@ -251,39 +291,50 @@ impl Gate {
                 Gated::Reply(single(cid, command, &WRONG_LENGTH))
             }
             Class::Invalid => Gated::Reply(status(cid, Status::INVALID_CBOR)),
-            Class::Ask(operation, Site::AppIdHash(app_id)) => {
+            Class::Unsupported if command == Command::MSG => {
+                Gated::Reply(single(cid, command, &UNSUPPORTED))
+            }
+            Class::Unsupported => Gated::Reply(status(cid, Status::INVALID_COMMAND)),
+            Class::Ask(operation, site) if command == Command::MSG => {
                 if let Some(decision) = self
                     .u2f
                     .as_mut()
-                    .filter(|d| d.app_id == *app_id && d.operation == operation && now < d.until)
+                    .filter(|d| d.request.cid == cid && d.request.message == message.data)
+                    .filter(|d| now < d.until)
                 {
-                    if decision.allowed {
+                    if !decision.allowed {
+                        decision.until = now + U2F_REFUSED;
+                    } else if !decision.in_flight {
+                        decision.in_flight = true;
                         return Gated::Release(reports());
                     }
-                    decision.until = now + U2F_REFUSED;
                 } else {
                     match &mut self.waiting {
-                        Some((
-                            ask,
-                            Waiting::U2f {
-                                app_id: id, asked, ..
-                            },
-                        )) if *id == *app_id && ask.operation == operation => {
+                        Some((_, Waiting::U2f { request, asked, .. }))
+                            if request.cid == cid && request.message == message.data =>
+                        {
                             *asked = now;
                         }
                         Some(_) => {}
+                        None if now < self.quiet_until => {}
                         None => {
                             let waiting = Waiting::U2f {
-                                app_id: *app_id,
+                                request: U2fRequest {
+                                    cid,
+                                    message: message.data.into(),
+                                },
                                 deadline: now + APPROVAL_TIMEOUT,
                                 asked: now,
                             };
-                            let site = Site::AppIdHash(app_id).into();
+                            let site = site.into();
                             ask(&mut self.ids, &mut self.waiting, operation, site, waiting);
                         }
                     }
                 }
                 Gated::Reply(single(cid, command, &PRESENCE_NEEDED))
+            }
+            Class::Ask(..) if now < self.quiet_until => {
+                Gated::Reply(status(cid, Status::OPERATION_DENIED))
             }
             Class::Ask(operation, site) => {
                 let reports = reports();
@@ -311,18 +362,30 @@ impl Gate {
         match self.waiting.take() {
             // Too late, whatever the screen still showed.
             Some((_, Waiting::Ctap2 { cid, deadline, .. })) if now >= deadline => {
+                self.quiet_until = now + DENIAL_PAUSE;
                 Gated::Answer(status(cid, Status::USER_ACTION_TIMEOUT))
             }
             Some((_, Waiting::Ctap2 { reports, .. })) if allow => Gated::Release(reports),
             Some((_, Waiting::Ctap2 { cid, .. })) => {
+                self.quiet_until = now + DENIAL_PAUSE;
                 Gated::Answer(status(cid, Status::OPERATION_DENIED))
             }
-            Some((ask, Waiting::U2f { app_id, .. })) => {
-                self.u2f = Some(U2fDecision {
-                    app_id,
-                    operation: ask.operation,
-                    allowed: allow,
-                    until: now + if allow { U2F_GRANT } else { U2F_REFUSED },
+            Some((
+                _,
+                Waiting::U2f {
+                    request, deadline, ..
+                },
+            )) => {
+                self.u2f = Some(if allow && now < deadline {
+                    U2fDecision {
+                        request,
+                        allowed: true,
+                        until: now + U2F_GRANT,
+                        in_flight: false,
+                    }
+                } else {
+                    self.quiet_until = now + DENIAL_PAUSE;
+                    U2fDecision::refused(request, now)
                 });
                 Gated::Reply(None)
             }
@@ -351,6 +414,7 @@ impl Gate {
                 if now >= *deadline {
                     let cid = *cid;
                     self.waiting = None;
+                    self.quiet_until = now + DENIAL_PAUSE;
                     status(cid, Status::USER_ACTION_TIMEOUT)
                 } else if now >= *keepalive {
                     *keepalive = now + KEEPALIVE_PERIOD;
@@ -360,21 +424,17 @@ impl Gate {
                 }
             }
             Some((
-                ask,
+                _,
                 Waiting::U2f {
-                    app_id,
+                    request,
                     deadline,
                     asked,
                 },
             )) => {
                 if now >= *deadline {
                     // As a denial: the computer goes on asking.
-                    self.u2f = Some(U2fDecision {
-                        app_id: *app_id,
-                        operation: ask.operation,
-                        allowed: false,
-                        until: now + U2F_REFUSED,
-                    });
+                    self.u2f = Some(U2fDecision::refused(request.clone(), now));
+                    self.quiet_until = now + DENIAL_PAUSE;
                     self.waiting = None;
                 } else if now.saturating_sub(*asked) >= U2F_ABANDONED {
                     self.waiting = None;
@@ -388,15 +448,23 @@ impl Gate {
     /// A report from the authenticator: an answer to an allowed U2F request,
     /// other than "touch me", uses the permission up.
     pub(crate) fn answered(&mut self, report: &Report) {
-        if self.u2f.is_none_or(|d| !d.allowed) {
+        let Some(decision) = self.u2f.as_mut().filter(|d| d.allowed) else {
             return;
-        }
+        };
         if let Packet::Init {
-            command, len, data, ..
+            cid,
+            command,
+            len,
+            data,
         } = Packet::parse(report)
         {
+            if cid != decision.request.cid {
+                return;
+            }
             if command == Command::MSG && !(len == 2 && data.starts_with(&PRESENCE_NEEDED)) {
                 self.u2f = None;
+            } else if command == Command::MSG || command == Command::ERROR {
+                decision.in_flight = false;
             }
         }
     }
@@ -664,6 +732,129 @@ mod tests {
         assert!(relay.from_usb(&signature[1], T0));
         assert_eq!(send(&mut relay, &request, after(1300)), [wait]);
         assert!(relay.asking().is_some());
+    }
+
+    fn u2f_message(cid: u32, challenge: u8, p1: u8) -> Vec<Report> {
+        let mut apdu = vec![0, 2, p1, 0, 0, 0, 65];
+        apdu.extend([challenge; 32]);
+        apdu.extend([0xab; 32]);
+        apdu.push(0);
+        message(cid, Command::MSG, &apdu)
+    }
+
+    fn allowed_u2f() -> KeyRelay {
+        let mut relay = open();
+        send(&mut relay, &u2f_sign(), T0);
+        let id = relay.asking().unwrap().id;
+        relay.decide(id, true, T0);
+        relay
+    }
+
+    #[test]
+    fn a_u2f_permission_is_for_that_message_on_that_channel_one_at_a_time() {
+        for other in [
+            u2f_message(CID, 2, 3),
+            u2f_message(CID, 1, 8),
+            u2f_message(6, 1, 3),
+        ] {
+            let mut relay = allowed_u2f();
+            send(&mut relay, &other, T0);
+            assert!(to_key(&mut relay).is_empty());
+        }
+        let mut relay = allowed_u2f();
+        for _ in 0..4 {
+            send(&mut relay, &u2f_sign(), T0);
+        }
+        assert_eq!(to_key(&mut relay), u2f_sign());
+    }
+
+    #[test]
+    fn a_u2f_allow_after_the_deadline_is_a_denial() {
+        let mut relay = open();
+        send(&mut relay, &u2f_sign(), T0);
+        let id = relay.asking().unwrap().id;
+        let late = T0 + APPROVAL_TIMEOUT;
+        relay.decide(id, true, late);
+        send(&mut relay, &u2f_sign(), late);
+        assert!(to_key(&mut relay).is_empty());
+        assert_eq!(relay.asking(), None);
+    }
+
+    #[test]
+    fn nothing_is_asked_for_a_moment_after_a_denial_or_timeout() {
+        let request = message(CID, Command::CBOR, &assertion(0, None));
+        for timed_out in [false, true] {
+            let mut relay = open();
+            send(&mut relay, &request, T0);
+            let ended = if timed_out {
+                relay.poll(T0 + APPROVAL_TIMEOUT);
+                T0 + APPROVAL_TIMEOUT
+            } else {
+                let id = relay.asking().unwrap().id;
+                relay.decide(id, false, T0);
+                T0
+            };
+            let soon = ended + DENIAL_PAUSE - Duration::from_millis(1);
+            for again in [&request, &message(CID, Command::CBOR, &[7])] {
+                assert_eq!(
+                    send(&mut relay, again, soon),
+                    [answer(CID, Status::OPERATION_DENIED)]
+                );
+                assert_eq!(relay.asking(), None);
+            }
+            assert_eq!(
+                send(&mut relay, &u2f_sign(), soon),
+                [message(CID, Command::MSG, &PRESENCE_NEEDED)[0]]
+            );
+            assert_eq!(relay.asking(), None);
+            assert!(to_key(&mut relay).is_empty());
+            send(&mut relay, &request, ended + DENIAL_PAUSE);
+            assert!(relay.asking().is_some());
+        }
+    }
+
+    #[test]
+    fn a_reset_is_asked_about() {
+        let mut relay = open();
+        let reset = message(CID, Command::CBOR, &[7]);
+        send(&mut relay, &reset, T0);
+        let ask = relay.asking().unwrap();
+        assert_eq!((ask.operation, ask.site), (Operation::Reset, Name::Key));
+        assert!(to_key(&mut relay).is_empty());
+        relay.decide(ask.id, true, T0);
+        assert_eq!(to_key(&mut relay), reset);
+    }
+
+    #[test]
+    fn commands_that_are_not_known_reach_nothing() {
+        let mut relay = open();
+        for code in [0x02, 0x40, 0x42, 0x43, 0x7f] {
+            let command = Command::new(code);
+            if command == Command::ERROR {
+                continue;
+            }
+            assert_eq!(
+                send(&mut relay, &message(CID, command, &[1, 2, 3]), T0),
+                [error_packet(CID, ErrorCode::INVALID_CMD)],
+                "{code:#x}"
+            );
+        }
+        assert_eq!(
+            send(&mut relay, &message(CID, Command::CBOR, &[0x50]), T0),
+            [answer(CID, Status::INVALID_COMMAND)]
+        );
+        // `NFCCTAP_MSG` around a `makeCredential`.
+        let wrapped = message(CID, Command::MSG, &[0x80, 0x10, 0, 0, 1, 1]);
+        assert_eq!(
+            send(&mut relay, &wrapped, T0),
+            [message(CID, Command::MSG, &UNSUPPORTED)[0]]
+        );
+        assert!(to_key(&mut relay).is_empty());
+        for command in [Command::PING, Command::WINK, Command::LOCK] {
+            let passed = message(CID, command, &[1]);
+            assert!(send(&mut relay, &passed, T0).is_empty());
+            assert_eq!(to_key(&mut relay), passed);
+        }
     }
 
     #[test]

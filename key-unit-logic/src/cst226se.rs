@@ -1,8 +1,11 @@
 //! CST226SE capacitive touch controller, one finger, polled.
 //!
 //! It shares the I2C bus with the PMU, and the PMU decides about 5V, so the
-//! controller is **held in reset** whenever it is not wanted: the firmware
-//! wants it only while 5V is confirmed off. Its errors stay in here.
+//! controller is **held in reset** whenever it is not wanted. It is wanted
+//! while 5V is confirmed off, and while a request from the computer waits for
+//! approval, which is with 5V on. In the second case it is
+//! [held](Cst226se::hold_now) before 5V is switched off, so that it cannot jam
+//! the bus then. Its errors stay in here.
 //!
 //! The report layout follows SensorLib's `TouchDrvCST226.cpp`, the reset times
 //! its `reset()`; the orientation follows LilyGO's `CapacitiveTouch` example,
@@ -126,6 +129,11 @@ impl<I: I2c, R: OutputPin> Cst226se<I, R> {
             (State::Starting { .. } | State::Ready, false) => self.hold(now),
             _ => {}
         }
+    }
+
+    /// Puts the controller in reset at once, if it is out of it.
+    pub fn hold_now(&mut self, now: Duration) {
+        self.set_enabled(false, now);
     }
 
     fn hold(&mut self, now: Duration) {
