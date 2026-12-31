@@ -2,5 +2,6 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod ctap2;
 pub mod ctaphid;
 pub mod link;
