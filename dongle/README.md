@@ -8,6 +8,34 @@ unanswered when the link drops.
 
 No eFuses are written, and none may be.
 
+## Development and release builds
+
+**A development build must not hold a real pairing.** Any software on the
+computer can send `bootloader` to its console and then read or overwrite the
+whole flash, the pairing record included, without BOOT being touched. With the
+record it can stand in for the dongle or the key unit.
+
+`tools/flash.sh` makes a development build. Before pairing with a key unit that
+holds a real YubiKey:
+
+```sh
+tools/flash.sh --release
+```
+
+Then pair again: a record made under a development build may already have been
+copied, and flashing the app keeps it.
+
+A release build has no console and no command for the flasher. To reflash it,
+hold BOOT, press RESET, release BOOT, and pass the port
+(`tools/flash.sh [--release] /dev/cu.xxx`). Flashing a development build on top
+keeps the record, so run `espflash erase-flash` first, or pair again after going
+back to release.
+
+What a release build does not protect: the record is unencrypted in flash, so
+anyone holding the board can read it with BOOT + RESET. Not checked on hardware:
+whether software can reset the chip into download mode during the moment at
+power-up before the firmware takes the USB pins.
+
 ## Pairing
 
 Over USB only (`bridge_core::pairing`): the key unit, or `../ble-peer pair`
@@ -46,7 +74,7 @@ ln -sfn ~/.rustup/toolchains/esp/xtensa-esp32-elf-clang/*/esp-clang/lib ~/.espup
 
 ## First flash
 
-From this directory. Find the board's port with `espflash list-ports` (USB ID
+From this directory, the development build (add `--release` for the other). Find the board's port with `espflash list-ports` (USB ID
 `303a:1001`); check that it is the dongle and not another board.
 
 ```sh
@@ -74,7 +102,7 @@ tools/flash.sh
 This sends `bootloader` to the console. The dongle restarts with USB back on the
 built-in serial/JTAG controller for 120 s, and `espflash` flashes it from there.
 
-A release build (no `--features dev`) has no console: reflash with BOOT + RESET.
+A release build has no console: see above.
 
 ## Console (development build)
 

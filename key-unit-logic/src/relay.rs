@@ -369,6 +369,75 @@ mod tests {
         assert_eq!(relay.next_to_usb(T0), Some(cbor(0xc)));
     }
 
+    /// The authenticator refuses B and goes on with A.
+    #[test]
+    fn a_busy_answer_on_the_same_channel_does_not_forget_the_request_before_it() {
+        let mut relay = open();
+        for tag in [0xa, 0xb, 0xc] {
+            relay.from_link(cbor(tag));
+            assert_eq!(relay.next_to_usb(T0), Some(cbor(tag)));
+        }
+        assert!(relay.from_usb(&busy(5), T0));
+        assert!(relay.from_usb(&busy(5), T0));
+        relay.link_down(T0);
+        assert_eq!(relay.next_to_usb(T0), Some(cancel()));
+        relay.from_link(cbor(0xd));
+        assert_eq!(relay.next_to_usb(T0), None);
+        assert!(!relay.from_usb(&cbor(0xa), T0));
+        assert_eq!(relay.next_to_usb(T0), Some(cbor(0xd)));
+    }
+
+    #[test]
+    fn a_busy_answer_after_the_link_dropped_leaves_the_drain() {
+        let mut relay = open();
+        for tag in [0xa, 0xb] {
+            relay.from_link(cbor(tag));
+            assert_eq!(relay.next_to_usb(T0), Some(cbor(tag)));
+        }
+        relay.link_down(T0);
+        assert_eq!(relay.next_to_usb(T0), Some(cancel()));
+        relay.from_link(cbor(0xc));
+        assert!(!relay.from_usb(&busy(5), T0));
+        assert_eq!(relay.next_to_usb(T0), None);
+        assert!(!relay.from_usb(&cbor(0xa), T0));
+        assert_eq!(relay.next_to_usb(T0), Some(cbor(0xc)));
+    }
+
+    #[test]
+    fn a_busy_answer_to_the_only_request_ends_it() {
+        let mut relay = open();
+        relay.from_link(cbor(0xa));
+        assert_eq!(relay.next_to_usb(T0), Some(cbor(0xa)));
+        assert!(relay.from_usb(&busy(5), T0));
+        assert!(!relay.from_usb(&cbor(0xa), T0));
+        relay.link_down(T0);
+        assert_eq!(relay.next_to_usb(T0), None);
+    }
+
+    /// `INIT` aborts what came before, so there is nothing left behind it.
+    #[test]
+    fn init_on_a_channel_replaces_the_request_on_it() {
+        let mut relay = open();
+        for report in [cbor(0xa), init_request(5, &[1; 8])] {
+            relay.from_link(report);
+            assert_eq!(relay.next_to_usb(T0), Some(report));
+        }
+        assert!(relay.from_usb(&busy(5), T0));
+        assert!(!relay.from_usb(&cbor(0xa), T0));
+    }
+
+    #[test]
+    fn a_later_request_that_is_not_refused_ends_the_channel_when_answered() {
+        let mut relay = open();
+        for tag in [0xa, 0xb] {
+            relay.from_link(cbor(tag));
+            assert_eq!(relay.next_to_usb(T0), Some(cbor(tag)));
+        }
+        assert!(relay.from_usb(&cbor(0xb), T0));
+        relay.link_down(T0);
+        assert_eq!(relay.next_to_usb(T0), None);
+    }
+
     #[test]
     fn an_answered_request_is_not_cancelled() {
         let mut relay = open();
@@ -444,6 +513,22 @@ mod tests {
         relay.open();
         assert_eq!(relay.from_link(cbor(0xb)), None);
         assert_eq!(relay.next_to_usb(T0), Some(cbor(0xb)));
+    }
+
+    #[test]
+    fn a_reply_reaches_the_computer_after_a_later_request_was_refused() {
+        let (a, b) = (cbor(0xa), cbor(0xb));
+        let (mut dongle, mut key) = (DongleRelay::new(), open());
+        dongle.link_up();
+        for report in [a, b] {
+            assert_eq!(dongle.from_host(&report), FromHost::Forward(None));
+            key.from_link(report);
+            assert_eq!(key.next_to_usb(T0), Some(report));
+        }
+        for reply in [busy(5), cbor(0xaa)] {
+            assert!(key.from_usb(&reply, T0));
+            assert!(dongle.from_key(&reply));
+        }
     }
 
     /// The reviewer's sequence, through both boards.

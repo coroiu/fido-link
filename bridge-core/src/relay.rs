@@ -32,7 +32,12 @@ pub fn refusal(report: &Report) -> Option<Report> {
 #[derive(Clone, Copy)]
 struct Request {
     cid: u32,
+    /// `CBOR` if any request still waited for on the channel is.
     command: Command,
+    /// Later requests on the channel, sent while one was still unanswered.
+    /// Each may be refused with `CHANNEL_BUSY`, which leaves that one waited
+    /// for.
+    behind: u8,
     /// Response bytes still to come, once the response has started.
     left: Option<usize>,
     /// The caller's mark, for when to stop waiting.
@@ -93,14 +98,24 @@ impl Outstanding {
         if command == Command::CANCEL || command == Command::ERROR {
             return None;
         }
-        self.take(cid);
-        self.put(Request {
+        let mut request = Request {
             cid,
             command,
+            behind: 0,
             left: None,
             until: 0,
-        })
-        .map(|old| error_packet(old.cid, ErrorCode::OTHER))
+        };
+        // `INIT` ends what the channel was doing.
+        if let Some(earlier) = self.take(cid).filter(|_| command != Command::INIT) {
+            request.behind = earlier.behind.saturating_add(1);
+            // The earlier response may have started.
+            request.left = earlier.left;
+            if earlier.command == Command::CBOR {
+                request.command = Command::CBOR;
+            }
+        }
+        self.put(request)
+            .map(|old| error_packet(old.cid, ErrorCode::OTHER))
     }
 
     /// A report on its way back. Returns whether anything was owed it.
@@ -110,6 +125,14 @@ impl Outstanding {
             return false;
         };
         match packet {
+            // It refuses a later request: the earlier one goes on.
+            Packet::Init { command, data, .. }
+                if command == Command::ERROR
+                    && data.first() == Some(&ErrorCode::CHANNEL_BUSY.0)
+                    && request.behind > 0 =>
+            {
+                request.behind -= 1;
+            }
             Packet::Init { command, len, .. } if command != Command::KEEPALIVE => {
                 request.left = Some(usize::from(len).saturating_sub(INIT_DATA_LEN));
             }

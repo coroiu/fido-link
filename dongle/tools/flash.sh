@@ -1,22 +1,41 @@
 #!/usr/bin/env bash
-# Build the development firmware and flash it without touching the board (macOS).
+# Build the dongle firmware and flash it (macOS).
 #
-#   tools/flash.sh                 the running firmware hands USB to the flasher
-#   tools/flash.sh /dev/cu.xxx     flash a board already on serial/JTAG or in
-#                                  download mode (first flash)
+#   tools/flash.sh [--release] [/dev/cu.xxx]
 #   tools/flash.sh --features plaintext-link [/dev/cu.xxx]
-#                                  with the unencrypted link (see README.md)
+#
+# Without a port, the running development build hands USB to the flasher. With
+# one, the board on it is flashed: already on serial/JTAG, or in download mode.
+#
+# The default is the development build. It lets software on the computer reach
+# the flash, pairing record included, without BOOT: never pair it for real use.
+#
+#   --release    no console, so nothing on the computer can ask for the flasher.
+#                The next flash then needs BOOT + RESET and a port.
+#   --features   added to the development build; plaintext-link is the
+#                unencrypted link (see README.md)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 gcc_bin=$(echo "$HOME"/.rustup/toolchains/esp-1.100/xtensa-esp-elf/*/xtensa-esp-elf/bin)
 export PATH="$gcc_bin:$PATH"
 features=dev
-if [[ ${1:-} == --features ]]; then
+case ${1:-} in
+--release)
+    features=
+    shift
+    ;;
+--features)
     features=dev,${2:?feature name}
     shift 2
+    ;;
+esac
+# A mistyped or second option must not be taken for the port.
+if [[ $# -gt 1 || ${1:-} == -* ]]; then
+    echo "usage: tools/flash.sh [--release | --features NAME] [port]" >&2
+    exit 2
 fi
-cargo build --release --features "$features"
+cargo build --release ${features:+--features "$features"}
 
 ports() { ls /dev/cu.usbmodem* 2>/dev/null | sort || true; }
 
@@ -24,7 +43,8 @@ port=${1:-}
 if [[ -z $port ]]; then
     console=$(ports | grep -m1 '/dev/cu\.usbmodemFL01' || true)
     if [[ -z $console ]]; then
-        echo "No dongle console found. Pass the serial/JTAG port, see README.md." >&2
+        echo "No dongle console found. Hold BOOT, press RESET, release BOOT, and pass" >&2
+        echo "the port that appears (espflash list-ports)." >&2
         exit 1
     fi
     before=$(ports)
@@ -44,3 +64,10 @@ fi
 
 espflash flash --non-interactive --chip esp32s3 --port "$port" \
     target/xtensa-esp32s3-none-elf/release/dongle
+
+if [[ -z $features ]]; then
+    echo "Release build flashed. If the FIDO device does not appear, press RESET."
+    echo "A pairing made under a development build may have been read: pair again."
+else
+    echo "Development build flashed: do not give it a pairing you rely on."
+fi
