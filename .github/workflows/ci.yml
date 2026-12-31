@@ -1,27 +1,52 @@
 name: CI
 
-on: [push, workflow_dispatch]
+# The repository is private, so runner minutes cost: pushes that only touch
+# notes are skipped, and a newer push to a branch cancels the run before it.
+on:
+  push:
+    paths-ignore: ["**.md", ".beads/**", ".claude/**", ".planning/**", ".research/**"]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
   RUST_VERSION: "1.98.0"
+  # The Xtensa toolchains, as in the READMEs: `esp` builds the key unit,
+  # `esp-1.100` the dongle (esp-hal needs Rust 1.100).
+  ESP_RUST_VERSION: "1.97.0.0"
+  ESP_DONGLE_RUST_VERSION: "1.100.0.0"
+  ESPUP_VERSION: "0.19.0"
+  ESPUP_SHA256: f31411c64dffff4da0f0e23c432b9a5fda48942ff8695b8b21009ceb7007bcc0
+  LDPROXY_VERSION: "0.3.4"
 
 jobs:
-  # Host crates only: the firmware crates need the Xtensa toolchains.
   host:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        crate: [bridge-core, key-unit-logic, emulator, dev-push]
+        crate: [bridge-core, key-unit-logic, emulator, dev-push, ble-peer]
     defaults:
       run:
         working-directory: ${{ matrix.crate }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ${{ matrix.crate }}/target
+          key: host-${{ matrix.crate }}-${{ env.RUST_VERSION }}-${{ hashFiles(format('{0}/Cargo.lock', matrix.crate)) }}
+          restore-keys: host-${{ matrix.crate }}-${{ env.RUST_VERSION }}-
       - name: Install Rust
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
@@ -31,6 +56,122 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libx11-dev libxcursor-dev libxkbcommon-dev libwayland-dev
+      # Linux builds of btleplug and hidapi; the tool itself is used on macOS.
+      - name: Install BLE and HID libraries
+        if: matrix.crate == 'ble-peer'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev libudev-dev
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+
+  # Built only: nothing here runs on a board.
+  dongle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: dongle
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Cache the Xtensa toolchain
+        id: toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.rustup/toolchains/esp-1.100
+          key: xtensa-${{ runner.os }}-${{ env.ESP_DONGLE_RUST_VERSION }}-espup${{ env.ESPUP_VERSION }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            dongle/target
+          key: dongle-${{ env.ESP_DONGLE_RUST_VERSION }}-${{ env.RUST_VERSION }}-${{ hashFiles('dongle/Cargo.lock') }}
+          restore-keys: dongle-${{ env.ESP_DONGLE_RUST_VERSION }}-${{ env.RUST_VERSION }}-
+      # First the library tests on the PC: they need no Xtensa toolchain.
+      - name: Test the library on the host
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy
+          cargo "+$RUST_VERSION" clippy --lib --tests --locked --features dev --target x86_64-unknown-linux-gnu -- -D warnings
+          cargo "+$RUST_VERSION" test --lib --locked --features dev --target x86_64-unknown-linux-gnu
+      - name: Install the Xtensa toolchain
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/espup" \
+            "https://github.com/esp-rs/espup/releases/download/v$ESPUP_VERSION/espup-x86_64-unknown-linux-gnu"
+          echo "$ESPUP_SHA256  $RUNNER_TEMP/espup" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/espup"
+          "$RUNNER_TEMP/espup" install --name esp-1.100 --toolchain-version "$ESP_DONGLE_RUST_VERSION" \
+            --targets esp32s3 --export-file "$RUNNER_TEMP/export-esp.sh"
+          cp "$RUNNER_TEMP/export-esp.sh" "$HOME/.rustup/toolchains/esp-1.100/export-esp.sh"
+      - run: cargo fmt --check
+      - name: Clippy and build
+        run: |
+          . "$HOME/.rustup/toolchains/esp-1.100/export-esp.sh"
+          cargo clippy --release --locked -- -D warnings
+          cargo clippy --release --locked --features dev -- -D warnings
+          cargo clippy --release --locked --features plaintext-link -- -D warnings
+          cargo build --release --locked
+          cargo build --release --locked --features dev
+
+  key-unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: key-unit
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # ESP-IDF's Python environment is tied to the runner's Python.
+      - id: python
+        run: echo "version=$(python3 -c 'import platform; print(platform.python_version())')" >> "$GITHUB_OUTPUT"
+      - name: Cache the Xtensa toolchain and ldproxy
+        id: toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.rustup/toolchains/esp
+            ~/.cargo/bin/ldproxy
+          key: xtensa-${{ runner.os }}-${{ env.ESP_RUST_VERSION }}-espup${{ env.ESPUP_VERSION }}-ldproxy${{ env.LDPROXY_VERSION }}
+      # `.cargo/config.toml` pins the ESP-IDF version, and esp-idf-sys installs
+      # it into ~/.espressif when it is missing.
+      - name: Cache ESP-IDF
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.espressif
+            !~/.espressif/dist
+          key: espidf-${{ runner.os }}-py${{ steps.python.outputs.version }}-${{ hashFiles('key-unit/.cargo/config.toml') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            key-unit/target
+          key: key-unit-${{ env.ESP_RUST_VERSION }}-py${{ steps.python.outputs.version }}-${{ hashFiles('key-unit/Cargo.lock', 'key-unit/.cargo/config.toml', 'key-unit/sdkconfig.defaults', 'key-unit/partitions.csv') }}
+          restore-keys: key-unit-${{ env.ESP_RUST_VERSION }}-py${{ steps.python.outputs.version }}-
+      - name: Install the Xtensa toolchain and ldproxy
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/espup" \
+            "https://github.com/esp-rs/espup/releases/download/v$ESPUP_VERSION/espup-x86_64-unknown-linux-gnu"
+          echo "$ESPUP_SHA256  $RUNNER_TEMP/espup" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/espup"
+          "$RUNNER_TEMP/espup" install --name esp --toolchain-version "$ESP_RUST_VERSION" \
+            --targets esp32s3 --export-file "$RUNNER_TEMP/export-esp.sh"
+          cp "$RUNNER_TEMP/export-esp.sh" "$HOME/.rustup/toolchains/esp/export-esp.sh"
+          # Not from this directory, whose config builds for the board.
+          cd "$RUNNER_TEMP"
+          cargo "+stable" install ldproxy --version "$LDPROXY_VERSION" --locked
+      - run: cargo fmt --check
+      - name: Clippy and build
+        run: |
+          . "$HOME/.rustup/toolchains/esp/export-esp.sh"
+          cargo build --release --locked
+          cargo clippy --release --locked -- -D warnings
+          cargo clippy --release --locked --features plaintext-link -- -D warnings
