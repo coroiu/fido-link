@@ -16,10 +16,10 @@ Use a YubiKey wirelessly: a dongle in the computer, a battery-powered key unit h
 - No known example of a YubiKey on a T-Display-S3-Pro.
 - 5V under load: from schematic and datasheet only.
 - Radio and USB host together on the key unit, including RAM.
-- ESP-NOW between ESP-IDF and esp-radio.
+- BLE between ESP-IDF and the esp-hal radio stack.
 
 ## Open
-- Radio: ESP-NOW or BLE.
+- Link encryption: Double Ratchet or Noise with a rotating pre-shared key.
 - YubiKey model and connector.
 
 ## After the MVP bridge (in order)
@@ -38,3 +38,5 @@ To do: approve or deny on the key, auto-lock out of range, activity log, TOTP co
 Shelved: pairing several computers.
 Also to do: YubiKey sleep (measure startup), auto brightness, diagnostics, forget-all menu item, low battery warning, site icons, WiFi developer mode (logs and updates, off by default), web companion.
 Research: host app instead of the dongle. Pairing is always over USB.
+Last: web companion (through the dongle), native companion for site icons.
+Early: WiFi developer updates, so firmware can be flashed without anyone at the boards. No per-update approval.
