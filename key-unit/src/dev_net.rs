@@ -20,6 +20,7 @@ use key_unit_logic::devupdate::{self, parse_key, Hello, Served, Stream, Verifyin
 use log::{error, info, warn};
 
 use crate::ota::{Running, Updater};
+use crate::stack::Watch;
 use crate::{uptime, wifi_log};
 
 const SSID: Option<&str> = option_env!("WIFI_SSID");
@@ -40,6 +41,7 @@ const FLUSH: Duration = Duration::from_millis(500);
 const CHUNK: usize = 4096;
 /// Signature verification and hashing run on this thread.
 const STACK: usize = 16 * 1024;
+static STACK_WATCH: Watch = Watch::new("dev-net", STACK);
 
 /// Zero until there is an address.
 static IP: AtomicU32 = AtomicU32::new(0);
@@ -194,6 +196,7 @@ fn run(mut wifi: BlockingWifi<EspWifi<'static>>, key: Option<VerifyingKey>, runn
                 }
             }
         }
+        STACK_WATCH.check();
         std::thread::sleep(POLL);
     }
 }

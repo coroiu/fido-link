@@ -15,6 +15,7 @@ use key_unit_logic::yubikey::{self, Job, Progress};
 use log::error;
 
 use crate::entropy::Random;
+use crate::stack::Watch;
 use crate::usb_host::{self, Port};
 
 /// P-256 and the CTAP2 buffers.
@@ -55,6 +56,8 @@ impl Worker {
                 // Boxed: a large value, built once.
                 let mut client = Box::new(Client::new(transport, Random { wifi }));
                 let outcome = yubikey::run(job, &mut client);
+                // A thread per job: a watch per job, so that each one logs.
+                Watch::new("yubikey-job", STACK).check();
                 let _ = tell.send(Progress::Done(outcome));
             })?;
         Ok(Self {

@@ -157,6 +157,8 @@ pub struct World {
     pub boost_fault: bool,
     /// The PMU does not answer.
     pub i2c_dead: bool,
+    /// The battery reading fails.
+    pub adc_fault: bool,
     /// Writes cannot clear the 5V enable bit.
     pub stuck_on: bool,
     pub battery_mv: u16,
@@ -228,6 +230,7 @@ impl Default for World {
             key_touched: false,
             boost_fault: false,
             i2c_dead: false,
+            adc_fault: false,
             stuck_on: false,
             battery_mv: 3900,
             signal: Some(-55),
@@ -392,6 +395,9 @@ impl I2c for FakePmu {
             return Err(ErrorKind::Other);
         }
         match operations {
+            [Operation::Write([REG_VBAT]), Operation::Read(_)] if world.adc_fault => {
+                return Err(ErrorKind::Other)
+            }
             [Operation::Write([register]), Operation::Read([out])] => *out = world.read(*register),
             [Operation::Write([register, value])] => world.write(*register, *value),
             _ => return Err(ErrorKind::Other),
@@ -1039,6 +1045,11 @@ impl Sim {
     /// Whether the touch controller would be out of reset.
     pub fn wants_touch(&self) -> bool {
         self.app.wants_touch(&self.pmu)
+    }
+
+    /// The diagnostics log, newest first.
+    pub fn recent(&self) -> Vec<&'static str> {
+        self.app.recent().lines().map(|(line, _)| line).collect()
     }
 
     /// What the diagnostics screen says, showing or not.

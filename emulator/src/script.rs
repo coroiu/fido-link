@@ -273,6 +273,13 @@ impl Script {
                     return Err(format!("diagnostics do not contain {wanted:?}: {text}").into());
                 }
             }
+            ["expect", "log", ..] => {
+                let wanted = words[2..].join(" ");
+                let got = self.sim.recent().join(" / ");
+                if !got.contains(&wanted) {
+                    return Err(format!("the log does not contain {wanted:?}: {got}").into());
+                }
+            }
             _ => return Err(format!("unknown command: {line}").into()),
         }
         Ok(())
@@ -374,6 +381,7 @@ impl Script {
                 "retries" => world.key.retries = value.parse()?,
                 "boost-fault" => world.boost_fault = switch(value)?,
                 "i2c-dead" => world.i2c_dead = switch(value)?,
+                "adc-fault" => world.adc_fault = switch(value)?,
                 "stuck-on" => world.stuck_on = switch(value)?,
                 "net-stuck" => world.net_stuck = switch(value)?,
                 "battery" => world.battery_mv = value.parse()?,
@@ -534,6 +542,38 @@ mod tests {
             "set cable on; press power; wait 2000; expect text REFUSED; \
              expect diag LAST ERROR 5V REFUSED: USB IN; set cable off; \
              press power; wait 500; expect 5v on; expect diag 5V REFUSED",
+        );
+    }
+
+    #[test]
+    fn diagnostics_log_lists_what_happened() {
+        let mut script = script();
+        run(
+            &mut script,
+            "set cable on; press power; wait 2000; expect log 5V REFUSED: USB IN / ; \
+             expect log STARTED; set cable off; press power; wait 500; \
+             expect log 5V ON / ; expect log 5V REFUSED: USB IN; press power; wait 500; \
+             expect log 5V OFF / ; tap 111 240; tap 111 201; \
+             expect menu DIAGNOSTICS; tap 111 393; expect menu LOG; \
+             tap 111 450; expect menu DIAGNOSTICS",
+        );
+    }
+
+    #[test]
+    fn a_failed_battery_reading_keeps_the_error_that_says_more() {
+        run(
+            &mut script(),
+            "set yubikey off; press power; expect 5v on; set boost-fault on; \
+             set adc-fault on; wait 1100; expect 5v off; expect log PMU READ FAILED / ; \
+             expect log 5V FAULT; wait 3000; expect diag LAST ERROR 5V FAULT",
+        );
+    }
+
+    #[test]
+    fn a_failed_battery_reading_alone_is_the_last_error() {
+        run(
+            &mut script(),
+            "set adc-fault on; wait 3000; expect diag LAST ERROR PMU READ FAILED",
         );
     }
 

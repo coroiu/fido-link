@@ -63,6 +63,9 @@ whole NVS partition and writes the menu settings back (WiFi calibration is
 redone). If the power goes during that, the settings may be back at their
 defaults. Not possible while an update is on trial.
 
+A power cut during that erase, or an erase that fails, can leave the old key
+bytes readable in flash: do not count on forgetting to remove them.
+
 The dongle is not told and **keeps its record** until it is paired again. It
 cannot be used with this key unit until then: nothing here can answer it.
 **Built and tested on the host only.**
@@ -175,6 +178,9 @@ Limits:
 - While a registration or sign-in waits for approval, see Approval above.
 - While 5V is off, a tap opens the menu: **Device**, **YubiKey**, diagnostics
   and activity (above).
+- Diagnostics, `LOG`: the last 7 things that happened or went wrong, newest
+  first, each with how long ago. Only the firmware's own fixed texts, kept in
+  RAM only.
 - YubiKey: set or change the PIN (digits only on the pad), list and delete
   passkeys, info, reset. Each operation switches 5V on, does its job and
   switches it off, so a reset always follows a fresh power-up. Either button
@@ -216,61 +222,159 @@ Limits:
 ## Known gaps
 
 - The YubiKey menu job runs on its own thread, not watched by the watchdog; the
-  control loop gives up on it after 60 s. Its stack use is unmeasured.
+  control loop gives up on it after 60 s. Its stack use is unmeasured (32 KB;
+  see the checklist).
 - The task watchdog only watches the main task. A hang of the USB client or
   daemon task does not reboot, so removing the device may then go unnoticed and
   5V stays on. Press a button to switch it off.
 
 ## Bring-up checklist
 
-Battery connected. Note what you see at each step.
+Nothing here has run on a board. Do the parts in order and note what you see at
+each step. **A real YubiKey goes in only after part A has passed**, and until
+part E has passed only a spare or empty one. Accounts are throwaway ones.
 
-1. Flash over USB. Screen is lit, portrait, text is upright, not mirrored, not clipped,
-   white on black. Battery voltage is plausible.
-2. With USB still connected, press the 5V button (GPIO12; "the button" below): it must show `REFUSED`.
-   Measure that VBUS stays at the computer's voltage.
+Battery connected, meter on VBUS. Once USB is in host mode the log only comes
+over WiFi: from step 6 on keep `./dev.sh logs` running and save it. To reflash:
+unplug the YubiKey, wait for `5V off`, then BOOT + RESET.
+
+What to read in the log:
+
+- `5V on, took N ms`, `device after N ms`, `CTAPHID_INIT finished N ms after 5V
+  on`. A menu job gives the YubiKey 10 s from `5V on` to answer `INIT`; the task
+  watchdog gives switching on 10 s.
+- `stack NAME: N of M bytes unused`, each time a task reaches a new low. Treat
+  less than a quarter of `M` unused as too little and file a bead.
+
+### A. 5V and I2C safety, no YubiKey
+
+1. Flash over USB with `./dev.sh flash`, so that WiFi is built in (set up once
+   as in [WiFi developer mode](#wifi-developer-mode)). Screen is lit, portrait,
+   text is upright, not mirrored, not clipped, white on black. Battery voltage is
+   plausible.
+2. With USB still connected, press the 5V button (GPIO12; "the button" below):
+   it must show `REFUSED`. VBUS stays at the computer's voltage.
 3. Unplug USB (board stays on by battery), nothing in the port. Press the
-   button: `5V on`. Measure about 5 V on VBUS. After 30 s: `5V off`, 0 V.
-4. Screen says `Dev mode off`, and the board is not on the network. Hold BOOT:
-   it restarts and shows `Dev mode ON` with an address; `./dev.sh logs` shows
-   lines. Hold BOOT again: off. Press RESET: still off. Turn it on again.
-5. Connect the YubiKey (with a C-to-A adapter if needed), press the button.
-   Expect `1050:xxxx`, a product name and a HID interface (class 03) with IN
-   and OUT endpoints of 64 bytes, then `INIT ok:` with a channel, protocol 2
-   and the YubiKey's firmware version. Note the reply.
-6. Leave it for 5 minutes: 5V stays on (watchdog really disabled).
-7. Unplug the YubiKey: `5V off: device removed`, 0 V. Repeat step 5 twice.
-8. Press RESET while 5V is on: 5V goes off at boot.
-9. Power cycle and check that step 5 also works from a cold start on battery.
-10. With 5V off, press GPIO16 (note which physical button it is): the art is
-    upright with the laptop at the top, not mirrored or clipped, and the colours
-    match `all.png` (below). The animation is smooth and buttons still react.
-    The eleventh press brings back the status screen, upright and complete.
+   button: `5V on`, about 5 V on VBUS. After 30 s: `5V off`, 0 V.
+4. Switch 5V on and press RESET: 5V goes off at boot, 0 V.
+5. Switch 5V on and press the button (and again with GPIO16): 0 V each time.
+6. Developer mode: the screen says `Dev mode off` and the board is not on the
+   network. Hold BOOT: it restarts and shows `Dev mode ON` with an address, and
+   `./dev.sh logs` shows lines. Hold BOOT again: off. Press RESET: still off.
+   Turn it on again.
+7. Touch, 5V off: a tap opens the menu where you touch (rows are hit under the
+   finger, not mirrored), lifting is seen, and drags scroll. Leave the menu open
+   untouched for a minute: nothing is tapped by itself and the battery line
+   keeps updating (polling while idle does not jam the bus).
+8. Touch controller reset: with a finger held on the screen press the button.
+   5V comes on, and pressing again takes it to 0 V. With a scope or analyser,
+   check that GPIO13 low frees SDA and SCL while the finger is down. **If 5V
+   ever stays on, stop here.**
 
-11. Developer mode, with the YubiKey connected and 5V on: `./dev.sh push
-    <address>`. 5V goes off before the restart, and the command ends with
+### B. Spare YubiKey: host, power
+
+Use a C-to-A adapter if needed.
+
+9. Plug it in, press the button. Expect `1050:xxxx`, a product name and a HID
+   interface (class 03) with IN and OUT endpoints of 64 bytes, then `INIT ok:`
+   with a channel, protocol 2 and the firmware version. Note the reply line and
+   both times.
+10. Leave it for 5 minutes: 5V stays on (PMU watchdog really disabled).
+11. Unplug the YubiKey: `5V off: device removed`, 0 V. Repeat step 9 twice.
+12. Power cycle: step 9 also works from a cold start on battery.
+13. Press RESET while 5V is on: 0 V.
+
+### C. Screen, settings, updates
+
+14. 5V off, press GPIO16 (note which physical button it is): the art is upright
+    with the laptop at the top, not mirrored or clipped, colours match `all.png`
+    (below), the animation is smooth and buttons still react. The eleventh press
+    brings back the status screen, complete.
+15. Backlight: brightness changes through its five steps and the screen goes
+    dark on time. A V1.0 board only switches on and off; note the board version.
+    A tap on the dark screen only wakes it.
+16. Automatic brightness, 5V off: cover the sensor, then shine a lamp on it. The
+    screen dims and brightens in steps without visible blinking and does not
+    hunt in steady light. Check the sensor right after boot and in direct sun,
+    and note the light counts from the `backlight` log lines: the thresholds are
+    uncalibrated.
+17. NVS settings: change screen off time, brightness and approval, press RESET:
+    all three are kept.
+18. Developer mode update, YubiKey connected and 5V on: `./dev.sh push
+    <address>`. 5V goes off before the restart and the command ends with
     `confirmed`. Push again: it moves back to the other slot.
-12. Rollback: build with a wrong `WIFI_PASS` (edit a copy of `dev.env`, set
-    `FIDO_LINK_DEV_ENV`) and push. After about 2 minutes the command reports that
-    the previous image is running.
-13. Push again and press RESET during the first seconds of the new image: the
+19. Rollback: build with a wrong `WIFI_PASS` (edit a copy of `dev.env`, set
+    `FIDO_LINK_DEV_ENV`) and push. After about 2 minutes the command reports
+    that the previous image is running.
+20. Push again and press RESET during the first seconds of the new image: the
     previous one comes back.
-14. Backlight: brightness changes through its five steps and the screen goes
-    dark on time. A V1.0 board only switches on and off.
-14a. Automatic brightness, 5V off: cover the sensor, then shine a lamp on it.
-    The screen dims and brightens in steps without visible blinking, and does
-    not hunt in steady light. The thresholds are uncalibrated.
-15a. Approval, with 5V on and the dongle linked: sign in on a test site. The
-    question shows, `ALLOW` by tap works and 5V stays on. Deny by tap, by
-    GPIO16 and by waiting 30 s. Press GPIO12 during a question: 5V goes off and
-    reads 0 V. Repeat with a finger on the screen.
-15. Touch: a tap opens the menu where you touch (rows are hit under the finger,
-    not mirrored), lifting is seen, and a dark screen wakes. Press GPIO12 while
-    a finger is on the screen: 5V still comes on and goes off.
-16. **Spare or empty YubiKey only.** Menu, YubiKey: `INFO` matches the key. Set
-    a PIN, change it, enter a wrong one once. List passkeys, delete one. Reset
-    (hold, then touch) and check that the list is empty. Measure VBUS at 0 V
-    after each.
+
+### D. Pairing and the link
+
+Flash the dongle first (`../dongle/README.md`; a release build before pairing a
+key unit that will hold a real YubiKey).
+
+21. Pair, as in [Pairing](#pairing): `PAIRED`, then unplug the dongle and 5V
+    goes off. Try once without pressing the dongle's button: it fails after 30 s
+    and GPIO12 tries again.
+22. Plug the dongle into the computer. Diagnostics shows `LINK` `UP` and a
+    signal, and `LOG` has `LINK UP`.
+23. Approval off (menu, Device), 5V on with the spare YubiKey: register and sign
+    in at webauthn.io, touching the YubiKey. Note how long each takes. This is
+    the first run through the sealed link.
+24. 5V off: a sign-in gets an error and 5V stays off.
+25. Link drops: during a sign-in, and again while idle, power the dongle off (or
+    carry the key unit out of range) and back. The computer gets an error or
+    times out, nothing hangs, the link comes back by itself, `LOG` has `LINK
+    DOWN`, and the next sign-in works without pressing RESET. Also restart the
+    key unit, then only the dongle.
+26. Unplug the YubiKey during a sign-in: an error at the computer, 0 V.
+
+### E. Approval, activity log, U2F
+
+27. Approval on (the default), 5V on, linked: sign in. The question shows the
+    site, `ALLOW` by tap works and 5V stays on. **The YubiKey's touch comes
+    after the tap**: it must not ask for a touch before `ALLOW`.
+28. Deny by tap, by GPIO16 and by waiting 30 s: each is refused at the computer
+    and the YubiKey does not blink.
+29. Press GPIO12 during a question: 5V goes off and reads 0 V. Repeat with a
+    finger on the screen.
+30. A site that only speaks U2F: register and sign in. The question shows the
+    hash, and works as above.
+31. Menu, `ACTIVITY`: the requests above are listed newest first with the right
+    site and `ALLOWED`, `DENIED` or `TIMED OUT`. Press RESET: the list is empty.
+
+### F. YubiKey menu
+
+**Spare or empty YubiKey only.** Menu, YubiKey.
+
+32. `INFO` matches the key. Note `stack yubikey-job`.
+33. Set a PIN, change it, enter a wrong one once, list passkeys, delete one,
+    noting `stack yubikey-job` (32 KB) after each. Measure VBUS at 0 V after
+    each. **No PIN change or reset on a real key until these marks leave
+    headroom.**
+34. Reset (hold, then touch) and check that the list is empty.
+
+### G. Diagnostics, battery, forgetting
+
+35. Menu, Diagnostics: link, battery, `5V` `OFF`, last error and version are
+    right. `LOG` lists what you did, newest first, with plausible ages.
+36. Low battery (below 3600 mV for 3 s, clear again at 3700 mV), when the cell
+    runs down by itself: the screen lights once, `LOW BATTERY` shows on the
+    status screen and the menu, and may go dark again.
+37. Forget the dongle (menu, Device, hold 3 s): the board restarts, diagnostics
+    says `NOT PAIRED`, the dongle no longer connects, the activity log is empty
+    and screen off time, brightness and approval are as before (NVS erase and
+    settings restore; WiFi still comes up). A power cut during the erase can
+    leave the old key bytes in flash, so this is not proof they are gone.
+38. Pair again and sign in once.
+
+### Stacks
+
+After all of the above, note the last `stack` line for `main`, `ble`,
+`ble-setup`, `dev-net`, `usb-client`, `usb-daemon` and `yubikey-job`. The
+`dev-net` mark only counts after an update has been pushed. NimBLE's own host
+task is not logged.
 
 ## Screens without a board
 
