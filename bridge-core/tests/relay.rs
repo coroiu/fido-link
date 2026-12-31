@@ -131,3 +131,13 @@ fn the_dongle_refuses_without_a_link_and_reports_a_lost_one() {
     relay.from_key(&ping);
     assert_eq!(relay.link_down().count(), 0);
 }
+
+#[test]
+fn a_companion_frame_has_its_own_type_and_the_same_length() {
+    let mut out = [0; MAX_FRAME_LEN];
+    let bytes = Frame::Companion([5; 64]).encode(&mut out);
+    assert_eq!(bytes[0], 0x82);
+    assert_eq!(bytes.len(), MAX_FRAME_LEN);
+    assert_eq!(Frame::decode(bytes), Ok(Frame::Companion([5; 64])));
+    assert_eq!(Frame::decode(&bytes[..64]), Err(FrameError::WrongLength));
+}

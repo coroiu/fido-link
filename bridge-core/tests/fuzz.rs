@@ -8,6 +8,7 @@ use std::convert::Infallible;
 use std::time::Duration;
 
 use bridge_core::approval;
+use bridge_core::companion::{self, decode_answer, decode_request, DongleCompanion, Inbox};
 use bridge_core::ctap2::{Client, HidTransport, Permissions, Pin, ReportPipe, Transport};
 use bridge_core::ctaphid::{
     Command, Exchange, Fragmenter, InitResponse, Packet, Reassembler, Report, Responder,
@@ -117,6 +118,28 @@ fn report() -> impl Strategy<Value = Report> {
         report[7..].copy_from_slice(&data);
         report
     })
+}
+
+/// Mostly the companion channel, so that messages come together.
+fn companion_report() -> impl Strategy<Value = Report> {
+    (
+        report(),
+        prop::bool::weighted(0.8),
+        prop_oneof![3 => Just(0xc1u8), 2 => 0u8..2, 1 => any::<u8>()],
+        0u8..120,
+    )
+        .prop_map(|(mut report, ours, kind, len)| {
+            if ours {
+                report[..4].copy_from_slice(&companion::CHANNEL.to_be_bytes());
+                report[4] = kind;
+                if kind & 0x80 != 0 {
+                    report[5..7].copy_from_slice(&u16::from(len).to_be_bytes());
+                    // Version and a small ID, so that answers match.
+                    report[7..10].copy_from_slice(&[companion::VERSION, 0, len & 1]);
+                }
+            }
+            report
+        })
 }
 
 fn reports() -> impl Strategy<Value = Vec<Report>> {
@@ -351,6 +374,48 @@ proptest! {
         }
         // No button was pressed.
         prop_assert!(store.0.to_bytes() == before);
+    }
+
+    /// Whatever the page and the key unit send, alone or across a dropping
+    /// link.
+    #[test]
+    fn companion_reports(
+        reports in prop::collection::vec((companion_report(), any::<u8>()), 0..60),
+    ) {
+        let mut dongle = DongleCompanion::new();
+        dongle.link_up();
+        let mut inbox = Inbox::new();
+        for (now, (report, what)) in reports.iter().enumerate() {
+            let now = now as u64 * 1000;
+            match what % 8 {
+                0 => { let _ = dongle.link_down(now); }
+                1 => dongle.link_up(),
+                2..=4 => { let _ = dongle.from_key(report, now); }
+                _ => { let _ = dongle.from_page(report, now); }
+            }
+            if let Some(message) = inbox.push(report) {
+                let _ = decode_request(message.as_bytes());
+                let _ = decode_answer(message.as_bytes());
+            }
+        }
+        // At most one request was open.
+        let _ = dongle.link_down(0);
+        prop_assert!(dongle.link_down(0).is_none());
+    }
+
+    /// Bytes with a good header get further than noise.
+    #[test]
+    fn companion_messages(
+        version in prop_oneof![8 => Just(companion::VERSION), 1 => any::<u8>()],
+        operation in prop_oneof![8 => prop::sample::select(vec![1u8, 2, 3, 0x10, 0x12, 0x20]), 1 => any::<u8>()],
+        body in bytes(130),
+    ) {
+        let message = [&[version, 0, 1, operation], &body[..]].concat();
+        if let Ok((id, request)) = decode_request(&message) {
+            let encoded = request.encode(id);
+            prop_assert_eq!(encoded.as_bytes(), &message[..]);
+        }
+        let _ = decode_answer(&message);
     }
 
     #[test]

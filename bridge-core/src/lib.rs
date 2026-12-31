@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod approval;
+pub mod companion;
 pub mod ctap2;
 pub mod ctaphid;
 pub mod link;

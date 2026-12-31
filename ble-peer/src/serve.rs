@@ -301,7 +301,7 @@ async fn session(dongle: &Peripheral, key: &mut FakeKey, tunnel: &mut Tunnel) ->
                 let step = if tunnel.link == Link::Plaintext {
                     match Frame::decode(&notification.value) {
                         Ok(Frame::Report(report)) => Ok(Step::Report(report)),
-                        Err(_) => Err(LinkFault::Ignored),
+                        Ok(Frame::Companion(_)) | Err(_) => Err(LinkFault::Ignored),
                     }
                 } else {
                     tunnel.sealed.receive(&notification.value, &mut out)
@@ -326,7 +326,8 @@ async fn session(dongle: &Peripheral, key: &mut FakeKey, tunnel: &mut Tunnel) ->
                         Action::Send(replies) => replies,
                         Action::Disconnect => return Err("dropping the link".into()),
                     },
-                    Ok(Step::Nothing) => Vec::new(),
+                    // Nothing here has settings.
+                    Ok(Step::Nothing | Step::Companion(_)) => Vec::new(),
                     Err(LinkFault::Restart) => return Err("handshake failed".into()),
                     Err(LinkFault::Broken) => return Err("bad sealed message".into()),
                     Err(LinkFault::Ignored) => {

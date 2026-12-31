@@ -281,7 +281,8 @@ async fn serve<C>(
                                 log::info!("key unit authenticated");
                             }
                         }
-                        Ok(Step::Nothing) => {}
+                        // The companion channel is not wired up yet.
+                        Ok(Step::Nothing | Step::Companion(_)) => {}
                         Err(Fault::Broken) => {
                             log::warn!("bad sealed message: disconnecting");
                             connection.raw().disconnect();

@@ -69,7 +69,8 @@ mod sealed {
         ) -> Result<Step, Fault> {
             match Frame::decode(message) {
                 Ok(Frame::Report(report)) => Ok(Step::Report(report)),
-                Err(_) => Err(Fault::Ignored),
+                // Off in this build: anyone in range could send it.
+                Ok(Frame::Companion(_)) | Err(_) => Err(Fault::Ignored),
             }
         }
 

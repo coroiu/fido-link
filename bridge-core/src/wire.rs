@@ -28,6 +28,9 @@ pub const TO_KEY_UUID: u128 = 0x7d1a_0003_52c4_4d0e_9b3a_6f1d_c2e8_4a10;
 /// Type byte of a report. Above the [`MessageType`](crate::link::MessageType)
 /// values, so a plaintext frame is never taken for a session message.
 const REPORT: u8 = 0x81;
+/// Type byte of a companion frame. Firmware that does not know it ignores it
+/// ([`tunnel`](crate::tunnel)), and so must any later type be ignored.
+const COMPANION: u8 = 0x82;
 
 /// Longest encoded frame.
 pub const MAX_FRAME_LEN: usize = 1 + REPORT_LEN;
@@ -70,6 +73,10 @@ impl WritePacer {
 pub enum Frame {
     /// One raw CTAPHID report, in either direction.
     Report(Report),
+    /// One report of a [`companion`](crate::companion) message, in either
+    /// direction. Never a CTAPHID report for the authenticator or the
+    /// computer's FIDO interface.
+    Companion(Report),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,20 +88,25 @@ pub enum FrameError {
 impl Frame {
     /// The frame's bytes, written into `out`.
     pub fn encode<'a>(&self, out: &'a mut [u8; MAX_FRAME_LEN]) -> &'a [u8] {
-        let Frame::Report(report) = self;
-        out[0] = REPORT;
+        let (kind, report) = match self {
+            Frame::Report(report) => (REPORT, report),
+            Frame::Companion(report) => (COMPANION, report),
+        };
+        out[0] = kind;
         out[1..].copy_from_slice(report);
         out
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, FrameError> {
-        match bytes.split_first() {
-            Some((&REPORT, payload)) => Report::try_from(payload)
-                .map(Frame::Report)
-                .map_err(|_| FrameError::WrongLength),
-            Some(_) => Err(FrameError::UnknownType),
-            None => Err(FrameError::WrongLength),
-        }
+        let (&kind, payload) = bytes.split_first().ok_or(FrameError::WrongLength)?;
+        let frame = match kind {
+            REPORT => Frame::Report,
+            COMPANION => Frame::Companion,
+            _ => return Err(FrameError::UnknownType),
+        };
+        Report::try_from(payload)
+            .map(frame)
+            .map_err(|_| FrameError::WrongLength)
     }
 }
 

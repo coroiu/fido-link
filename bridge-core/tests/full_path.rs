@@ -407,6 +407,7 @@ impl Rig {
                 self.on_air(false, &out[..n]);
                 self.dongle.link_up();
             }
+            Ok(Step::Companion(_)) => panic!("nobody sends one"),
             Ok(Step::Nothing) | Err(Fault::Ignored | Fault::Restart) => {}
             Err(Fault::Broken) => self.disconnect(),
         }
@@ -425,6 +426,7 @@ impl Rig {
                 }
             }
             Ok(Step::Send(n) | Step::Up(n)) => self.on_air(true, &out[..n]),
+            Ok(Step::Companion(_)) => panic!("nobody sends one"),
             Ok(Step::Nothing) | Err(Fault::Ignored) => {}
             Err(Fault::Broken | Fault::Restart) => self.disconnect(),
         }
