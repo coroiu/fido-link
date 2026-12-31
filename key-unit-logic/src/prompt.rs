@@ -9,6 +9,7 @@ use core::time::Duration;
 use bridge_core::approval::Operation;
 
 use crate::approval::{Ask, Name, APPROVAL_TIMEOUT};
+use crate::icons::{Icon, SIZE as ICON_SIZE};
 use crate::input::Touch;
 use crate::menu::{centred, SETTLE_TIME};
 use crate::scene::{Frame, Ink};
@@ -25,6 +26,8 @@ const FOLLOWS: Duration = Duration::from_secs(10);
 /// goes on can be marked, and lines of it.
 const SITE_COLUMNS: usize = 17;
 const SITE_LINES: usize = 6;
+/// Between the icon and the first line.
+const ICON_GAP: i32 = 2;
 
 /// A question on screen.
 pub(crate) struct Prompt {
@@ -124,7 +127,16 @@ impl Prompt {
                 Ink::Bad,
             ),
         };
-        let top = 49 - 4 * lines.len() as i32;
+        // The site's icon above its lines, the two centred between the title
+        // and the time bar. A reset is not about a site.
+        let icon = Icon::of_name(&self.ask.site);
+        let tile = icon.map_or(0, |_| ICON_SIZE + ICON_GAP);
+        let text = 8 * lines.len() as i32 - 3;
+        let above = 52 - (tile + text) / 2;
+        if let Some(icon) = icon {
+            icon.draw(frame, 37 - ICON_SIZE / 2, above);
+        }
+        let top = above + tile;
         // Only a site's name wraps.
         let wraps = matches!(self.ask.site, Name::Domain(_));
         for (row, line) in (0..).zip(&lines) {
@@ -139,7 +151,7 @@ impl Prompt {
         // Time left.
         let left = APPROVAL_TIMEOUT.saturating_sub(now.saturating_sub(self.since));
         let width = (left.as_millis() * 66 / APPROVAL_TIMEOUT.as_millis()) as i32;
-        frame.rect(4, 80, width, 2, Ink::Metal);
+        frame.rect(4, 85, width, 2, Ink::Metal);
         let pressed = self.gestures.pressed();
         // Dim until it counts.
         let allow = if self.armed {
@@ -263,6 +275,20 @@ mod tests {
     }
 
     #[test]
+    fn the_longest_site_and_its_icon_fit_between_title_and_time_bar() {
+        let question = Ask {
+            site: Name::Domain("a".repeat(SITE_COLUMNS * SITE_LINES)),
+            ..ask(1)
+        };
+        let prompt = Prompt::follow(None, Some(question), None, ms(0)).unwrap();
+        let mut frame = Frame::new();
+        prompt.draw(&mut frame, ms(0));
+        let blank = |y: usize| frame.row(y).iter().all(|&ink| ink == Ink::Bg);
+        assert!((20..23).chain(82..85).all(blank));
+        assert!(!blank(23) && !blank(81));
+    }
+
+    #[test]
     fn only_a_line_that_goes_on_is_marked() {
         let marked = |site: &str| {
             let question = Ask {
@@ -273,7 +299,7 @@ mod tests {
             let mut frame = Frame::new();
             prompt.draw(&mut frame, ms(0));
             // The marker's column, between the title and the time bar.
-            (20..80)
+            (20..84)
                 .filter(|&y| frame.row(y)[70..73].contains(&Ink::Gold))
                 .count()
         };
