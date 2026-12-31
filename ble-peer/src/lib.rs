@@ -1,7 +1,6 @@
 //! The fake key unit's behaviour, apart from the radio.
 
 use bridge_core::ctaphid::{Command, Packet, Report, Responder};
-use bridge_core::wire::{Frame, FrameError, MAX_FRAME_LEN};
 
 /// The version the fake key answers `INIT` with, so that its replies cannot be
 /// taken for those of a dongle answering on its own.
@@ -23,8 +22,8 @@ pub enum Fault {
 /// What to do with a message from the dongle.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
-    /// Frames to write back, in order. May be empty.
-    Send(Vec<Vec<u8>>),
+    /// Reports to send back, in order. May be empty.
+    Send(Vec<Report>),
     Disconnect,
 }
 
@@ -32,13 +31,8 @@ pub struct FakeKey {
     responder: Responder,
     fault: Fault,
     /// Replies held back by [`Fault::Late`].
-    late: Vec<Vec<u8>>,
+    late: Vec<Report>,
     dropped_once: bool,
-}
-
-fn framed(report: Report) -> Vec<u8> {
-    let mut out = [0; MAX_FRAME_LEN];
-    Frame::Report(report).encode(&mut out).to_vec()
 }
 
 impl FakeKey {
@@ -51,24 +45,23 @@ impl FakeKey {
         }
     }
 
-    pub fn on_message(&mut self, message: &[u8], now_ms: u64) -> Result<Action, FrameError> {
-        let Frame::Report(report) = Frame::decode(message)?;
-        let request = matches!(Packet::parse(&report), Packet::Init { command, .. }
+    pub fn on_report(&mut self, report: &Report, now_ms: u64) -> Action {
+        let request = matches!(Packet::parse(report), Packet::Init { command, .. }
             if command != Command::INIT);
-        Ok(match self.fault {
+        match self.fault {
             Fault::Silent => Action::Send(Vec::new()),
             Fault::Drop if request => Action::Disconnect,
             Fault::Late if request && !self.dropped_once => {
                 self.dropped_once = true;
-                self.late = self.responder.handle(&report, now_ms).map(framed).collect();
+                self.late = self.responder.handle(report, now_ms).collect();
                 Action::Disconnect
             }
-            _ => Action::Send(self.responder.handle(&report, now_ms).map(framed).collect()),
-        })
+            _ => Action::Send(self.responder.handle(report, now_ms).collect()),
+        }
     }
 
     /// Replies to send as soon as the link is back.
-    pub fn take_late(&mut self) -> Vec<Vec<u8>> {
+    pub fn take_late(&mut self) -> Vec<Report> {
         std::mem::take(&mut self.late)
     }
 
@@ -77,9 +70,9 @@ impl FakeKey {
         self.responder.deadline()
     }
 
-    /// The rest of a message did not arrive: the frame to send back.
-    pub fn timeout(&mut self) -> Option<Vec<u8>> {
-        self.responder.timeout().map(framed)
+    /// The rest of a message did not arrive: the report to send back.
+    pub fn timeout(&mut self) -> Option<Report> {
+        self.responder.timeout()
     }
 }
 
@@ -88,16 +81,15 @@ mod tests {
     use super::*;
     use bridge_core::ctaphid::{init_request, Fragmenter, BROADCAST_CID};
 
-    fn request(command: Command, len: usize) -> Vec<Vec<u8>> {
+    fn request(command: Command, len: usize) -> Vec<Report> {
         Fragmenter::new(5, command, &vec![9; len])
             .unwrap()
-            .map(framed)
             .collect()
     }
 
-    fn sent(action: Action) -> Vec<Vec<u8>> {
+    fn sent(action: Action) -> Vec<Report> {
         match action {
-            Action::Send(frames) => frames,
+            Action::Send(reports) => reports,
             Action::Disconnect => panic!("disconnected"),
         }
     }
@@ -108,7 +100,7 @@ mod tests {
         let ping = request(Command::PING, 200);
         let mut echoed = Vec::new();
         for message in &ping {
-            echoed.extend(sent(key.on_message(message, 0).unwrap()));
+            echoed.extend(sent(key.on_report(message, 0)));
         }
         assert_eq!(echoed, ping);
     }
@@ -116,7 +108,7 @@ mod tests {
     #[test]
     fn times_out_half_a_message() {
         let mut key = FakeKey::new(Fault::None);
-        key.on_message(&request(Command::PING, 200)[0], 10).unwrap();
+        key.on_report(&request(Command::PING, 200)[0], 10);
         assert_eq!(key.deadline(), Some(510));
         assert!(key.timeout().is_some());
         assert_eq!(key.deadline(), None);
@@ -124,28 +116,22 @@ mod tests {
 
     #[test]
     fn faults() {
-        let init = framed(init_request(BROADCAST_CID, &[1; 8]));
+        let init = init_request(BROADCAST_CID, &[1; 8]);
         let ping = &request(Command::PING, 1)[0];
         let mut silent = FakeKey::new(Fault::Silent);
-        assert!(sent(silent.on_message(&init, 0).unwrap()).is_empty());
+        assert!(sent(silent.on_report(&init, 0)).is_empty());
         let mut drops = FakeKey::new(Fault::Drop);
-        assert_eq!(sent(drops.on_message(&init, 0).unwrap()).len(), 1);
-        assert_eq!(drops.on_message(ping, 0), Ok(Action::Disconnect));
+        assert_eq!(sent(drops.on_report(&init, 0)).len(), 1);
+        assert_eq!(drops.on_report(ping, 0), Action::Disconnect);
     }
 
     #[test]
     fn late_answers_once_after_the_link_drops() {
         let ping = &request(Command::PING, 1)[0];
         let mut key = FakeKey::new(Fault::Late);
-        assert_eq!(key.on_message(ping, 0), Ok(Action::Disconnect));
+        assert_eq!(key.on_report(ping, 0), Action::Disconnect);
         assert_eq!(key.take_late(), std::slice::from_ref(ping));
         assert!(key.take_late().is_empty());
-        assert_eq!(sent(key.on_message(ping, 0).unwrap()).len(), 1);
-    }
-
-    #[test]
-    fn refuses_what_is_not_a_frame() {
-        let mut key = FakeKey::new(Fault::None);
-        assert!(key.on_message(&[1, 2, 3], 0).is_err());
+        assert_eq!(sent(key.on_report(ping, 0)).len(), 1);
     }
 }

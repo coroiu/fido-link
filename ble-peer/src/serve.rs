@@ -1,11 +1,15 @@
-//! The radio side of the fake key unit: a BLE central that finds the dongle.
-//! Report payloads are not printed.
+//! The radio side of the fake key unit: a BLE central that finds the dongle and
+//! runs the sealed tunnel with the stored pairing. Report payloads are not
+//! printed.
 
 use std::error::Error;
 use std::time::{Duration, Instant};
 
 use ble_peer::{Action, FakeKey, Fault};
-use bridge_core::wire::{self, WritePacer};
+use bridge_core::ctaphid::Report;
+use bridge_core::link::{Entropy, Identity, PairingRecord, PairingStore};
+use bridge_core::tunnel::{Fault as LinkFault, KeyTunnel, Step, KEY_HANDSHAKE_TIMEOUT_MS};
+use bridge_core::wire::{self, Frame, WritePacer, MAX_FRAME_LEN, MAX_PACKET_LEN};
 use btleplug::api::{
     Central, CharPropFlags, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType,
 };
@@ -14,14 +18,66 @@ use futures::StreamExt;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
+use crate::local::{self, Store, Urandom};
+
 /// Longest wait for any one radio operation.
 const STEP: Duration = Duration::from_secs(10);
 /// How often the connection is checked while nothing arrives.
 const LIVENESS: Duration = Duration::from_millis(500);
 
+/// Unanswered hellos after which a stranger counts as refused.
+const STRANGER_TRIES: u32 = 3;
+
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-pub async fn run(fault: Fault) -> Result<()> {
+/// What the fake key unit puts on the radio.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Link {
+    Sealed,
+    /// Sealed, with a pairing made up on the spot.
+    Stranger,
+    /// Bare frames, for a dongle built with `plaintext-link`.
+    Plaintext,
+}
+
+struct Tunnel {
+    link: Link,
+    sealed: KeyTunnel<Store>,
+    /// Hellos the dongle has not answered.
+    unanswered: u32,
+}
+
+/// A record the dongle cannot know.
+fn made_up() -> Result<Store> {
+    let none = |_| "no random numbers on this computer";
+    let ours = Identity::generate(&mut Urandom).map_err(none)?;
+    let theirs = Identity::generate(&mut Urandom).map_err(none)?;
+    let mut secret = [0; 32];
+    Urandom.fill(&mut secret).map_err(none)?;
+    let mut store = local::memory();
+    store
+        .save(&PairingRecord::new(&ours, theirs.public(), secret))
+        .map_err(|e| format!("{e:?}"))?;
+    Ok(store)
+}
+
+pub async fn run(fault: Fault, link: Link) -> Result<()> {
+    let store = match link {
+        Link::Stranger => made_up()?,
+        Link::Sealed => {
+            let mut store = local::open()?;
+            store
+                .load()
+                .map_err(|e| format!("no pairing ({e:?}): run `ble-peer pair` first"))?;
+            store
+        }
+        Link::Plaintext => local::memory(),
+    };
+    let mut tunnel = Tunnel {
+        link,
+        sealed: KeyTunnel::new(store),
+        unanswered: 0,
+    };
     let adapter = Manager::new()
         .await?
         .adapters()
@@ -33,8 +89,14 @@ pub async fn run(fault: Fault) -> Result<()> {
     let mut key = FakeKey::new(fault);
     loop {
         let dongle = find(&adapter).await?;
-        if let Err(e) = session(&dongle, &mut key).await {
+        if let Err(e) = session(&dongle, &mut key, &mut tunnel).await {
             println!("session ended: {e}");
+        }
+        tunnel.sealed.reset();
+        if tunnel.unanswered >= STRANGER_TRIES && link == Link::Stranger {
+            println!("PASS the dongle does not answer a stranger");
+            let _ = timeout(STEP, dongle.disconnect()).await;
+            return Ok(());
         }
         let _ = timeout(STEP, dongle.disconnect()).await;
         // After a dropped link, leave the computer side time to see the link gone.
@@ -109,6 +171,27 @@ impl Clock {
 }
 
 impl Writer<'_> {
+    /// Sends one report, sealed unless this is the plaintext link.
+    async fn report(&mut self, tunnel: &mut Tunnel, report: &Report) -> Result<()> {
+        if tunnel.link == Link::Plaintext {
+            let mut frame = [0; MAX_FRAME_LEN];
+            return self.send(Frame::Report(*report).encode(&mut frame)).await;
+        }
+        let mut out = [0; MAX_PACKET_LEN];
+        let len = tunnel.sealed.seal(report, &mut out).ok_or("link not up")?;
+        self.send(&out[..len]).await
+    }
+
+    async fn hello(&mut self, tunnel: &mut Tunnel) -> Result<()> {
+        let mut out = [0; MAX_PACKET_LEN];
+        let len = tunnel
+            .sealed
+            .hello(&mut Urandom, &mut out)
+            .map_err(|e| format!("hello: {e:?}"))?;
+        tunnel.unanswered += 1;
+        self.send(&out[..len]).await
+    }
+
     async fn send(&mut self, frame: &[u8]) -> Result<()> {
         let unconfirmed = self
             .to_dongle
@@ -131,7 +214,7 @@ impl Writer<'_> {
     }
 }
 
-async fn session(dongle: &Peripheral, key: &mut FakeKey) -> Result<()> {
+async fn session(dongle: &Peripheral, key: &mut FakeKey, tunnel: &mut Tunnel) -> Result<()> {
     timeout(STEP, dongle.connect()).await??;
     timeout(STEP, dongle.discover_services()).await??;
     let to_dongle = characteristic(dongle, wire::TO_DONGLE_UUID)?;
@@ -150,16 +233,19 @@ async fn session(dongle: &Peripheral, key: &mut FakeKey) -> Result<()> {
         pacer: WritePacer::new(),
         clock: Clock::default(),
     };
-    let late = key.take_late();
-    if !late.is_empty() {
-        for reply in late {
-            writer.send(&reply).await?;
-        }
-        println!("late reply sent");
-    }
-
     let started = Instant::now();
     let now = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    // Whether reports may flow, and when the last hello went out.
+    let mut up = false;
+    let mut hello_at = 0;
+    if tunnel.link == Link::Plaintext {
+        up = true;
+        for reply in key.take_late() {
+            writer.report(tunnel, &reply).await?;
+        }
+    } else {
+        writer.hello(tunnel).await?;
+    }
     loop {
         let wait = key
             .deadline()
@@ -174,11 +260,44 @@ async fn session(dongle: &Peripheral, key: &mut FakeKey) -> Result<()> {
                     writer.clock.tick(),
                     notification.value.len()
                 );
-                match key.on_message(&notification.value, now()) {
-                    Ok(Action::Send(replies)) => replies,
-                    Ok(Action::Disconnect) => return Err("dropping the link".into()),
-                    Err(e) => {
-                        println!("bad frame: {e:?}");
+                let mut out = [0; MAX_PACKET_LEN];
+                let step = if tunnel.link == Link::Plaintext {
+                    match Frame::decode(&notification.value) {
+                        Ok(Frame::Report(report)) => Ok(Step::Report(report)),
+                        Err(_) => Err(LinkFault::Ignored),
+                    }
+                } else {
+                    tunnel.sealed.receive(&notification.value, &mut out)
+                };
+                match step {
+                    Ok(Step::Send(len)) => {
+                        writer.send(&out[..len]).await?;
+                        Vec::new()
+                    }
+                    Ok(Step::Up(len)) => {
+                        writer.send(&out[..len]).await?;
+                        up = true;
+                        tunnel.unanswered = 0;
+                        println!("link up, encrypted");
+                        let late = key.take_late();
+                        if !late.is_empty() {
+                            println!("sending the late reply");
+                        }
+                        late
+                    }
+                    Ok(Step::Report(report)) => match key.on_report(&report, now()) {
+                        Action::Send(replies) => replies,
+                        Action::Disconnect => return Err("dropping the link".into()),
+                    },
+                    Ok(Step::Nothing) => Vec::new(),
+                    Err(LinkFault::Restart) => {
+                        writer.hello(tunnel).await?;
+                        hello_at = now();
+                        Vec::new()
+                    }
+                    Err(LinkFault::Broken) => return Err("bad sealed message".into()),
+                    Err(LinkFault::Ignored) => {
+                        println!("message not taken");
                         Vec::new()
                     }
                 }
@@ -189,6 +308,14 @@ async fn session(dongle: &Peripheral, key: &mut FakeKey) -> Result<()> {
                 if !timeout(STEP, dongle.is_connected()).await?? {
                     return Err("disconnected".into());
                 }
+                if !up && now() >= hello_at + KEY_HANDSHAKE_TIMEOUT_MS {
+                    println!("handshake unanswered");
+                    if tunnel.link == Link::Stranger && tunnel.unanswered >= STRANGER_TRIES {
+                        return Ok(());
+                    }
+                    writer.hello(tunnel).await?;
+                    hello_at = now();
+                }
                 if key.deadline().is_some_and(|at| now() >= at) {
                     println!("frame timeout");
                     key.timeout().into_iter().collect()
@@ -198,7 +325,7 @@ async fn session(dongle: &Peripheral, key: &mut FakeKey) -> Result<()> {
             }
         };
         for reply in replies {
-            writer.send(&reply).await?;
+            writer.report(tunnel, &reply).await?;
         }
     }
 }
