@@ -49,6 +49,8 @@ pub struct Info {
     pub low_battery: bool,
     pub battery_mv: Option<u16>,
     pub link: Link,
+    /// The range lock is on and the dongle is out of range.
+    pub out_of_range: bool,
     /// 5V is confirmed off.
     pub five_volts_off: bool,
     /// One of the control loop's fixed texts.
@@ -80,17 +82,20 @@ enum Item {
     DevMode,
     /// Whether registrations and sign-ins have to be approved here.
     Approval,
+    /// Whether requests are refused while the dongle is out of range.
+    RangeLock,
     /// Only while paired, and last, so that the other rows keep their places.
     Forget,
 }
 
-const ITEMS: [Item; 7] = [
+const ITEMS: [Item; 8] = [
     Item::ScreenOff,
     Item::Brightness,
     Item::Pairing,
     Item::Battery,
     Item::DevMode,
     Item::Approval,
+    Item::RangeLock,
     Item::Forget,
 ];
 
@@ -125,6 +130,7 @@ impl Item {
             ),
             Item::DevMode => Row::new("DEV MODE", on_off(info.dev_mode)),
             Item::Approval => Row::new("APPROVAL", on_off(info.settings.approval())),
+            Item::RangeLock => Row::new("RANGE LOCK", on_off(info.settings.range_lock())),
             Item::Forget => {
                 let mut row = Row::new("FORGET", "DONGLE");
                 row.ink = Ink::Bad;
@@ -395,6 +401,7 @@ impl Menu {
                 Item::ScreenOff => Some(Command::Set(info.settings.next_screen_off())),
                 Item::Brightness => Some(Command::Set(info.settings.next_brightness())),
                 Item::Approval => Some(Command::Set(info.settings.toggle_approval())),
+                Item::RangeLock => Some(Command::Set(info.settings.toggle_range_lock())),
                 Item::DevMode => {
                     self.pages.push(Page::ConfirmDevMode);
                     None
@@ -704,10 +711,10 @@ mod tests {
         let mut menu = open();
         assert_eq!(
             values(&menu),
-            ["30 SEC", "AUTO", "NO DONGLE", "?", "OFF", "ON"]
+            ["30 SEC", "AUTO", "NO DONGLE", "?", "OFF", "ON", "OFF"]
         );
         menu.set_info(Info {
-            settings: Settings::from_stored(Some(100), Some(300), Some(0), Some(0)),
+            settings: Settings::from_stored(Some(100), Some(300), Some(0), Some(0), Some(1)),
             dev_mode: true,
             battery: Some(82),
             paired: true,
@@ -715,7 +722,7 @@ mod tests {
         });
         assert_eq!(
             values(&menu),
-            ["5 MIN", "100", "1 DONGLE", "82", "ON", "OFF", "DONGLE"]
+            ["5 MIN", "100", "1 DONGLE", "82", "ON", "OFF", "ON", "DONGLE"]
         );
     }
 
@@ -860,7 +867,7 @@ mod tests {
         assert!(tap(&mut menu, CANCEL_Y).is_none());
         assert_eq!(menu.title(), Some("DEVICE"));
         let unpaired = open();
-        assert_eq!(values(&unpaired).len(), 6);
+        assert_eq!(values(&unpaired).len(), 7);
     }
 
     #[test]

@@ -70,6 +70,7 @@ const BRIGHTNESS: &str = "bright";
 const SCREEN_OFF: &str = "screen_off";
 const APPROVAL: &str = "approve";
 const AUTO_BRIGHTNESS: &str = "autobright";
+const RANGE_LOCK: &str = "rangelock";
 /// As `CONFIG_ESP_MAIN_TASK_STACK_SIZE`.
 static MAIN_STACK: stack::Watch = stack::Watch::new("main", 16 * 1024);
 const PMU_TIMEOUT: Duration = Duration::from_millis(100);
@@ -190,7 +191,7 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
     // What is left of forgetting a pairing, before anything has NVS open.
     pairing_store::finish_forget(
         SETTINGS,
-        &[SETTING, BRIGHTNESS, APPROVAL, AUTO_BRIGHTNESS],
+        &[SETTING, BRIGHTNESS, APPROVAL, AUTO_BRIGHTNESS, RANGE_LOCK],
         &[SCREEN_OFF],
     );
     let nvs = EspDefaultNvsPartition::take()
@@ -244,6 +245,12 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
         }),
         stored.and_then(|s| {
             s.get_u8(AUTO_BRIGHTNESS)
+                .map_err(|e| warn!("settings: {e}"))
+                .ok()
+                .flatten()
+        }),
+        stored.and_then(|s| {
+            s.get_u8(RANGE_LOCK)
                 .map_err(|e| warn!("settings: {e}"))
                 .ok()
                 .flatten()
@@ -377,6 +384,10 @@ impl Platform for Board {
         ble::set_approval(on);
     }
 
+    fn relay_out_of_range(&mut self, away: bool) {
+        ble::set_out_of_range(away);
+    }
+
     fn asking(&mut self) -> Option<Ask> {
         ble::asking()
     }
@@ -445,6 +456,7 @@ impl Platform for Board {
             .and_then(|()| store.set_u16(SCREEN_OFF, settings.screen_off_seconds()))
             .and_then(|()| store.set_u8(APPROVAL, settings.approval().into()))
             .and_then(|()| store.set_u8(AUTO_BRIGHTNESS, settings.auto_brightness().into()))
+            .and_then(|()| store.set_u8(RANGE_LOCK, settings.range_lock().into()))
             .map_err(|e| e.to_string())
     }
 

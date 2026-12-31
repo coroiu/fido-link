@@ -28,6 +28,7 @@ use crate::input::{Button, Touch};
 use crate::menu::{Command, Info, Menu};
 use crate::pairing;
 use crate::prompt::Prompt;
+use crate::range::Range;
 use crate::recent::Recent;
 use crate::scene::{Scene, TICK_MS};
 use crate::screen::{Line, Screen};
@@ -154,6 +155,10 @@ pub trait Platform {
     /// Whether the relay has the user approve registrations and sign-ins
     /// ([`KeyRelay::set_approval`](crate::relay::KeyRelay::set_approval)).
     fn relay_approval(&mut self, on: bool);
+    /// Whether the relay has to refuse requests, the dongle being out of range
+    /// ([`KeyRelay::set_out_of_range`](crate::relay::KeyRelay::set_out_of_range)).
+    /// It starts in range.
+    fn relay_out_of_range(&mut self, away: bool);
     /// What the relay waits for the user on, if anything.
     fn asking(&mut self) -> Option<Ask>;
     /// How the oldest ended request not yet taken came out
@@ -306,6 +311,10 @@ pub struct App {
     activity: Log,
     /// What the relay was last told about approval.
     approval_told: Option<bool>,
+    range: Range,
+    /// The range lock is on and the dongle out of range, as the relay was last
+    /// told.
+    out_of_range: bool,
     /// A dongle is in the port.
     pairing: Option<pairing::Flow>,
     /// Until when the failure of a pairing cut off by unplugging is shown.
@@ -393,6 +402,8 @@ impl App {
             asked_at: None,
             activity: Log::default(),
             approval_told: None,
+            range: Range::default(),
+            out_of_range: false,
             pairing: None,
             cut_off: None,
             paired: None,
@@ -503,6 +514,7 @@ impl App {
             low_battery: self.low_battery.is_low(),
             battery_mv: self.battery_mv,
             link: self.link,
+            out_of_range: self.out_of_range,
             five_volts_off: self.five_volts_off,
             last_error: self.last_error,
             version: self.version,
@@ -562,6 +574,8 @@ impl App {
             self.approval_told = Some(self.settings.approval());
             board.relay_approval(self.settings.approval());
         }
+        // Before the tap below: no answer counts once out of range.
+        self.follow_range(board, link, now);
         if let Some((id, allow)) = self.prompt.as_mut().and_then(Prompt::take_tap) {
             board.decide(id, allow);
         }
@@ -1056,6 +1070,23 @@ impl App {
         self.was_on = true;
         info!("5V on, took {} ms", now.saturating_sub(started).as_millis());
         self.recent.note("5V ON", now);
+    }
+
+    /// Keeps the relay told whether the range lock keeps it closed.
+    fn follow_range<B: Platform>(&mut self, board: &mut B, link: Link, now: Duration) {
+        let near = self.range.update(link, now);
+        let away = self.settings.range_lock() && !near;
+        if away == self.out_of_range {
+            return;
+        }
+        self.out_of_range = away;
+        board.relay_out_of_range(away);
+        if away {
+            // PIN mode (fido-link-81j.4): drop the cached PIN here.
+            self.recent.note("OUT OF RANGE", now);
+        } else if near {
+            self.recent.note("IN RANGE", now);
+        }
     }
 
     fn since_on(&self, now: Duration) -> u128 {

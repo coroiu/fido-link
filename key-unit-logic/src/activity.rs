@@ -26,7 +26,8 @@ pub enum Outcome {
     Denied,
     /// Nobody answered in time.
     TimedOut,
-    /// Turned down without asking, just after a denial or a timeout.
+    /// Turned down without the user: asked just after a denial or a timeout,
+    /// or the dongle went out of range.
     Refused,
     /// It went away unanswered: the computer gave up, or the link or the
     /// YubiKey was lost.

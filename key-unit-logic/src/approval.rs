@@ -211,6 +211,23 @@ impl Gate {
         self.u2f = None;
     }
 
+    /// Refuses everything that has not been passed on, as the dongle is out of
+    /// range. Returns the error for a partly read request, and the answer to
+    /// a waiting CTAP2 one.
+    pub(crate) fn refuse_all(&mut self) -> (Option<Report>, Option<Report>) {
+        let partial = self
+            .partial
+            .pending_cid()
+            .map(|cid| error_packet(cid, ErrorCode::OTHER));
+        self.partial.reset();
+        let held = self
+            .held_channel()
+            .and_then(|cid| status(cid, Status::OPERATION_DENIED));
+        self.end(Outcome::Refused);
+        self.u2f = None;
+        (partial, held)
+    }
+
     /// Drops the question, if there is one, noting how it ended.
     fn end(&mut self, outcome: Outcome) {
         if let Some((ask, _)) = self.waiting.take() {

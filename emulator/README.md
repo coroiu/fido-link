@@ -85,7 +85,7 @@ END
 | `expect bus clean` | 5V was never switched off with the touch controller on the bus |
 | `expect relayed N` | relayed reports that reached the YubiKey |
 | `expect pin DIGITS\|none`, `expect passkeys N` | what is on the fake YubiKey |
-| `set signal DBM\|none`, `set link-fault on\|off` | the link, for the diagnostics screen |
+| `set signal DBM\|none`, `set link-fault on\|off` | the link, for the diagnostics screen and the range lock |
 | `expect diag WORDS` | what the diagnostics screen says, showing or not |
 | `expect log LINE / LINE` | the diagnostics log contains these, newest first |
 | `set light COUNTS`, `set light-fault on\|off` | the light sensor (starts at 4000) |

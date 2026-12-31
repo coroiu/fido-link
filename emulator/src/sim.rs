@@ -174,6 +174,8 @@ pub struct World {
     pub settings: (Option<u8>, Option<u16>, Option<u8>),
     /// The stored automatic brightness setting.
     pub auto_brightness: Option<u8>,
+    /// The stored range lock setting.
+    pub range_lock: Option<u8>,
     /// The settings cannot be stored.
     pub store_fault: bool,
     /// What the backlight is set to, in percent.
@@ -239,6 +241,7 @@ impl Default for World {
             dev_mode: false,
             settings: (None, None, None),
             auto_brightness: None,
+            range_lock: None,
             store_fault: false,
             backlight: 100,
             backlight_at_5v: None,
@@ -660,6 +663,11 @@ impl Platform for Board {
         self.relay.set_approval(on);
     }
 
+    fn relay_out_of_range(&mut self, away: bool) {
+        let replies = self.relay.set_out_of_range(away);
+        self.computer_gets(replies);
+    }
+
     fn asking(&mut self) -> Option<Ask> {
         self.relay.asking()
     }
@@ -769,6 +777,7 @@ impl Platform for Board {
             Some(settings.approval().into()),
         );
         world.auto_brightness = Some(settings.auto_brightness().into());
+        world.range_lock = Some(settings.range_lock().into());
         Ok(())
     }
 
@@ -957,6 +966,7 @@ impl Sim {
                     world.settings.1,
                     world.settings.2,
                     world.auto_brightness,
+                    world.range_lock,
                 ),
             };
             (boot, world.dev_mode && world.wifi != Wifi::Off)

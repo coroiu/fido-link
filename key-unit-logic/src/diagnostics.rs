@@ -43,10 +43,16 @@ pub fn sections(info: &Info) -> [Vec<Line>; 5] {
     };
     let text = |value: &str| (value.to_string(), Ink::Text);
     let link = match info.link {
-        Link::Up { rssi } => Vec::from([
-            ("UP".to_string(), Ink::Ok),
-            text(&rssi.map_or_else(|| "SIGNAL ?".to_string(), |dbm| format!("{dbm} DBM"))),
-        ]),
+        Link::Up { rssi } => {
+            let mut lines = Vec::from([
+                ("UP".to_string(), Ink::Ok),
+                text(&rssi.map_or_else(|| "SIGNAL ?".to_string(), |dbm| format!("{dbm} DBM"))),
+            ]);
+            if info.out_of_range {
+                lines.push(("OUT OF RANGE".to_string(), Ink::Gold));
+            }
+            lines
+        }
         Link::Down { .. } if !info.paired => Vec::from([text("NOT PAIRED")]),
         Link::Down { fault } => {
             let mut lines = Vec::from([("DOWN".to_string(), Ink::Gold)]);

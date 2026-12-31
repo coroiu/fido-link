@@ -172,6 +172,28 @@ Limits:
   flash over USB.
 - A change to the bootloader or partition table needs a USB flash.
 
+## Range lock
+
+Off by default (menu, Device, `RANGE LOCK`): **the thresholds are
+uncalibrated**, see part H of the checklist. When on, the computer's requests are
+refused while the dongle is out of range, judged from the signal of the link:
+
+- In range at -72 dBm or stronger; out after 3 s of readings below -80 dBm.
+  Between the two nothing changes.
+- It fails closed. A lost link is out of range at once, and after a link comes
+  up only a reading of -72 dBm or stronger lets requests through. A link that
+  gives no reading is treated as weak.
+- A new request gets `CTAPHID_ERROR` (`ERR_OTHER`). A question on screen goes
+  away: a CTAP2 request is answered `OPERATION_DENIED` and `ACTIVITY` says
+  `REFUSED`; an allowed U2F request loses its permission.
+- What has already been passed to the YubiKey is not interrupted: its reply goes
+  to the computer, and the computer can still cancel it.
+- The YubiKey menu on the key unit is not affected.
+
+Diagnostics says `OUT OF RANGE` under `LINK`, and `LOG` records the changes. A
+signal is easy to strengthen with a better antenna or a relay: this guards
+against leaving the key unit behind, not against an attacker's radio.
+
 ## Behaviour
 
 - Hold BOOT (GPIO0) for 3 s: toggle developer mode.
@@ -189,8 +211,8 @@ Limits:
 - Device: screen off time (15 s to
   5 min, default 30 s), brightness (automatic by default, or 10 to 100), pairing (whether
   one is stored), battery (percent, estimated from the voltage) and developer mode
-  (with a confirmation), approval. Screen off time, brightness and approval are
-  kept in NVS.
+  (with a confirmation), approval and range lock. Screen off time, brightness,
+  approval and range lock are kept in NVS.
 - Automatic brightness follows the light sensor (LTR-553ALS-01, 0x23, on the
   PMU's bus), 20 to 100 % in steps. The sensor is only read while 5V is
   confirmed off; while 5V is on the level stays as it was. An approval prompt is
@@ -368,6 +390,20 @@ key unit that will hold a real YubiKey).
     settings restore; WiFi still comes up). A power cut during the erase can
     leave the old key bytes in flash, so this is not proof they are gone.
 38. Pair again and sign in once.
+
+### H. Range lock calibration
+
+39. With the lock still off, dongle in the computer you use: note the signal in
+    Diagnostics (5V off; it updates once a second) with the key unit on the desk, in a pocket or bag while sitting
+    there, with your body between the two, across the room, at the door and in
+    the next room. Note how much it wanders in one place.
+40. Pick `ENTER_DBM` weaker than everything seen while working and `LEAVE_DBM`
+    weaker still, above what is seen where it should be locked
+    (`../key-unit-logic/src/range.rs`; currently -72 and -80).
+41. Switch `RANGE LOCK` on, 5V on: sign in from the desk. Walk away: within a few
+    seconds a question on screen goes away and a sign-in gets an error. Come back: the next sign-in works without
+    touching anything. Note any refusal at the desk. Press RESET: the lock is
+    still on.
 
 ### Stacks
 
