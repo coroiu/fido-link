@@ -17,8 +17,10 @@ use crate::ctaphid::{Report, REPORT_LEN};
 use crate::link::DATA_OVERHEAD;
 
 pub const SERVICE_UUID: u128 = 0x7d1a_0001_52c4_4d0e_9b3a_6f1d_c2e8_4a10;
-/// The key unit writes its frames here.
-pub const TO_DONGLE_UUID: u128 = 0x7d1a_0002_52c4_4d0e_9b3a_6f1d_c2e8_4a10;
+/// The key unit writes its frames here. `0x0002` was this characteristic before
+/// it took writes without response: a computer that remembers the old attribute
+/// table must not take the one for the other.
+pub const TO_DONGLE_UUID: u128 = 0x7d1a_0004_52c4_4d0e_9b3a_6f1d_c2e8_4a10;
 /// The dongle notifies its frames here.
 pub const TO_KEY_UUID: u128 = 0x7d1a_0003_52c4_4d0e_9b3a_6f1d_c2e8_4a10;
 

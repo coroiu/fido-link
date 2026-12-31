@@ -26,6 +26,9 @@ const CONNECTIONS: usize = 1;
 /// Signalling and attribute protocol.
 const CHANNELS: usize = 2;
 const RETRY: Duration = Duration::from_secs(1);
+/// Part of the address. Change it with the attribute table: macOS keeps the
+/// table it has seen for an address.
+const GATT_REVISION: u8 = 1;
 /// How often a notification is retried while the packet pool is empty.
 const SEND_ATTEMPTS: u8 = 100;
 
@@ -83,10 +86,12 @@ pub async fn run(bt: BT<'static>) {
     };
     let controller: ExternalController<_, 1> = ExternalController::new(connector);
 
-    // A static random address made from the chip's own, so it stays the same.
+    // A static random address made from the chip's own, so it stays the same
+    // for as long as the attribute table does.
     let mut address = [0; 6];
     address.copy_from_slice(esp_hal::efuse::base_mac_address().as_bytes());
     address.reverse();
+    address[0] ^= GATT_REVISION;
     address[5] |= 0xc0;
 
     let mut resources: HostResources<DefaultPacketPool, CONNECTIONS, CHANNELS> =
