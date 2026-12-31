@@ -15,6 +15,7 @@ pub mod devmode;
 pub mod devupdate;
 pub mod diagnostics;
 pub mod fido;
+pub mod health;
 pub mod input;
 mod key_menu;
 pub mod ltr553;

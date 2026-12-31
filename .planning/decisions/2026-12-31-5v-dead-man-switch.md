@@ -1,6 +1,6 @@
 # 5V dead-man switch: feed the PMU watchdog while 5V is on
 
-Status: Proposed (Ada, 2026-12-31, fido-link-931.23). Not built. Nothing here has run on hardware.
+Status: Proposed (Ada, 2026-12-31, fido-link-931.23). Only the USB heartbeats are built (fido-link-931.27); the PMU watchdog is not approved and not built. Nothing here has run on hardware.
 
 ## Context
 5V on the port must not outlive the firmware's control of it: the PMU's bus pin is USB-C VBUS, with no switch between them. Today the SY6970 watchdog is disabled, which leaves three gaps:

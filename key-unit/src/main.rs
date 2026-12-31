@@ -360,6 +360,10 @@ impl Platform for Board {
         self.usb.start(&self.usb_tx)
     }
 
+    fn usb_beat(&self) -> Option<Duration> {
+        self.usb.last_beat()
+    }
+
     fn usb_poll(&mut self) -> Option<usb_host::Event> {
         self.usb_rx.try_recv().ok()
     }
@@ -497,6 +501,10 @@ impl Platform for Board {
 
     fn link_parked(&mut self) -> bool {
         ble::parked()
+    }
+
+    fn link_stuck(&self) -> bool {
+        ble::stuck()
     }
 
     // Done by the main loop, which has the panel.
