@@ -5,6 +5,7 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use libm::{cos, floor, sin};
 
@@ -104,6 +105,8 @@ pub struct Span {
 
 pub struct Frame {
     pixels: Vec<Ink>,
+    /// The rows that drawing is limited to, as `start..end`.
+    clip: (usize, usize),
 }
 
 impl Default for Frame {
@@ -116,6 +119,7 @@ impl Frame {
     pub fn new() -> Self {
         Self {
             pixels: vec![Ink::Bg; WIDTH * HEIGHT],
+            clip: (0, HEIGHT),
         }
     }
 
@@ -254,6 +258,20 @@ impl Frame {
                 self.text("REPLUG CABLE", 151, Ink::Text, 1);
             }
         }
+    }
+
+    /// Fills the whole frame.
+    pub(crate) fn fill(&mut self, ink: Ink) {
+        self.pixels.fill(ink);
+    }
+
+    /// Runs `draw` with everything outside `rows` left untouched.
+    pub(crate) fn clipped(&mut self, rows: Range<i32>, draw: impl FnOnce(&mut Self)) {
+        let outer = self.clip;
+        let clip = |v: i32| (v.max(0) as usize).clamp(outer.0, outer.1);
+        self.clip = (clip(rows.start), clip(rows.end));
+        draw(self);
+        self.clip = outer;
     }
 
     /// Background, stars and ground.
@@ -404,7 +422,12 @@ impl Frame {
     /// Text in a 3x5 font, centred, `zoom` grid pixels per font pixel.
     fn text(&mut self, text: &str, y: i32, ink: Ink, zoom: i32) {
         let width = (text.len() as i32 * 4 - 1) * zoom;
-        let mut x = round(f64::from(CENTRE) - f64::from(width) / 2.0);
+        let x = round(f64::from(CENTRE) - f64::from(width) / 2.0);
+        self.text_at(text, x, y, ink, zoom);
+    }
+
+    /// [`Frame::text`] starting at column `x`.
+    pub(crate) fn text_at(&mut self, text: &str, mut x: i32, y: i32, ink: Ink, zoom: i32) {
         for ch in text.chars() {
             for (row, bits) in (0..).zip(glyph(ch)) {
                 for column in 0..3 {
@@ -418,10 +441,11 @@ impl Frame {
     }
 
     /// Fills a rectangle, clipped to the frame.
-    fn rect(&mut self, x: i32, y: i32, width: i32, height: i32, ink: Ink) {
+    pub(crate) fn rect(&mut self, x: i32, y: i32, width: i32, height: i32, ink: Ink) {
         let clip = |v: i32, max: usize| v.clamp(0, max as i32) as usize;
         let columns = clip(x, WIDTH)..clip(x + width, WIDTH);
-        for row in clip(y, HEIGHT)..clip(y + height, HEIGHT) {
+        let (top, bottom) = self.clip;
+        for row in clip(y, HEIGHT).max(top)..clip(y + height, HEIGHT).min(bottom) {
             self.pixels[row * WIDTH..][columns.clone()].fill(ink);
         }
     }
@@ -480,6 +504,9 @@ fn glyph(ch: char) -> [u8; 5] {
         '9' => b"75717",
         '-' => b"00700",
         '.' => b"00002",
+        '<' => b"12421",
+        '>' => b"42124",
+        '?' => b"71202",
         _ => b"00000",
     };
     rows.map(|digit| digit - b'0')

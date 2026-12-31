@@ -71,6 +71,13 @@ impl Script {
                     return Err(format!("5V is {}", if on { "on" } else { "off" }).into());
                 }
             }
+            ["expect", "menu", ..] => {
+                let wanted = words[2..].join(" ");
+                let title = self.sim.menu_title().unwrap_or("closed");
+                if title != wanted {
+                    return Err(format!("menu is {title}, not {wanted}").into());
+                }
+            }
             ["expect", "text", ..] => {
                 let wanted = words[2..].join(" ");
                 let text = self.text();
@@ -176,10 +183,10 @@ impl Script {
                 "off"
             },
             self.sim.session(),
-            if self.sim.showing_art() {
-                "art"
-            } else {
-                "status"
+            match self.sim.menu_title() {
+                Some(title) => format!("menu {title}"),
+                None if self.sim.showing_art() => "art".into(),
+                None => "status".into(),
             },
         );
         for row in self.sim.status_rows().filter(|row| !row.is_empty()) {
@@ -285,6 +292,65 @@ mod tests {
         let mut script = script();
         run(&mut script, "press demo");
         assert!(script.sim.showing_art());
+    }
+
+    const OPEN_LIST: &str = "tap 111 240; expect menu MENU; tap 111 81; expect menu LIST DEMO";
+
+    #[test]
+    fn taps_navigate_the_menu() {
+        run(&mut script(), OPEN_LIST);
+        run(
+            &mut script(),
+            "tap 111 240; tap 111 81; tap 111 450; expect menu MENU; \
+             tap 111 450; expect menu closed",
+        );
+    }
+
+    #[test]
+    fn a_drag_is_not_a_tap() {
+        let mut script = script();
+        run(&mut script, "drag 111 300 111 100; expect menu closed");
+        run(&mut script, OPEN_LIST);
+        // Released over the back button, and a drag that started on it.
+        run(
+            &mut script,
+            "drag 111 300 111 450; drag 111 450 111 300; expect menu LIST DEMO",
+        );
+    }
+
+    #[test]
+    fn five_volts_closes_the_menu_and_keeps_it_closed() {
+        run(
+            &mut script(),
+            "tap 111 240; press power; expect 5v on; expect menu closed; \
+             tap 111 240; expect menu closed; press demo; expect 5v off; expect menu closed; \
+             tap 111 240; expect menu MENU",
+        );
+    }
+
+    #[test]
+    fn warnings_win_over_the_menu() {
+        let mut script = script();
+        run(
+            &mut script,
+            "set cable on; tap 111 240; press power; wait 2000; expect text REFUSED; \
+             expect menu closed",
+        );
+        assert!(!script.sim.showing_art());
+        run(
+            &mut script,
+            "set cable off; press power; set stuck-on on; press demo; expect text MAY BE ON; \
+             tap 111 240; expect menu closed",
+        );
+        assert!(!script.sim.showing_art());
+    }
+
+    #[test]
+    fn the_demo_button_leaves_the_menu() {
+        let mut script = script();
+        run(&mut script, "tap 111 240; press demo; expect menu closed");
+        assert!(script.sim.showing_art());
+        run(&mut script, "tap 111 240; expect menu MENU");
     }
 
     #[test]

@@ -16,6 +16,7 @@ use log::{error, info, warn};
 
 use crate::demo::{self, Action, Demo, Supply};
 use crate::input::{Button, Touch};
+use crate::menu::Menu;
 use crate::screen::{Line, Screen};
 use crate::session::{self, Event, OffReason, State};
 use crate::sy6970::{self, Sy6970};
@@ -91,6 +92,9 @@ pub struct App {
     state: State,
     was_pressed: [bool; 2],
     demo: Demo,
+    menu: Menu,
+    /// 5V was confirmed off and the PMU set up at the end of the last step.
+    menu_allowed: bool,
     next_health: Duration,
     next_retry: Duration,
     warned: bool,
@@ -111,6 +115,8 @@ impl App {
             state: State::Off,
             was_pressed: [false; 2],
             demo: Demo::default(),
+            menu: Menu::default(),
+            menu_allowed: false,
             next_health: Duration::ZERO,
             next_retry: Duration::ZERO,
             warned: false,
@@ -122,10 +128,20 @@ impl App {
         self.state
     }
 
-    /// A touch on the screen. No screen reacts to touch yet, and the firmware
-    /// has no touch driver.
+    /// A touch on the screen. A tap opens the menu; like the demo, it is only
+    /// there while 5V is confirmed off. The firmware has no touch driver yet.
     pub fn touch(&mut self, touch: Touch) {
-        log::debug!("touch: {touch:?}");
+        if self.menu_allowed {
+            self.menu.touch(touch);
+            if self.menu.title().is_some() {
+                self.demo.stop();
+            }
+        }
+    }
+
+    /// The title of the menu screen that is showing, if any.
+    pub fn menu_title(&self) -> Option<&'static str> {
+        self.menu.title()
     }
 
     /// One pass of the control loop. Returns how long to sleep before the next.
@@ -156,6 +172,7 @@ impl App {
         if action == Some(Action::PowerOn) {
             // Before the slow part: its progress and result are status text.
             self.demo.stop();
+            self.menu.close();
             screen.show_status();
             screen.set(Line::Power, "Checking the USB port...");
             screen.clear_device();
@@ -184,6 +201,7 @@ impl App {
         } else if action == Some(Action::PowerOff) {
             self.power_off(pmu, screen, "5V off (button)", now);
         } else if action == Some(Action::NextScene) {
+            self.menu.close();
             self.demo.next(now);
         }
 
@@ -229,12 +247,21 @@ impl App {
             }
         }
 
-        // Last, so that everything above has had its say: the demo gives way
-        // to the status screen unless 5V is confirmed off.
+        // Last, so that everything above has had its say: the menu and the demo
+        // give way to the status screen unless 5V is confirmed off.
         let now = board.now();
-        match self.demo.frame(supply(pmu, self.state), now) {
-            Some((scene, tick)) => screen.show_scene(scene, tick),
-            None => screen.show_status(),
+        let supply = supply(pmu, self.state);
+        self.menu_allowed = supply == Supply::Ready;
+        if !self.menu_allowed {
+            self.menu.close();
+        }
+        let demo = self.demo.frame(supply, now);
+        if self.menu.title().is_some() {
+            screen.show_frame(|frame| self.menu.draw(frame));
+        } else if let Some((scene, tick)) = demo {
+            screen.show_scene(scene, tick);
+        } else {
+            screen.show_status();
         }
 
         self.demo

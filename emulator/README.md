@@ -27,8 +27,8 @@ cargo run --release              # add `-- --double` for twice the size
 | `P` | save `target/screenshot-N.png` |
 | Esc | quit |
 
-The title bar shows the fake states and whether 5V is on. No screen reacts to
-touch yet; run with `-v` to see the events.
+The title bar shows the fake states and whether 5V is on. While 5V is off, a
+click opens the menu (a demo list; drag to scroll).
 
 ## Scripts
 
@@ -59,6 +59,7 @@ END
 | `shot PATH` | write the panel as PNG |
 | `print` | time, 5V, session, screen kind and status text |
 | `expect 5v on\|off`, `expect text WORDS` | fail unless true |
+| `expect menu TITLE\|closed` | the menu screen showing |
 
 The script stops at the first failing command with a non-zero exit status.
 Commands other than `shot`, `print` and `expect` let some simulated time pass.
