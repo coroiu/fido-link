@@ -248,13 +248,14 @@ What to read in the log:
 
 ### A. 5V and I2C safety, no YubiKey
 
-1. Flash over USB. Screen is lit, portrait, text is upright, not mirrored, not
-   clipped, white on black. Battery voltage is plausible.
+1. Flash over USB with `./dev.sh flash`, so that WiFi is built in (set up once
+   as in [WiFi developer mode](#wifi-developer-mode)). Screen is lit, portrait,
+   text is upright, not mirrored, not clipped, white on black. Battery voltage is
+   plausible.
 2. With USB still connected, press the 5V button (GPIO12; "the button" below):
    it must show `REFUSED`. VBUS stays at the computer's voltage.
 3. Unplug USB (board stays on by battery), nothing in the port. Press the
-   button: `5V on`, about 5 V on VBUS. After 30 s: `5V off`, 0 V. Note `took N
-   ms`.
+   button: `5V on`, about 5 V on VBUS. After 30 s: `5V off`, 0 V.
 4. Switch 5V on and press RESET: 5V goes off at boot, 0 V.
 5. Switch 5V on and press the button (and again with GPIO16): 0 V each time.
 6. Developer mode: the screen says `Dev mode off` and the board is not on the

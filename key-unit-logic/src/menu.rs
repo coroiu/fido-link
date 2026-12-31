@@ -290,8 +290,8 @@ impl Menu {
         }
     }
 
-    /// Updates the activity screen, if it is showing: call on every pass, as
-    /// the ages change. Sites are only copied out of `log` while it shows.
+    /// Updates the log screen, if it is showing: call on every pass, as the
+    /// ages change.
     pub fn set_recent(&mut self, recent: &Recent, now: Duration) {
         if let Some(Page::Log(lines)) = self.pages.top_mut() {
             *lines = recent
@@ -301,6 +301,8 @@ impl Menu {
         }
     }
 
+    /// Updates the activity screen, if it is showing: call on every pass, as
+    /// the ages change. Sites are only copied out of `log` while it shows.
     pub fn set_activity(&mut self, log: &Log, now: Duration) {
         let recording = self.info.settings.approval();
         if let Some(Page::Activity(list)) = self.pages.top_mut() {
