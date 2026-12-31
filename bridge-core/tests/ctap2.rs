@@ -1,10 +1,15 @@
 mod fake_authenticator;
 
+use std::collections::VecDeque;
+
 use bridge_core::ctap2::{
     Client, CredentialId, Error, HidError, HidTransport, Info, Permissions, Pin, PinError,
-    PinRetries, Protocol, Status, Token, Transport, MAX_REPORTS,
+    PinRetries, Protocol, ReportPipe, Status, Token, Transport, MAX_REPORTS,
 };
-use bridge_core::ctaphid::{error_packet, ErrorCode, ExchangeError};
+use bridge_core::ctaphid::{
+    error_packet, keepalive_packet, Capabilities, Command, ErrorCode, ExchangeError, Fragmenter,
+    InitResponse, KeepaliveStatus, Packet, Report,
+};
 use bridge_core::link::{Entropy, EntropyUnavailable};
 use fake_authenticator::{cred, sha, Fake, Pipe};
 
@@ -502,36 +507,164 @@ fn silence_and_endless_keepalives_time_out() {
         let mut client = hid(pipe);
         assert_eq!(client.reset(), Err(Error::Transport(HidError::Timeout)));
         assert_eq!(client.transport().pipe().cancels, 1);
-        // What was left over does not pass for the next answer.
         client.transport().pipe().silent = false;
         client.transport().pipe().keepalives = 0;
         client.get_info().unwrap();
     }
 }
 
-#[test]
-fn a_ctaphid_error_is_passed_on() {
-    let pipe = Pipe::new(Fake::new());
-    let cid = pipe.cid;
-    let mut transport: HidTransport<_, 64> = HidTransport::new(ErrorPipe(cid), cid);
-    assert_eq!(
-        transport.transact(&[0x04], |_| ()),
-        Err(HidError::Exchange(ExchangeError::Device(
-            ErrorCode::CHANNEL_BUSY
-        )))
-    );
+/// What a [`Scripted`] pipe does with one `receive`.
+enum Step {
+    Report(Report),
+    Silence,
+    Broken,
 }
 
-struct ErrorPipe(u32);
+/// Each message sent releases the next batch of reads.
+#[derive(Default)]
+struct Scripted {
+    batches: VecDeque<Vec<Step>>,
+    inbox: VecDeque<Step>,
+    /// Command of every message sent.
+    sent: Vec<Command>,
+}
 
-impl bridge_core::ctap2::ReportPipe for ErrorPipe {
+impl ReportPipe for Scripted {
     type Error = ();
 
-    fn send(&mut self, _: &bridge_core::ctaphid::Report) -> Result<(), ()> {
+    fn send(&mut self, report: &Report) -> Result<(), ()> {
+        if let Packet::Init { command, .. } = Packet::parse(report) {
+            self.sent.push(command);
+            // CANCEL gets no reply of its own.
+            if command != Command::CANCEL {
+                self.inbox
+                    .extend(self.batches.pop_front().unwrap_or_default());
+            }
+        }
         Ok(())
     }
 
-    fn receive(&mut self, timeout_ms: u32) -> Result<Option<bridge_core::ctaphid::Report>, ()> {
-        Ok((timeout_ms != 0).then(|| error_packet(self.0, ErrorCode::CHANNEL_BUSY)))
+    fn receive(&mut self, _: u32) -> Result<Option<Report>, ()> {
+        match self.inbox.pop_front() {
+            Some(Step::Report(report)) => Ok(Some(report)),
+            Some(Step::Silence) | None => Ok(None),
+            Some(Step::Broken) => Err(()),
+        }
     }
+}
+
+const CID: u32 = 7;
+
+fn message(command: Command, data: &[u8]) -> Vec<Step> {
+    Fragmenter::new(CID, command, data)
+        .unwrap()
+        .map(Step::Report)
+        .collect()
+}
+
+/// The reply to the `n`th resynchronization.
+fn init_reply(n: u64) -> Vec<Step> {
+    let reply = InitResponse {
+        nonce: n.to_be_bytes(),
+        channel: CID,
+        protocol_version: 2,
+        device_version: [0; 3],
+        capabilities: Capabilities::default(),
+    };
+    message(Command::INIT, &reply.encode())
+}
+
+fn scripted(batches: Vec<Vec<Step>>) -> HidTransport<Scripted, 256> {
+    let pipe = Scripted {
+        batches: batches.into(),
+        ..Scripted::default()
+    };
+    HidTransport::new(pipe, CID)
+}
+
+fn status(transport: &mut HidTransport<Scripted, 256>) -> Result<Vec<u8>, HidError<()>> {
+    transport.transact(&[0x07], <[u8]>::to_vec)
+}
+
+#[test]
+fn every_failed_transaction_is_cancelled() {
+    let mut bad_keepalive = keepalive_packet(CID, KeepaliveStatus::UP_NEEDED);
+    bad_keepalive[6] = 2;
+    let cases = [
+        (vec![Step::Silence], HidError::Timeout),
+        (vec![Step::Broken], HidError::Pipe(())),
+        (
+            vec![Step::Report(bad_keepalive)],
+            HidError::Exchange(ExchangeError::Malformed),
+        ),
+        (
+            vec![Step::Report(error_packet(CID, ErrorCode::CHANNEL_BUSY))],
+            HidError::Exchange(ExchangeError::Device(ErrorCode::CHANNEL_BUSY)),
+        ),
+        (
+            message(Command::PING, &[]),
+            HidError::Exchange(ExchangeError::UnexpectedCommand(Command::PING)),
+        ),
+    ];
+    for (steps, expected) in cases {
+        let mut transport = scripted(vec![steps]);
+        assert_eq!(status(&mut transport), Err(expected));
+        assert_eq!(transport.pipe().sent, [Command::CBOR, Command::CANCEL]);
+    }
+}
+
+#[test]
+fn a_late_answer_is_not_the_next_requests() {
+    // A keepalive and a success, short or several reports long, that only
+    // show up once the channel is being resynchronized.
+    for late in [&[0][..], &[0; 200]] {
+        let mut resync = vec![Step::Report(keepalive_packet(
+            CID,
+            KeepaliveStatus::UP_NEEDED,
+        ))];
+        resync.extend(message(Command::CBOR, late));
+        resync.extend(init_reply(1));
+        let mut transport = scripted(vec![
+            vec![Step::Silence],
+            resync,
+            message(Command::CBOR, &[0x30]),
+            message(Command::CBOR, &[0x31]),
+        ]);
+        assert_eq!(status(&mut transport), Err(HidError::Timeout));
+        assert_eq!(status(&mut transport), Ok(vec![0x30]));
+        // Back in step: no second INIT.
+        assert_eq!(status(&mut transport), Ok(vec![0x31]));
+        assert_eq!(
+            transport.pipe().sent,
+            [
+                Command::CBOR,
+                Command::CANCEL,
+                Command::INIT,
+                Command::CBOR,
+                Command::CBOR
+            ]
+        );
+    }
+}
+
+#[test]
+fn nothing_is_sent_until_the_channel_is_resynchronized() {
+    let mut old = init_reply(1);
+    old.extend(message(Command::CBOR, &[0]));
+    old.extend(init_reply(2));
+    let mut transport = scripted(vec![
+        vec![Step::Silence],
+        // No reply to the first INIT.
+        vec![Step::Silence],
+        old,
+        message(Command::CBOR, &[0x30]),
+    ]);
+    assert_eq!(status(&mut transport), Err(HidError::Timeout));
+    assert_eq!(status(&mut transport), Err(HidError::NotSynchronized));
+    assert_eq!(
+        transport.pipe().sent,
+        [Command::CBOR, Command::CANCEL, Command::INIT]
+    );
+    // The first INIT's reply, arriving now, is not the second's.
+    assert_eq!(status(&mut transport), Ok(vec![0x30]));
 }

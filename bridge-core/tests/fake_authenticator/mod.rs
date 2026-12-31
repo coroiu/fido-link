@@ -6,7 +6,8 @@ use std::collections::VecDeque;
 use aes::cipher::{block_padding::NoPadding, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
 use bridge_core::ctap2::{ReportPipe, Transport};
 use bridge_core::ctaphid::{
-    keepalive_packet, Command, Fragmenter, KeepaliveStatus, Reassembler, Report,
+    keepalive_packet, Capabilities, Command, Fragmenter, InitResponse, KeepaliveStatus,
+    Reassembler, Report,
 };
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
@@ -681,6 +682,21 @@ impl ReportPipe for Pipe {
                 let reply = self.respond(&[0x2d]);
                 self.inbox.extend(reply);
             }
+            return Ok(());
+        }
+        if message.command == Command::INIT {
+            self.held.clear();
+            let reply = InitResponse {
+                nonce: message.data.try_into().unwrap(),
+                channel: self.cid,
+                protocol_version: 2,
+                device_version: [5, 4, 3],
+                capabilities: Capabilities(Capabilities::CBOR),
+            };
+            let reply = Fragmenter::new(self.cid, Command::INIT, &reply.encode())
+                .unwrap()
+                .collect::<Vec<_>>();
+            self.inbox.extend(reply);
             return Ok(());
         }
         assert_eq!(message.command, Command::CBOR);
