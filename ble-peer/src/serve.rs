@@ -5,6 +5,7 @@
 use std::error::Error;
 use std::time::{Duration, Instant};
 
+use ble_peer::companion::{Confirm, FakeSettings};
 use ble_peer::{Action, Authenticator, FakeKey, Fault, Verification};
 use bridge_core::ctaphid::Report;
 use bridge_core::link::{Entropy, Identity, PairingRecord, PairingStore};
@@ -66,6 +67,12 @@ pub struct Options {
     pub fault: Fault,
     pub link: Link,
     pub verification: Verification,
+    /// What becomes of companion questions.
+    pub companion: Confirm,
+    /// Built-in user verification answers `UV_BLOCKED`.
+    pub uv_blocked: bool,
+    /// Offer `hmac-secret`, to see PRF requests.
+    pub prf: bool,
     /// Test sites besides `webauthn.io`.
     pub rp_ids: Vec<String>,
 }
@@ -93,13 +100,29 @@ pub async fn run(options: Options) -> Result<()> {
         fault,
         link,
         verification,
+        companion,
+        uv_blocked,
+        prf,
         rp_ids,
     } = options;
     let mut authenticator = Authenticator::new(Box::new(Urandom), verification);
+    if uv_blocked {
+        authenticator.block_uv();
+    }
+    if prf {
+        authenticator.offer_prf();
+    }
     for rp_id in &rp_ids {
         authenticator.allow_rp(rp_id);
     }
     banner(&authenticator, verification);
+    if uv_blocked {
+        println!("built-in verification answers UV_BLOCKED");
+    }
+    if prf {
+        println!("offers hmac-secret; PRF requests are logged and get no output");
+    }
+    println!("companion settings: fake, questions: {companion:?}");
     let store = match link {
         Link::Stranger => made_up()?,
         Link::Sealed => {
@@ -125,12 +148,14 @@ pub async fn run(options: Options) -> Result<()> {
         .ok_or("no Bluetooth adapter")?;
     // Kept across connections, for `--late`.
     let mut key = FakeKey::new(fault, authenticator);
+    let mut settings = FakeSettings::new(companion);
     loop {
         let dongle = find(&adapter).await?;
-        if let Err(e) = session(&dongle, &mut key, &mut tunnel).await {
+        if let Err(e) = session(&dongle, &mut key, &mut settings, &mut tunnel).await {
             println!("session ended: {e}");
         }
         tunnel.sealed.reset();
+        settings.link_down();
         if tunnel.unanswered >= STRANGER_TRIES && link == Link::Stranger {
             println!("PASS the dongle does not answer a stranger");
             let _ = timeout(STEP, dongle.disconnect()).await;
@@ -220,6 +245,16 @@ impl Writer<'_> {
         self.send(&out[..len]).await
     }
 
+    /// Sends one report of a companion message, only ever sealed.
+    async fn companion(&mut self, tunnel: &mut Tunnel, report: &Report) -> Result<()> {
+        let mut out = [0; MAX_PACKET_LEN];
+        let len = tunnel
+            .sealed
+            .seal_companion(report, &mut out)
+            .ok_or("link not up")?;
+        self.send(&out[..len]).await
+    }
+
     async fn hello(&mut self, tunnel: &mut Tunnel) -> Result<()> {
         let mut out = [0; MAX_PACKET_LEN];
         let len = tunnel
@@ -252,7 +287,12 @@ impl Writer<'_> {
     }
 }
 
-async fn session(dongle: &Peripheral, key: &mut FakeKey, tunnel: &mut Tunnel) -> Result<()> {
+async fn session(
+    dongle: &Peripheral,
+    key: &mut FakeKey,
+    settings: &mut FakeSettings,
+    tunnel: &mut Tunnel,
+) -> Result<()> {
     timeout(STEP, dongle.connect()).await??;
     timeout(STEP, dongle.discover_services()).await??;
     let to_dongle = characteristic(dongle, wire::TO_DONGLE_UUID)?;
@@ -284,8 +324,13 @@ async fn session(dongle: &Peripheral, key: &mut FakeKey, tunnel: &mut Tunnel) ->
         writer.hello(tunnel).await?;
     }
     loop {
-        let wait = key
-            .deadline()
+        for report in settings.tick(now()) {
+            writer.companion(tunnel, &report).await?;
+        }
+        let wait = [key.deadline(), settings.deadline()]
+            .into_iter()
+            .flatten()
+            .min()
             .map_or(LIVENESS, |at| {
                 Duration::from_millis(at.saturating_sub(now()))
             })
@@ -326,8 +371,13 @@ async fn session(dongle: &Peripheral, key: &mut FakeKey, tunnel: &mut Tunnel) ->
                         Action::Send(replies) => replies,
                         Action::Disconnect => return Err("dropping the link".into()),
                     },
-                    // Nothing here has settings.
-                    Ok(Step::Nothing | Step::Companion(_)) => Vec::new(),
+                    Ok(Step::Companion(report)) => {
+                        for answer in settings.on_report(&report, now()) {
+                            writer.companion(tunnel, &answer).await?;
+                        }
+                        Vec::new()
+                    }
+                    Ok(Step::Nothing) => Vec::new(),
                     Err(LinkFault::Restart) => return Err("handshake failed".into()),
                     Err(LinkFault::Broken) => return Err("bad sealed message".into()),
                     Err(LinkFault::Ignored) => {

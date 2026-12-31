@@ -613,3 +613,74 @@ fn logs_names_and_survives_junk() {
         assert_ne!(key.handle(junk).response[0], status::OK);
     }
 }
+
+#[test]
+fn blocked_uv_gives_no_token() {
+    let mut key = key(Verification::UvAndPin);
+    key.block_uv();
+    let token = request(0x06, |e| {
+        e.map(2).unwrap();
+        e.u8(1).unwrap().u8(2).unwrap();
+        e.u8(2).unwrap().u8(6).unwrap();
+    });
+    assert_eq!(refused(&mut key, &token), status::UV_BLOCKED);
+    let m = Make {
+        uv: true,
+        ..account("one")
+    };
+    assert_eq!(
+        refused(&mut key, &make_request(&m, &[1; 32])),
+        status::UV_BLOCKED
+    );
+}
+
+/// `makeCredential` with `extensions: {hmac-secret: true}`.
+fn make_with_hmac_secret() -> Vec<u8> {
+    let mut bytes = make_request(&account("one"), &[1; 32]);
+    // One more entry in the map.
+    bytes[1] += 1;
+    let mut e = Enc::new(bytes);
+    e.u8(6).unwrap().map(1).unwrap();
+    e.str("hmac-secret").unwrap().bool(true).unwrap();
+    e.into_writer()
+}
+
+#[test]
+fn prf_is_offered_and_seen_only_when_asked_for() {
+    for prf in [false, true] {
+        let mut key = key(Verification::None);
+        if prf {
+            key.offer_prf();
+        }
+        let info = key.handle(&[0x04]).response;
+        assert_eq!(
+            info.windows(11).any(|w| w == b"hmac-secret"),
+            prf,
+            "getInfo"
+        );
+        let mut client = Client::new(Direct(key), Counter(0));
+        client.get_info().expect("a getInfo the client can read");
+    }
+    let mut key = key(Verification::None);
+    key.offer_prf();
+    let handled = key.handle(&make_with_hmac_secret());
+    assert_eq!(handled.name, "makeCredential with hmac-secret (PRF)");
+    assert_eq!(handled.response[0], status::OK);
+    let mut d = Decoder::new(&handled.response[1..]);
+    d.map().unwrap();
+    d.u8().unwrap();
+    d.str().unwrap();
+    d.u8().unwrap();
+    let auth_data = d.bytes().unwrap();
+    assert_eq!(auth_data[32] & 0x80, 0x80);
+    assert!(auth_data.ends_with(b"\xa1\x6bhmac-secret\xf5"));
+
+    let get = request(0x02, |e| {
+        e.map(3).unwrap();
+        e.u8(1).unwrap().str(TEST_RP).unwrap();
+        e.u8(2).unwrap().bytes(&[2; 32]).unwrap();
+        e.u8(4).unwrap().map(1).unwrap();
+        e.str("hmac-secret").unwrap().map(0).unwrap();
+    });
+    assert_eq!(key.handle(&get).name, "getAssertion with hmac-secret (PRF)");
+}

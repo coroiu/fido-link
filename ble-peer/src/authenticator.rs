@@ -38,6 +38,9 @@ const ECDH: i64 = -25;
 const FLAG_UP: u8 = 0x01;
 const FLAG_UV: u8 = 0x04;
 const FLAG_AT: u8 = 0x40;
+const FLAG_ED: u8 = 0x80;
+
+const HMAC_SECRET: &str = "hmac-secret";
 
 const PERMISSION_MC: u8 = 0x01;
 const PERMISSION_GA: u8 = 0x02;
@@ -61,6 +64,7 @@ pub mod status {
     pub const PIN_AUTH_INVALID: u8 = 0x33;
     pub const PIN_NOT_SET: u8 = 0x35;
     pub const PUAT_REQUIRED: u8 = 0x36;
+    pub const UV_BLOCKED: u8 = 0x3c;
     pub const UNAUTHORIZED_PERMISSION: u8 = 0x40;
     pub const OTHER: u8 = 0x7f;
 }
@@ -140,6 +144,8 @@ struct Pending {
 pub struct Authenticator {
     entropy: Box<dyn Entropy + Send>,
     verification: Verification,
+    uv_blocked: bool,
+    prf: bool,
     rp_ids: Vec<String>,
     credentials: Vec<Credential>,
     token: Option<Token>,
@@ -154,6 +160,8 @@ impl Authenticator {
         Self {
             entropy,
             verification,
+            uv_blocked: false,
+            prf: false,
             rp_ids: vec![TEST_RP.into()],
             credentials: Vec::new(),
             token: None,
@@ -161,6 +169,18 @@ impl Authenticator {
             pending: None,
             counter: 0,
         }
+    }
+
+    /// Built-in user verification is still offered, and answers `UV_BLOCKED`.
+    pub fn block_uv(&mut self) {
+        self.uv_blocked = true;
+    }
+
+    /// Offer the `hmac-secret` extension, which browsers need for PRF, so that
+    /// what they send can be seen in [`Handled::name`]. A new credential is
+    /// said to have it, but **no output is ever returned**.
+    pub fn offer_prf(&mut self) {
+        self.prf = true;
     }
 
     /// Another test site to serve.
@@ -183,7 +203,7 @@ impl Authenticator {
         if command != 0x08 {
             self.pending = None;
         }
-        let (name, answer) = match command {
+        let (mut name, answer) = match command {
             0x01 => ("makeCredential", self.make_credential(body)),
             0x02 => ("getAssertion", self.get_assertion(body)),
             0x04 => ("getInfo", self.get_info()),
@@ -201,6 +221,12 @@ impl Authenticator {
             0x0d => ("authenticatorConfig", Err(Refused(status::INVALID_COMMAND))),
             _ => ("unknown command", Err(Refused(status::INVALID_COMMAND))),
         };
+        if asks_hmac_secret(command, body) {
+            name = match command {
+                0x01 => "makeCredential with hmac-secret (PRF)",
+                _ => "getAssertion with hmac-secret (PRF)",
+            };
+        }
         let response = match answer {
             Ok(mut body) => {
                 body.insert(0, status::OK);
@@ -215,8 +241,11 @@ impl Authenticator {
         let uv = self.verification != Verification::None;
         let pin = self.verification == Verification::UvAndPin;
         cbor(|e| {
-            e.map(if uv { 9 } else { 8 })?;
+            e.map(8 + u64::from(uv) + u64::from(self.prf))?;
             e.u8(1)?.array(2)?.str("FIDO_2_0")?.str("FIDO_2_1")?;
+            if self.prf {
+                e.u8(2)?.array(1)?.str(HMAC_SECRET)?;
+            }
             e.u8(3)?.bytes(&AAGUID)?;
             // Text keys in canonical order: shorter first.
             e.u8(4)?
@@ -268,6 +297,7 @@ impl Authenticator {
         let Some(auth) = auth else {
             return match (uv_option, uv) {
                 (false, _) => Ok(false),
+                (true, true) if self.uv_blocked => Err(Refused(status::UV_BLOCKED)),
                 (true, true) => Ok(true),
                 (true, false) => Err(Refused(status::INVALID_OPTION)),
             };
@@ -432,12 +462,22 @@ impl Authenticator {
         if self.credentials.len() >= MAX_CREDENTIALS {
             return Err(Refused(status::KEY_STORE_FULL));
         }
-        let flags = FLAG_UP | FLAG_AT | if verified { FLAG_UV } else { 0 };
+        let hmac_secret = self.prf && asks_hmac_secret(0x01, body);
+        let flags = FLAG_UP
+            | FLAG_AT
+            | if verified { FLAG_UV } else { 0 }
+            | if hmac_secret { FLAG_ED } else { 0 };
         let mut auth_data = self.auth_data(&rp_id, flags);
         auth_data.extend(AAGUID);
         auth_data.extend((id.len() as u16).to_be_bytes());
         auth_data.extend(id);
         auth_data.extend(public);
+        if hmac_secret {
+            auth_data.extend(cbor(|e| {
+                e.map(1)?.str(HMAC_SECRET)?.bool(true)?;
+                Ok(())
+            })?);
+        }
         let signature = sign(&key, &auth_data, &client_data_hash)?;
         self.credentials.push(Credential {
             id,
@@ -634,6 +674,7 @@ impl Authenticator {
             }
             // No PIN is right, and none is read.
             5 | 9 if pin => Err(Refused(status::PIN_INVALID)),
+            6 if self.uv_blocked => Err(Refused(status::UV_BLOCKED)),
             6 => self.token_using_uv(request),
             7 => cbor(|e| {
                 e.map(1)?.u8(5)?.u8(RETRIES)?;
@@ -743,6 +784,27 @@ fn for_each(
         entry(key, &mut d)?;
     }
     Ok(())
+}
+
+/// Whether a `makeCredential` or `getAssertion` names `hmac-secret` among its
+/// extensions. What it holds is not read.
+fn asks_hmac_secret(command: u8, body: &[u8]) -> bool {
+    let extensions = match command {
+        0x01 => 6,
+        0x02 => 4,
+        _ => return false,
+    };
+    let mut asked = false;
+    let parsed = for_each(body, |key, d| {
+        if key != extensions {
+            return Ok(d.skip()?);
+        }
+        text_map(d, |name, d| {
+            asked |= name == HMAC_SECRET;
+            Ok(d.skip()?)
+        })
+    });
+    parsed.is_ok() && asked
 }
 
 /// Indefinite lengths are not CTAP2 canonical CBOR.

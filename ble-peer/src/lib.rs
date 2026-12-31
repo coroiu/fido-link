@@ -2,6 +2,7 @@
 //! software [`Authenticator`].
 
 pub mod authenticator;
+pub mod companion;
 
 pub use authenticator::{Authenticator, Verification};
 use bridge_core::ctaphid::{
