@@ -9,6 +9,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::time::Duration;
 
+use crate::diagnostics::{self, Link};
 use crate::input::Touch;
 use crate::key_menu::{draw_confirm, Intent, KeyData, KeyPage, Nav, CANCEL, HOLD};
 use crate::scene::{Frame, Ink};
@@ -37,6 +38,14 @@ pub struct Info {
     pub battery: Option<u8>,
     /// A dongle's pairing is stored.
     pub paired: bool,
+    pub low_battery: bool,
+    pub battery_mv: Option<u16>,
+    pub link: Link,
+    /// 5V is confirmed off.
+    pub five_volts_off: bool,
+    /// One of the control loop's fixed texts.
+    pub last_error: Option<&'static str>,
+    pub version: &'static str,
 }
 
 #[derive(Debug)]
@@ -131,6 +140,8 @@ enum Page {
     Root(List),
     Key(KeyPage),
     Device(List),
+    /// Read only.
+    Diagnostics,
     /// Developer mode opens a network listener, so one tap is not enough.
     ConfirmDevMode,
     /// Held, like the other things that cannot be undone.
@@ -162,6 +173,7 @@ impl Menu {
             Page::Root(_) => "MENU",
             Page::Key(key) => key.title(),
             Page::Device(_) => "DEVICE",
+            Page::Diagnostics => "DIAGNOSTICS",
             Page::ConfirmDevMode => "DEV MODE",
             Page::ConfirmForget => "FORGET",
         })
@@ -242,7 +254,10 @@ impl Menu {
                 let nav = page.tap(at, data);
                 self.go(nav)
             }
-            (Some(Page::ConfirmDevMode | Page::ConfirmForget), Gesture::Drag { .. }) => None,
+            (
+                Some(Page::Diagnostics | Page::ConfirmDevMode | Page::ConfirmForget),
+                Gesture::Drag { .. },
+            ) => None,
             (Some(Page::ConfirmForget), Gesture::Tap(at)) => {
                 // The other button has to be held: see `tick`.
                 if CANCEL.hit(at) {
@@ -254,6 +269,7 @@ impl Menu {
                 self.back();
                 None
             }
+            (Some(Page::Diagnostics), Gesture::Tap(_)) => None,
             (Some(Page::ConfirmDevMode), Gesture::Tap(at)) => {
                 CONFIRM.hit(at).then_some(Command::ToggleDevMode)
             }
@@ -264,7 +280,11 @@ impl Menu {
                     None
                 }
                 // The YubiKey screen needs the key read first.
-                _ => self.go(Nav::Run(Intent::Status, Job::Status)),
+                1 => self.go(Nav::Run(Intent::Status, Job::Status)),
+                _ => {
+                    self.pages.push(Page::Diagnostics);
+                    None
+                }
             },
             (Some(Page::Device(list)), Gesture::Tap(at)) => match ITEMS.get(list.hit(at)?)? {
                 Item::ScreenOff => Some(Command::Set(info.settings.next_screen_off())),
@@ -378,7 +398,11 @@ impl Menu {
     }
 
     fn open(&mut self) {
-        let items = Vec::from([Row::new("DEVICE", ""), Row::new("YUBIKEY", "")]);
+        let items = Vec::from([
+            Row::new("DEVICE", ""),
+            Row::new("YUBIKEY", ""),
+            Row::new("DIAGNOSTICS", ""),
+        ]);
         let list = List::new(LIST_TOP, LIST_HEIGHT, items);
         self.pages.push(Page::Root(list));
     }
@@ -401,7 +425,7 @@ impl Menu {
             // Leaving the YubiKey screen forgets what was read from it.
             Some(Page::Root(_)) => self.key = KeyData::default(),
             Some(Page::Key(page)) => self.key.refresh(page),
-            Some(Page::ConfirmDevMode | Page::ConfirmForget) => {}
+            Some(Page::Diagnostics | Page::ConfirmDevMode | Page::ConfirmForget) => {}
         }
     }
 
@@ -415,7 +439,24 @@ impl Menu {
         match page {
             // Its own bars.
             Page::Key(key) => return key.draw(frame, &self.key, pressed, self.progress),
-            Page::Root(list) | Page::Device(list) => list.draw(frame, pressed),
+            Page::Root(list) => {
+                list.draw(frame, pressed);
+                if self.info.low_battery {
+                    centred(frame, "LOW BATTERY", 96, Ink::Bad, 1);
+                    centred(frame, "CHARGE SOON", 106, Ink::Text, 1);
+                }
+            }
+            Page::Device(list) => list.draw(frame, pressed),
+            Page::Diagnostics => {
+                let mut y = 20;
+                for section in diagnostics::sections(&self.info) {
+                    for (line, ink) in section {
+                        frame.text_at(&line, 2, y, ink, 1);
+                        y += 7;
+                    }
+                    y += 4;
+                }
+            }
             // Its own buttons, no bars.
             Page::ConfirmForget => {
                 centred(frame, "FORGET", 6, Ink::Bad, 2);
@@ -539,6 +580,7 @@ mod tests {
             dev_mode: true,
             battery: Some(82),
             paired: true,
+            ..Info::default()
         });
         assert_eq!(
             values(&menu),

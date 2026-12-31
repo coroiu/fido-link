@@ -21,6 +21,8 @@ pub const PANEL_WIDTH: u32 = 222;
 pub const PANEL_HEIGHT: u32 = 480;
 
 const LINE_HEIGHT: i32 = 20;
+/// Where [`Status::rows`] puts the battery line.
+const BATTERY_ROWS: core::ops::Range<usize> = 6..8;
 
 #[derive(Clone, Copy)]
 pub enum Line {
@@ -40,6 +42,8 @@ pub struct Screen<D> {
     shown: [String; ROWS],
     /// `shown` may be behind `status`.
     stale: bool,
+    /// The battery rows are drawn in red.
+    low_battery: bool,
     art: bool,
     /// The pixel art on the panel, if `art` and `drawn_valid`.
     drawn: Frame,
@@ -60,6 +64,7 @@ where
             status: Status::default(),
             shown: Default::default(),
             stale: false,
+            low_battery: false,
             art: false,
             drawn: Frame::new(),
             drawn_valid: false,
@@ -89,6 +94,19 @@ where
         };
         if field != text {
             text.clone_into(field);
+            self.stale = true;
+            self.draw_status();
+        }
+    }
+
+    /// Draws the battery line as a warning.
+    pub fn set_low_battery(&mut self, low: bool) {
+        if self.low_battery != low {
+            self.low_battery = low;
+            // Redrawn even where the text stays.
+            for shown in &mut self.shown[BATTERY_ROWS] {
+                *shown = String::from("\0");
+            }
             self.stale = true;
             self.draw_status();
         }
@@ -176,6 +194,10 @@ where
         for (row, (text, shown)) in (0..).zip(self.status.rows().into_iter().zip(&mut self.shown)) {
             if *shown == text {
                 continue;
+            }
+            let mut style = style;
+            if self.low_battery && BATTERY_ROWS.contains(&(row as usize)) {
+                style.text_color = Some(Rgb565::RED);
             }
             // Padded, so that drawing overwrites the previous text.
             let padded = format!("{text:<COLUMNS$}");

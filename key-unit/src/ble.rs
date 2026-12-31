@@ -10,7 +10,7 @@
 
 use std::future::{poll_fn, Future};
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI8, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::task::{Poll, Waker};
@@ -23,6 +23,7 @@ use esp32_nimble::{BLEClient, BLEDevice, BLEError, BLERemoteCharacteristic, BLES
 use esp_idf_svc::hal::task::block_on;
 use esp_idf_svc::sys::{self, esp};
 use key_unit_logic::approval::{Ask, KEEPALIVE_PERIOD};
+use key_unit_logic::diagnostics::Link;
 use key_unit_logic::fido::Report;
 use key_unit_logic::relay::{KeyRelay, QUEUE};
 use log::{info, warn};
@@ -44,12 +45,22 @@ const SEND_WAIT: Duration = Duration::from_millis(10);
 /// How often the connection is checked while there is nothing to send, and the
 /// keepalives of a request waiting for approval are due.
 const LIVENESS: Duration = KEEPALIVE_PERIOD;
+/// How often the signal is measured while the link is up.
+const RSSI_PERIOD: Duration = Duration::from_secs(1);
+/// What the controller says when it cannot tell, as HCI has it.
+const NO_RSSI: i8 = 127;
 
 static RELAY: Mutex<KeyRelay> = Mutex::new(KeyRelay::new());
 /// Work for the link task.
 static TO_LINK: OnceLock<SyncSender<Message>> = OnceLock::new();
 /// The link stays down: a dongle is in the port.
 static PAUSED: AtomicBool = AtomicBool::new(false);
+/// The tunnel is up.
+static UP: AtomicBool = AtomicBool::new(false);
+/// In dBm, from the last measurement.
+static RSSI: AtomicI8 = AtomicI8::new(NO_RSSI);
+/// How the last connection that failed did so, until one comes up.
+static FAULT: Mutex<Option<&'static str>> = Mutex::new(None);
 
 enum Message {
     /// A report for the dongle.
@@ -92,6 +103,35 @@ pub fn start() -> std::io::Result<()> {
 /// loop.
 pub fn pause(paused: bool) {
     PAUSED.store(paused, Ordering::Release);
+}
+
+fn fault() -> MutexGuard<'static, Option<&'static str>> {
+    FAULT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// How the link is, for the diagnostics screen. For the control loop.
+pub fn link() -> Link {
+    if UP.load(Ordering::Acquire) {
+        let rssi = RSSI.load(Ordering::Relaxed);
+        Link::Up {
+            rssi: (rssi != NO_RSSI).then_some(rssi),
+        }
+    } else {
+        Link::Down { fault: *fault() }
+    }
+}
+
+/// The signal of a connection, in dBm.
+fn measure_rssi(connection: u16) -> i8 {
+    let mut rssi = NO_RSSI;
+    // SAFETY: takes any handle value and reports a stale one; `rssi` is a
+    // valid out pointer for the length of the call.
+    let result = esp!(unsafe { sys::ble_gap_conn_rssi(connection, &mut rssi) });
+    if result.is_ok() {
+        rssi
+    } else {
+        NO_RSSI
+    }
 }
 
 /// The FIDO interface is open. For the USB client task.
@@ -197,6 +237,20 @@ impl From<BLEError> for Error {
     }
 }
 
+impl Error {
+    /// For the diagnostics screen.
+    fn summary(&self) -> &'static str {
+        match self {
+            Error::Ble(_) => "BLUETOOTH ERROR",
+            Error::SmallMtu(_) => "SMALL MTU",
+            Error::Thread => "NO SETUP THREAD",
+            Error::Lost => "CONNECTION LOST",
+            Error::Broken => "BAD DATA",
+            Error::Handshake => "HANDSHAKE FAILED",
+        }
+    }
+}
+
 fn run(queue: Receiver<Message>) {
     block_on(async {
         let device = BLEDevice::take();
@@ -213,7 +267,9 @@ fn run(queue: Receiver<Message>) {
             }
             if let Err(e) = session(device, &queue, &mut retired).await {
                 warn!("BLE link: {e:?}");
+                *fault() = Some(e.summary());
             }
+            UP.store(false, Ordering::Release);
             relay().link_down(crate::uptime());
             // For the `CANCEL`s.
             usb_host::wake();
@@ -396,7 +452,8 @@ async fn relay_over(
     if mtu < wire::MIN_ATT_MTU {
         return Err(Error::SmallMtu(mtu));
     }
-    let limit = SetupLimit::start(desc.conn_handle()).map_err(|_| Error::Thread)?;
+    let connection = desc.conn_handle();
+    let limit = SetupLimit::start(connection).map_err(|_| Error::Thread)?;
 
     // Left over from an earlier connection.
     while queue.try_recv().is_ok() {}
@@ -413,7 +470,17 @@ async fn relay_over(
     // second one, so a failed handshake ends the connection.
     let mut hello = true;
     let deadline = crate::uptime() + Duration::from_millis(KEY_HANDSHAKE_TIMEOUT_MS);
+    let mut measure_at = crate::uptime();
     while !lost.get() && !PAUSED.load(Ordering::Acquire) {
+        let up = tunnel.is_up();
+        if up && crate::uptime() >= measure_at {
+            measure_at = crate::uptime() + RSSI_PERIOD;
+            RSSI.store(measure_rssi(connection), Ordering::Relaxed);
+        }
+        if up && !UP.load(Ordering::Relaxed) {
+            *fault() = None;
+        }
+        UP.store(up, Ordering::Release);
         let mut len = None;
         // Queued behind what is already waiting.
         let due = relay().poll(crate::uptime());

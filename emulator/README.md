@@ -83,6 +83,8 @@ END
 | `expect bus clean` | 5V was never switched off with the touch controller on the bus |
 | `expect relayed N` | relayed reports that reached the YubiKey |
 | `expect pin DIGITS\|none`, `expect passkeys N` | what is on the fake YubiKey |
+| `set signal DBM\|none`, `set link-fault on\|off` | the link, for the diagnostics screen |
+| `expect diag WORDS` | what the diagnostics screen says, showing or not |
 | `set battery MV`, `set wifi off\|down\|up` | `off` is a build without WiFi credentials; `up` at start |
 | `reset` | restart the firmware |
 | `shot PATH` | write the panel as PNG |
