@@ -64,17 +64,26 @@ pub(crate) struct PinPad {
     stage: Stage,
     entry: Box<PinEntry>,
     banner: Banner,
-    /// Digits needed before `OK` works.
-    min: usize,
+    /// Fewest digits of a new PIN.
+    new_min: usize,
 }
 
 impl PinPad {
-    fn new(stage: Stage, min: usize) -> Self {
+    fn new(stage: Stage, new_min: usize) -> Self {
         Self {
             stage,
             entry: Box::default(),
             banner: Banner::None,
-            min,
+            new_min,
+        }
+    }
+
+    /// Digits needed before `OK` works. A PIN already set may be shorter than
+    /// a new one has to be.
+    fn needed(&self) -> usize {
+        match self.stage {
+            Stage::Unlock(_) | Stage::Current => MIN_PIN_CODE_POINTS,
+            Stage::New { .. } | Stage::Repeat { .. } => self.new_min,
         }
     }
 }
@@ -197,7 +206,7 @@ impl KeyPage {
             KeyPage::Delete(index) => match data.passkeys.get(*index) {
                 Some(passkey) => {
                     let stage = Stage::Unlock(Intent::Delete(passkey.id.clone()));
-                    Nav::Replace(KeyPage::Pin(PinPad::new(stage, MIN_PIN_CODE_POINTS)))
+                    Nav::Replace(KeyPage::Pin(PinPad::new(stage, data.min_pin())))
                 }
                 None => Nav::Back,
             },
@@ -273,10 +282,22 @@ impl KeyPage {
     }
 }
 
+/// What a touch on the YubiKey will do, in large letters.
+fn touch_lines(intent: &Intent) -> [(&'static str, i32, Ink, i32); 2] {
+    match intent {
+        Intent::Reset => [
+            ("TOUCH TO", 52, Ink::Gold, 2),
+            ("ERASE ALL", 68, Ink::Bad, 2),
+        ],
+        _ => [("TOUCH", 50, Ink::Gold, 3), ("YOUR KEY", 70, Ink::Gold, 2)],
+    }
+}
+
 fn draw_busy(frame: &mut Frame, intent: &Intent, touch: bool) {
     if touch {
-        centred(frame, "TOUCH", 50, Ink::Gold, 3);
-        centred(frame, "YOUR KEY", 70, Ink::Gold, 2);
+        for (line, y, ink, size) in touch_lines(intent) {
+            centred(frame, line, y, ink, size);
+        }
     } else {
         let what = match intent {
             Intent::Status => ["READING", "YUBIKEY"],
@@ -312,7 +333,7 @@ impl PinPad {
         };
         match KEYS[index] {
             "DEL" => self.entry.pop(),
-            "OK" if self.entry.len() >= self.min => return self.submit(),
+            "OK" if self.entry.len() >= self.needed() => return self.submit(),
             "OK" => {}
             digit => digit.bytes().for_each(|d| self.entry.push(d)),
         }
@@ -321,7 +342,7 @@ impl PinPad {
 
     fn submit(&mut self) -> Nav {
         let entry = core::mem::take(&mut self.entry);
-        let min = self.min;
+        let min = self.new_min;
         match core::mem::replace(&mut self.stage, Stage::Current) {
             Stage::Unlock(Intent::Delete(id)) => {
                 let job = Job::Delete {
@@ -384,7 +405,7 @@ impl PinPad {
             frame.rect(37 - shown * 3 + i * 6 + 1, 33, 4, 4, Ink::Request);
         }
         frame.rect(13, 40, 48, 1, Ink::Dark);
-        let ready = self.entry.len() >= self.min;
+        let ready = self.entry.len() >= self.needed();
         for (i, label) in KEYS.into_iter().enumerate() {
             let (fill, ink) = match label {
                 "OK" if ready => (Ink::Ok, Ink::Bg),
@@ -517,7 +538,7 @@ impl KeyData {
             1 if !status.manages_passkeys() => message(&["NOT SUPPORTED"]),
             1 if !status.pin_set() => message(&["SET A PIN", "FIRST"]),
             1 if status.blocked() => blocked(),
-            1 => pad(Stage::Unlock(Intent::List), MIN_PIN_CODE_POINTS),
+            1 => pad(Stage::Unlock(Intent::List), self.min_pin()),
             2 => Nav::Push(KeyPage::Info),
             3 => Nav::Push(KeyPage::Reset),
             _ => Nav::Stay,
@@ -620,11 +641,11 @@ impl KeyData {
                 retries.retries = left.unwrap_or(retries.retries);
             }
             if left != Some(0) {
-                let (stage, min) = match intent {
-                    Intent::ChangePin => (Stage::Current, self.min_pin()),
-                    intent => (Stage::Unlock(intent), MIN_PIN_CODE_POINTS),
+                let stage = match intent {
+                    Intent::ChangePin => Stage::Current,
+                    intent => Stage::Unlock(intent),
                 };
-                let mut pad = PinPad::new(stage, min);
+                let mut pad = PinPad::new(stage, self.min_pin());
                 pad.banner = Banner::Wrong(left);
                 return (false, None, Some(KeyPage::Pin(pad)));
             }
@@ -682,5 +703,20 @@ impl KeyData {
             KeyPage::Passkeys(list) => list.rows = self.passkey_rows(),
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_touch_that_resets_says_it_erases() {
+        let text = touch_lines(&Intent::Reset).map(|(line, ..)| line).join(" ");
+        assert_eq!(text, "TOUCH TO ERASE ALL");
+        let text = touch_lines(&Intent::Status)
+            .map(|(line, ..)| line)
+            .join(" ");
+        assert_eq!(text, "TOUCH YOUR KEY");
     }
 }

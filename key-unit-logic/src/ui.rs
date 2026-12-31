@@ -238,23 +238,39 @@ impl List {
 #[derive(Debug)]
 pub struct Stack<S> {
     screens: Vec<S>,
+    changes: u32,
 }
 
 impl<S> Default for Stack<S> {
     fn default() -> Self {
         Self {
             screens: Vec::new(),
+            changes: 0,
         }
     }
 }
 
 impl<S> Stack<S> {
     pub fn push(&mut self, screen: S) {
+        self.changed();
         self.screens.push(screen);
     }
 
     pub fn pop(&mut self) -> Option<S> {
-        self.screens.pop()
+        let screen = self.screens.pop();
+        if screen.is_some() {
+            self.changed();
+        }
+        screen
+    }
+
+    /// Moves on whenever another screen shows.
+    pub fn changes(&self) -> u32 {
+        self.changes
+    }
+
+    fn changed(&mut self) {
+        self.changes = self.changes.wrapping_add(1);
     }
 
     pub fn top(&self) -> Option<&S> {
@@ -270,6 +286,9 @@ impl<S> Stack<S> {
     }
 
     pub fn clear(&mut self) {
+        if !self.screens.is_empty() {
+            self.changed();
+        }
         self.screens.clear();
     }
 }

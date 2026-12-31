@@ -18,6 +18,9 @@ use crate::yubikey::{Job, Outcome};
 
 /// How long a destructive confirmation has to be held.
 pub const HOLD_TIME: Duration = Duration::from_secs(3);
+/// A finger that lands this soon after another screen appeared was aimed at the
+/// one before, as the second tap of a double tap is.
+pub const SETTLE_TIME: Duration = Duration::from_millis(300);
 
 /// Closes the root screen, goes back from the others.
 pub(crate) const BACK: TouchButton = TouchButton::new(2, 142, 70, 16, Ink::Ground, Ink::Request);
@@ -122,6 +125,9 @@ pub struct Menu {
     /// percent.
     held_since: Option<Duration>,
     progress: u8,
+    /// The screen change that `tick` has seen, and until when it settles.
+    seen: u32,
+    quiet_until: Option<Duration>,
 }
 
 impl Menu {
@@ -179,6 +185,13 @@ impl Menu {
         if let Touch::Down(_) = touch {
             self.held_since = None;
             self.progress = 0;
+            // A closed menu has nothing to hit by mistake.
+            let settling = self.pages.changes() != self.seen || self.quiet_until.is_some();
+            if settling && self.pages.depth() > 0 {
+                // The whole contact does nothing.
+                self.gestures.cancel();
+                return None;
+            }
         }
         let gesture = self.gestures.feed(touch)?;
         let info = self.info;
@@ -232,8 +245,15 @@ impl Menu {
         }
     }
 
-    /// Times a held confirmation. Call on every pass.
+    /// Times a held confirmation, and how long a new screen ignores fingers.
+    /// Call on every pass.
     pub fn tick(&mut self, now: Duration) -> Option<Command> {
+        if self.pages.changes() != self.seen {
+            self.seen = self.pages.changes();
+            self.quiet_until = Some(now + SETTLE_TIME);
+        } else if self.quiet_until.is_some_and(|until| now >= until) {
+            self.quiet_until = None;
+        }
         let on_button = self.gestures.pressed().is_some_and(|at| HOLD.hit(at));
         let page = match self.pages.top() {
             Some(Page::Key(page @ (KeyPage::Delete(_) | KeyPage::Reset))) if on_button => page,
@@ -403,7 +423,15 @@ mod tests {
 
     fn tap(menu: &mut Menu, y: i32) -> Option<Command> {
         menu.touch(Touch::Down(Point::new(111, y)));
-        menu.touch(Touch::Up(Point::new(111, y)))
+        let command = menu.touch(Touch::Up(Point::new(111, y)));
+        settle(menu);
+        command
+    }
+
+    /// Lets a new screen start listening.
+    fn settle(menu: &mut Menu) {
+        menu.tick(Duration::ZERO);
+        menu.tick(SETTLE_TIME);
     }
 
     /// The device screen.
@@ -508,6 +536,7 @@ mod tests {
             crate::yubikey::tests::Count(0),
         );
         menu.finish(crate::yubikey::run(Job::Status, &mut client));
+        settle(&mut menu);
         assert_eq!(menu.title(), Some("YUBIKEY"));
         tap(&mut menu, RESET_ROW);
         assert_eq!(menu.title(), Some("RESET"));
@@ -541,6 +570,26 @@ mod tests {
         ));
         assert_eq!(menu.title(), Some("BUSY"));
         assert!(menu.tick(ms(60_000)).is_none());
+    }
+
+    #[test]
+    fn a_new_screen_ignores_a_finger_that_lands_at_once() {
+        let ms = Duration::from_millis;
+        let mut menu = Menu::default();
+        let press = |menu: &mut Menu, y| {
+            menu.touch(Touch::Down(Point::new(111, y)));
+            menu.touch(Touch::Up(Point::new(111, y)))
+        };
+        press(&mut menu, 240);
+        // Before the first pass, and just short of the settle time.
+        press(&mut menu, DEVICE);
+        menu.tick(ms(1000));
+        menu.tick(ms(1299));
+        press(&mut menu, DEVICE);
+        assert_eq!(menu.title(), Some("MENU"));
+        menu.tick(ms(1300));
+        press(&mut menu, DEVICE);
+        assert_eq!(menu.title(), Some("DEVICE"));
     }
 
     #[test]

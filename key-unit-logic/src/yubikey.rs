@@ -195,6 +195,34 @@ pub enum Progress {
     Done(Outcome),
 }
 
+/// Where the hardware generator gets true randomness from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntropySource {
+    /// A running radio.
+    Radio,
+    /// The SAR ADC, to be switched on: only with every radio off.
+    Adc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bluetooth {
+    /// Never started in this build, and not now.
+    Unused,
+    Enabled,
+    /// Neither: the build starts it, or it is half way up or down.
+    Unready,
+}
+
+/// `None`: no key may be made now.
+pub fn entropy_source(wifi: bool, bluetooth: Bluetooth) -> Option<EntropySource> {
+    match bluetooth {
+        _ if wifi => Some(EntropySource::Radio),
+        Bluetooth::Enabled => Some(EntropySource::Radio),
+        Bluetooth::Unused => Some(EntropySource::Adc),
+        Bluetooth::Unready => None,
+    }
+}
+
 /// Does `job`, once. Nothing that changes the YubiKey is ever sent twice.
 pub fn run<T: Transport, R: Entropy>(job: Job, client: &mut Client<T, R>) -> Outcome {
     // Set from the point where a lost answer leaves the result unknown.
@@ -512,6 +540,15 @@ pub(crate) mod tests {
             );
             assert_eq!(client.transport().sent.len(), answers + 1);
         }
+    }
+
+    #[test]
+    fn no_key_is_made_while_bluetooth_is_half_up() {
+        use EntropySource::{Adc, Radio};
+        assert_eq!(entropy_source(false, Bluetooth::Unused), Some(Adc));
+        assert_eq!(entropy_source(false, Bluetooth::Enabled), Some(Radio));
+        assert_eq!(entropy_source(false, Bluetooth::Unready), None);
+        assert_eq!(entropy_source(true, Bluetooth::Unready), Some(Radio));
     }
 
     #[test]

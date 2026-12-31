@@ -58,7 +58,7 @@ END
 | Command | Effect |
 |---|---|
 | `wait MS` | let time pass |
-| `tap X Y` | touch and release, in panel pixels |
+| `tap X Y` | touch and release, in panel pixels, then 0.3 s for a new screen to settle |
 | `drag X1 Y1 X2 Y2 [MS]` | swipe, 200 ms unless given |
 | `down X Y`, `move X Y`, `up [X Y]` | a touch step by step |
 | `press power\|demo\|boot [MS]` | press a button (`gpio12`, `gpio16`, `gpio0`) |

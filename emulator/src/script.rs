@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use embedded_graphics::geometry::Point;
 use key_unit_logic::input::{Button, Touch};
+use key_unit_logic::menu::SETTLE_TIME;
 
 use crate::png_file;
 use crate::sim::{lock, Image, Sim, Wifi, HEIGHT, WIDTH};
@@ -43,6 +44,8 @@ impl Script {
                 self.down(point(x, y)?)?;
                 self.sim.advance(Duration::from_millis(50));
                 self.up(None)?;
+                // A new screen ignores a finger at first.
+                self.sim.advance(SETTLE_TIME);
             }
             ["down", x, y] => self.down(point(x, y)?)?,
             ["move", x, y] => self.moved(point(x, y)?)?,
@@ -565,7 +568,7 @@ mod tests {
     const PASSKEYS_ROW: &str = "tap 111 141";
     const RESET_ROW: &str = "tap 111 261";
     /// Holds the confirmation button down long enough.
-    const CONFIRM: &str = "down 111 333; wait 3200; up";
+    const CONFIRM: &str = "down 111 333; wait 3400; up";
 
     /// Taps `digits` and `OK` on the PIN pad.
     fn enter(script: &mut Script, digits: &str) {
@@ -633,6 +636,36 @@ mod tests {
         run(
             &mut script,
             "wait 1500; expect menu RESULT; expect pin 778899",
+        );
+    }
+
+    #[test]
+    fn a_double_tap_does_not_type_a_digit() {
+        let mut script = yubikey();
+        // The second tap lands where the pad then has its `2`.
+        run(
+            &mut script,
+            "down 111 141; up; down 111 141; up; wait 500; expect menu PIN",
+        );
+        enter(&mut script, "1234");
+        run(&mut script, "wait 1500; expect menu PASSKEYS");
+    }
+
+    #[test]
+    fn a_pin_shorter_than_the_new_minimum_can_still_be_changed() {
+        let mut script = script();
+        lock(&script.sim.world).key.min_pin_length = 8;
+        run(&mut script, OPEN_YUBIKEY);
+        run(&mut script, PIN_ROW);
+        enter(&mut script, "1234");
+        // Too short for a new one: `OK` does nothing.
+        enter(&mut script, "5678");
+        run(&mut script, "wait 1500; expect menu PIN; expect pin 1234");
+        enter(&mut script, "5678");
+        enter(&mut script, "56785678");
+        run(
+            &mut script,
+            "wait 1500; expect menu RESULT; expect pin 56785678",
         );
     }
 
