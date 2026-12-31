@@ -36,4 +36,5 @@ Added 2026-12-31. Starts after milestone 4; hardening (7) still goes last.
 ## Feature backlog (2026-12-31)
 To do: approve or deny on the key, auto-lock out of range, activity log, TOTP codes, typing the long-press output.
 Shelved: pairing several computers.
-Rejected: firmware updates over WiFi.
+Also to do: YubiKey sleep (measure startup), auto brightness, diagnostics, forget-all menu item, low battery warning, site icons, WiFi developer mode (logs and updates, off by default), web companion.
+Research: host app instead of the dongle. Pairing is always over USB.
