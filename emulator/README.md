@@ -2,7 +2,7 @@
 
 The key unit's UI on the desktop (macOS). The control loop, PMU driver, screens
 and drawing are the firmware's own (`../key-unit-logic`). The PMU registers, USB
-host, buttons, panel and WiFi are fakes, so nothing here says anything about the
+host, buttons, panel, WiFi, stored setting and OTA state are fakes, so nothing here says anything about the
 hardware. The panel is shown in pixels (222x480), not in physical size.
 
 ## Window
@@ -16,6 +16,9 @@ cargo run --release              # add `-- --double` for twice the size
 | mouse | touch |
 | `1` | GPIO12 button (power), held while the key is |
 | `2` | GPIO16 button (demo) |
+| `3` | BOOT button (GPIO0); hold 3 s to toggle developer mode |
+| `U` | an update arrives over WiFi |
+| `N` | network task stuck |
 | `C` | cable powering the USB-C port |
 | `Y` | YubiKey in the port (in at start) |
 | `F` | 5V boost fault |
@@ -28,7 +31,8 @@ cargo run --release              # add `-- --double` for twice the size
 | Esc | quit |
 
 The title bar shows the fake states and whether 5V is on. While 5V is off, a
-click opens the menu (a demo list; drag to scroll).
+click opens the menu (a demo list; drag to scroll), unless the screen shows a
+refusal or a 5V fault, or a restart is due.
 
 ## Scripts
 
@@ -51,14 +55,16 @@ END
 | `tap X Y` | touch and release, in panel pixels |
 | `drag X1 Y1 X2 Y2 [MS]` | swipe, 200 ms unless given |
 | `down X Y`, `move X Y`, `up [X Y]` | a touch step by step |
-| `press power\|demo [MS]` | press a button (`gpio12`, `gpio16`) |
+| `press power\|demo\|boot [MS]` | press a button (`gpio12`, `gpio16`, `gpio0`) |
+| `update` | an update has been installed over WiFi |
 | `hold B`, `release B` | keep a button down |
-| `set cable\|yubikey\|boost-fault\|i2c-dead\|stuck-on on\|off` | fake states |
-| `set battery MV`, `set wifi off\|down\|up` | |
+| `set cable\|yubikey\|boost-fault\|i2c-dead\|stuck-on\|net-stuck on\|off` | fake states |
+| `set battery MV`, `set wifi off\|down\|up` | `off` is a build without WiFi credentials; `up` at start |
 | `reset` | restart the firmware |
 | `shot PATH` | write the panel as PNG |
 | `print` | time, 5V, session, screen kind and status text |
-| `expect 5v on\|off`, `expect text WORDS` | fail unless true |
+| `expect 5v\|dev on\|off`, `expect text WORDS` | fail unless true |
+| `expect image confirmed\|installed\|trial`, `expect boots N` | same |
 | `expect menu TITLE\|closed` | the menu screen showing |
 
 The script stops at the first failing command with a non-zero exit status.

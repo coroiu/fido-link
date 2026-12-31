@@ -2,10 +2,12 @@
 //!
 //! The PMU driver, control loop, screens and drawing are `key-unit-logic`,
 //! unchanged. Only the PMU's registers, the USB host, the buttons, the panel
-//! and WiFi are made up here.
+//! WiFi, the stored setting and the OTA
+//! state are made up here.
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
+use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -14,7 +16,7 @@ use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::*;
 use embedded_hal::delay::DelayNs;
 use embedded_hal::i2c::{ErrorKind, ErrorType, I2c, Operation};
-use key_unit_logic::app::{self, App, Platform, UsbEvent};
+use key_unit_logic::app::{self, App, Net, Platform, UsbEvent};
 use key_unit_logic::input::Touch;
 use key_unit_logic::screen::{Line, Screen, PANEL_HEIGHT, PANEL_WIDTH};
 use key_unit_logic::session::State;
@@ -79,10 +81,20 @@ impl DelayNs for Clock {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Wifi {
-    /// Built without credentials.
+    /// Built without credentials: developer mode cannot start.
     Off,
     Down,
     Up,
+}
+
+/// Which image the next or current boot runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Image {
+    Confirmed,
+    /// Installed over WiFi, not booted yet.
+    Installed,
+    /// Running on trial: a reboot now brings the previous one back.
+    Trial,
 }
 
 /// Everything outside the firmware, set by the window or the script.
@@ -100,8 +112,15 @@ pub struct World {
     pub stuck_on: bool,
     pub battery_mv: u16,
     pub wifi: Wifi,
+    /// The stored developer mode setting.
+    pub dev_mode: bool,
+    pub image: Image,
+    /// The network task stops making progress.
+    pub net_stuck: bool,
+    /// Times the firmware has started.
+    pub boots: u32,
     /// Buttons held down, indexed by `Button`.
-    pub buttons: [bool; 2],
+    pub buttons: [bool; 3],
     pub touches: VecDeque<Touch>,
     /// Restart the firmware, as the RESET button does.
     pub reset: bool,
@@ -121,8 +140,12 @@ impl Default for World {
             i2c_dead: false,
             stuck_on: false,
             battery_mv: 3900,
-            wifi: Wifi::Off,
-            buttons: [false; 2],
+            wifi: Wifi::Up,
+            dev_mode: false,
+            image: Image::Confirmed,
+            net_stuck: false,
+            boots: 0,
+            buttons: [false; 3],
             touches: VecDeque::new(),
             reset: false,
         }
@@ -245,22 +268,27 @@ impl DrawTarget for Panel {
     }
 }
 
-/// The fake USB host and buttons.
+/// The fake USB host, buttons and developer mode.
 struct Board {
     world: Arc<Mutex<World>>,
     clock: Clock,
     started: bool,
     attached: bool,
+    /// Clock time of this boot.
+    booted: Duration,
+    /// The network task runs.
+    net: bool,
+    last_beat: Duration,
 }
 
 impl Platform for Board {
     type UsbError = Infallible;
 
     fn now(&self) -> Duration {
-        self.clock.now()
+        self.clock.now().saturating_sub(self.booted)
     }
 
-    fn buttons(&mut self) -> [bool; 2] {
+    fn buttons(&mut self) -> [bool; 3] {
         lock(&self.world).buttons
     }
 
@@ -288,13 +316,33 @@ impl Platform for Board {
         })
     }
 
-    fn wifi_status(&self) -> Option<&'static str> {
-        // The strings of `key-unit/src/wifi_log.rs`.
-        match lock(&self.world).wifi {
-            Wifi::Off => Some("WiFi log off (built without WIFI_SSID)"),
-            Wifi::Down => None,
-            Wifi::Up => Some("WiFi up: logging over UDP"),
-        }
+    fn net(&self) -> Option<Net> {
+        let world = lock(&self.world);
+        let up = world.wifi == Wifi::Up;
+        self.net.then(|| Net {
+            address: up.then(|| Ipv4Addr::new(192, 168, 1, 42)),
+            listening: up,
+            installed: world.image == Image::Installed,
+            last_beat: if world.net_stuck {
+                self.last_beat
+            } else {
+                self.now()
+            },
+        })
+    }
+
+    fn store_dev_mode(&mut self, on: bool) -> Result<(), String> {
+        lock(&self.world).dev_mode = on;
+        Ok(())
+    }
+
+    fn keep_image(&mut self) -> Result<(), String> {
+        lock(&self.world).image = Image::Confirmed;
+        Ok(())
+    }
+
+    fn reboot(&mut self) {
+        lock(&self.world).reset = true;
     }
 }
 
@@ -338,13 +386,37 @@ impl Sim {
         let pmu_init = pmu.init();
         let Ok(mut screen) = Screen::new(Panel(pixels.clone()));
         app::show_boot(&mut screen, 1, &pmu, pmu_init);
-        screen.set(Line::Wifi, "WiFi: not connected");
-        let app = App::new(&pmu, &mut screen);
+        let (boot, net) = {
+            let mut world = lock(&world);
+            world.boots += 1;
+            // What the bootloader does.
+            world.image = match world.image {
+                Image::Installed => Image::Trial,
+                Image::Trial => {
+                    log::warn!("the new image was rolled back");
+                    Image::Confirmed
+                }
+                Image::Confirmed => Image::Confirmed,
+            };
+            let boot = app::Boot {
+                dev_mode: world.dev_mode,
+                trial: world.image == Image::Trial,
+            };
+            (boot, world.dev_mode && world.wifi != Wifi::Off)
+        };
+        if boot.dev_mode && !net {
+            screen.set(Line::Wifi, "Dev mode failed: built without WIFI_SSID");
+        }
+        let app = App::new(&pmu, &mut screen, boot);
+        let booted = clock.now();
         let board = Board {
             world: world.clone(),
             clock: clock.clone(),
             started: false,
             attached: false,
+            booted,
+            net,
+            last_beat: Duration::ZERO,
         };
         Self {
             world,

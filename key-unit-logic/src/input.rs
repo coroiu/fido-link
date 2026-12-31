@@ -2,7 +2,7 @@
 
 use embedded_graphics::geometry::Point;
 
-/// The two non-strapping buttons, in the order [`crate::app::Platform::buttons`]
+/// The buttons, in the order [`crate::app::Platform::buttons`]
 /// reports them. Buttons are polled levels, not events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Button {
@@ -10,6 +10,8 @@ pub enum Button {
     Power = 0,
     /// GPIO16.
     Demo = 1,
+    /// GPIO0. Only a strapping pin while the chip is being reset.
+    Boot = 2,
 }
 
 /// One finger on the screen, in panel pixels (222x480, origin top left). A

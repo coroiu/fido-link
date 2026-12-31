@@ -1,29 +1,32 @@
 //! Key unit, milestone 1: supply 5V from the battery, start the USB host and
 //! show what enumerates. A second button shows a demo of the screen design.
+//! Holding BOOT toggles WiFi developer mode.
 
+mod dev_net;
 mod display;
+mod ota;
 mod pmu_bus;
 mod usb_host;
 mod wifi_log;
 
 use std::error::Error;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::hal::delay::FreeRtos;
 use esp_idf_svc::hal::gpio::{AnyIOPin, Input, PinDriver, Pull};
 use esp_idf_svc::hal::i2c::{I2cConfig, I2cDriver};
 use esp_idf_svc::hal::peripherals::Peripherals;
-use esp_idf_svc::hal::task::watchdog::{TWDTConfig, TWDTDriver, WatchdogSubscription};
+use esp_idf_svc::hal::task::watchdog::{TWDTConfig, TWDTDriver};
 use esp_idf_svc::hal::units::Hertz;
-use esp_idf_svc::nvs::EspDefaultNvsPartition;
-use key_unit_logic::app::{self, App, Platform};
+use esp_idf_svc::nvs::{EspDefaultNvs, EspDefaultNvsPartition};
+use key_unit_logic::app::{self, App, Net, Platform};
+use key_unit_logic::devmode;
 use key_unit_logic::screen::Line;
 use key_unit_logic::sy6970::Sy6970;
-use log::{error, warn};
+use log::{error, info, warn};
 
-use crate::display::Screen;
 use crate::pmu_bus::PmuBus;
 
 type Pmu = Sy6970<PmuBus<'static>, FreeRtos>;
@@ -41,13 +44,56 @@ impl Drop for OffOnDrop {
 
 /// Longer than the slowest step, switching 5V on (about 5 s).
 const WATCHDOG_TIMEOUT: Duration = Duration::from_secs(10);
+const SETTINGS: &str = "devmode";
+const SETTING: &str = "on";
+/// A hung image on trial is reset after the control loop's own deadline.
+const TRIAL_BACKSTOP: Duration = Duration::from_secs(60);
+
+/// The running image needs no more confirming.
+static CONFIRMED: AtomicBool = AtomicBool::new(false);
+
+pub fn confirmed() -> bool {
+    CONFIRMED.load(Ordering::Relaxed)
+}
+
+/// Time since boot.
+pub fn uptime() -> Duration {
+    // SAFETY: no preconditions; the timer runs from startup.
+    let micros = unsafe { esp_idf_svc::sys::esp_timer_get_time() };
+    Duration::from_micros(micros.max(0) as u64)
+}
+
+/// Resets an image on trial that hangs where no watchdog looks. The reset
+/// brings back the previous image, and boot switches 5V off.
+fn start_trial_backstop() {
+    let spawned = std::thread::Builder::new().stack_size(3072).spawn(|| {
+        std::thread::sleep(devmode::TRIAL_DEADLINE + TRIAL_BACKSTOP);
+        if !confirmed() {
+            esp_idf_svc::hal::reset::restart();
+        }
+    });
+    if spawned.is_err() {
+        esp_idf_svc::hal::reset::restart();
+    }
+}
 
 fn main() {
     esp_idf_svc::sys::link_patches();
     wifi_log::init_logger();
 
+    let running = ota::running().unwrap_or_else(|e| {
+        warn!("OTA state unknown: {e}");
+        ota::Running {
+            slot: 0,
+            trial: false,
+        }
+    });
+    if running.trial {
+        start_trial_backstop();
+    }
+
     // Errors before the display is up only reach the log.
-    if let Err(e) = run() {
+    if let Err(e) = run(running) {
         error!("fatal: {e}");
     }
     // Start over: boot is where 5V gets switched off.
@@ -55,7 +101,7 @@ fn main() {
     esp_idf_svc::hal::reset::restart();
 }
 
-fn run() -> Result<(), Box<dyn Error>> {
+fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
     let peripherals = Peripherals::take()?;
     let pins = peripherals.pins;
 
@@ -93,71 +139,84 @@ fn run() -> Result<(), Box<dyn Error>> {
     app::show_boot(&mut screen, reset, pmu, pmu_init);
     watchdog.feed()?;
 
-    // WiFi only carries logs, so its failure is not fatal.
-    let wifi = EspSystemEventLoop::take()
-        .and_then(|events| Ok((events, EspDefaultNvsPartition::take()?)))
-        .map_err(wifi_log::WifiError::from)
-        .and_then(|(events, nvs)| wifi_log::start(peripherals.modem, events, nvs));
-    match wifi {
-        Ok(()) => screen.set(Line::Wifi, "WiFi: not connected"),
-        Err(e) => {
-            warn!("WiFi logging not started: {e}");
-            screen.set(Line::Wifi, &format!("WiFi log failed: {e}"));
-        }
+    // Developer mode carries only logs and updates, so its failure is not
+    // fatal. A new image that cannot start it is rolled back.
+    let nvs = EspDefaultNvsPartition::take()
+        .map_err(|e| warn!("NVS: {e}"))
+        .ok();
+    let settings = nvs.clone().and_then(|nvs| {
+        EspDefaultNvs::new(nvs, SETTINGS, true)
+            .map_err(|e| warn!("settings: {e}"))
+            .ok()
+    });
+    let on = devmode::is_on(settings.as_ref().and_then(|s| {
+        s.get_u8(SETTING)
+            .map_err(|e| warn!("settings: {e}"))
+            .ok()
+            .flatten()
+    }));
+    let mut net = false;
+    match nvs.filter(|_| on) {
+        Some(nvs) => match dev_net::start(peripherals.modem, nvs, running) {
+            Ok(()) => net = true,
+            Err(e) => {
+                wifi_log::discard();
+                warn!("developer mode not started: {e}");
+                screen.set(Line::Wifi, &format!("Dev mode failed: {e}"));
+            }
+        },
+        None => wifi_log::discard(),
     }
+    let boot = app::Boot {
+        dev_mode: on,
+        trial: running.trial,
+    };
 
-    // The two non-strapping buttons: 5V on GPIO12, demo on GPIO16. Both switch
-    // 5V off.
+    // 5V on GPIO12, demo on GPIO16 (both switch 5V off), developer mode on BOOT,
+    // which only selects download mode while the chip is being reset.
     let buttons = [
         PinDriver::input(AnyIOPin::from(pins.gpio12), Pull::Up)?,
         PinDriver::input(AnyIOPin::from(pins.gpio16), Pull::Up)?,
+        PinDriver::input(AnyIOPin::from(pins.gpio0), Pull::Up)?,
     ];
 
-    watchdog.feed()?;
-
-    control_loop(pmu, &mut screen, buttons, &mut watchdog)
-}
-
-fn control_loop(
-    pmu: &mut Pmu,
-    screen: &mut Screen,
-    buttons: [PinDriver<'static, Input>; 2],
-    watchdog: &mut WatchdogSubscription<'_>,
-) -> Result<(), Box<dyn Error>> {
     let (usb_tx, usb_rx) = mpsc::sync_channel(16);
-    let mut board = Board {
-        started: Instant::now(),
+    let mut hardware = Board {
         buttons,
         usb: usb_host::UsbHost::default(),
         usb_tx,
         usb_rx,
+        settings,
+        net,
     };
-    let mut app = App::new(pmu, screen);
+    let mut app = App::new(pmu, &mut screen, boot);
 
     loop {
         watchdog.feed()?;
-        let wait = app.step(&mut board, pmu, screen);
+        let wait = app.step(&mut hardware, pmu, &mut screen);
         std::thread::sleep(wait);
     }
 }
 
 struct Board {
-    started: Instant,
-    buttons: [PinDriver<'static, Input>; 2],
+    buttons: [PinDriver<'static, Input>; 3],
     usb: usb_host::UsbHost,
     usb_tx: mpsc::SyncSender<usb_host::Event>,
     usb_rx: Receiver<usb_host::Event>,
+    settings: Option<EspDefaultNvs>,
+    /// The network thread is running.
+    net: bool,
 }
 
 impl Platform for Board {
     type UsbError = usb_host::Error;
 
     fn now(&self) -> Duration {
-        self.started.elapsed()
+        uptime()
     }
 
-    fn buttons(&mut self) -> [bool; 2] {
-        [self.buttons[0].is_low(), self.buttons[1].is_low()]
+    fn buttons(&mut self) -> [bool; 3] {
+        [0, 1, 2].map(|i| self.buttons[i].is_low())
     }
 
     fn usb_started(&self) -> bool {
@@ -172,7 +231,25 @@ impl Platform for Board {
         self.usb_rx.try_recv().ok()
     }
 
-    fn wifi_status(&self) -> Option<&'static str> {
-        wifi_log::status()
+    fn net(&self) -> Option<Net> {
+        self.net.then(dev_net::state)
+    }
+
+    fn store_dev_mode(&mut self, on: bool) -> Result<(), String> {
+        let settings = self.settings.as_ref().ok_or("no settings storage")?;
+        settings
+            .set_u8(SETTING, devmode::stored(on))
+            .map_err(|e| e.to_string())
+    }
+
+    fn keep_image(&mut self) -> Result<(), String> {
+        ota::confirm().map_err(|e| e.to_string())?;
+        CONFIRMED.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn reboot(&mut self) {
+        info!("restarting");
+        esp_idf_svc::hal::reset::restart();
     }
 }

@@ -11,12 +11,15 @@ use key_unit_logic::input::{Button, Touch};
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Scale, Window, WindowOptions};
 
 use crate::png_file;
-use crate::sim::{blank_pixels, lock, Clock, Sim, Wifi, World, HEIGHT, WIDTH};
+use crate::sim::{blank_pixels, lock, Clock, Image, Sim, Wifi, World, HEIGHT, WIDTH};
 
 pub const KEYS: &str = "\
 mouse     touch
 1         GPIO12 button (power)
 2         GPIO16 button (demo)
+3         BOOT button (hold 3 s: developer mode)
+U         an update arrives over WiFi
+N         network task stuck
 C         cable powering the port
 Y         YubiKey in the port
 F         5V boost fault
@@ -77,6 +80,7 @@ pub fn run(double: bool) -> Result<(), Box<dyn Error>> {
             }
             world.buttons[Button::Power as usize] = window.is_key_down(Key::Key1);
             world.buttons[Button::Demo as usize] = window.is_key_down(Key::Key2);
+            world.buttons[Button::Boot as usize] = window.is_key_down(Key::Key3);
             for key in &keys {
                 match key {
                     Key::C => world.cable = !world.cable,
@@ -96,6 +100,8 @@ pub fn run(double: bool) -> Result<(), Box<dyn Error>> {
                         world.battery_mv = world.battery_mv.saturating_sub(100).max(2400);
                     }
                     Key::R => world.reset = true,
+                    Key::U => world.image = Image::Installed,
+                    Key::N => world.net_stuck = !world.net_stuck,
                     _ => {}
                 }
             }
@@ -122,17 +128,20 @@ pub fn run(double: bool) -> Result<(), Box<dyn Error>> {
 /// The fake states, for the title bar.
 fn describe(world: &World) -> String {
     let mut title = format!(
-        "5V {} | cable {} | key {} | WiFi {:?} | {} mV",
+        "5V {} | cable {} | key {} | WiFi {:?} | dev {} | {:?} | {} mV",
         if world.five_volts() { "ON" } else { "off" },
         if world.cable { "in" } else { "out" },
         if world.yubikey { "in" } else { "out" },
         world.wifi,
+        if world.dev_mode { "on" } else { "off" },
+        world.image,
         world.battery_mv,
     );
     for (set, name) in [
         (world.boost_fault, "boost fault"),
         (world.i2c_dead, "PMU dead"),
         (world.stuck_on, "stuck on"),
+        (world.net_stuck, "net stuck"),
     ] {
         if set {
             title.push_str(" | ");
