@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <!-- GitHub Pages sends no headers of ours, so the policy is here. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>fido-link flasher</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./js/flash-app.js"></script>
+</head>
+<body>
+  <main>
+    <h1>fido-link flasher</h1>
+    <p><a href="./index.html">Settings</a></p>
+    <p id="message" role="status" aria-live="polite"></p>
+
+    <div id="flasher">
+      <fieldset id="choose">
+        <h2>Board</h2>
+        <label class="choice"><input type="radio" name="board" value="dongle"> Dongle</label>
+        <label class="choice"><input type="radio" name="board" value="key-unit"> Key unit</label>
+      </fieldset>
+
+      <section id="steps-dongle" hidden>
+        <ol>
+          <li>Plug in the dongle.</li>
+          <li>Hold BOOT, press RESET, release BOOT.</li>
+          <li>Flash, then pick the port.</li>
+        </ol>
+      </section>
+
+      <section id="steps-key-unit" hidden>
+        <ol>
+          <li>Unplug the YubiKey.</li>
+          <li>Wait for <strong>5V off</strong> on the screen.</li>
+          <li>Hold BOOT, press RESET, release BOOT.</li>
+          <li>Connect the cable.</li>
+          <li>Flash, then pick the port.</li>
+        </ol>
+        <label class="choice"><input type="checkbox" id="safe"> The YubiKey is unplugged and the screen says 5V off.</label>
+      </section>
+
+      <p><button type="button" id="flash" disabled>Flash</button></p>
+      <p id="revision" class="hint"></p>
+      <p class="hint">Pairing and settings are kept. If the board had a development build, pair again.</p>
+    </div>
+    <noscript>This page needs JavaScript.</noscript>
+  </main>
+</body>
+</html>

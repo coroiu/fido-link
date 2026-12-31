@@ -8,6 +8,7 @@ label { display: flex; justify-content: space-between; align-items: center; gap:
 input, select, button { font: inherit; padding: 0.3rem 0.6rem; }
 /* Not `type=password`: browsers then offer to save it as a login. */
 .secret { -webkit-text-security: disc; }
+.choice { justify-content: flex-start; gap: 0.5rem; }
 .row { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; margin-top: 0.75rem; }
 .hint { margin: 0.25rem 0; font-size: 0.875rem; opacity: 0.75; }
 .note { font-weight: bold; }
