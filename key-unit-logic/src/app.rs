@@ -19,9 +19,10 @@ use crate::demo::{self, Action, Demo, Supply};
 use crate::devmode::{self, LongPress, Trial, Verdict};
 use crate::fido::{Expired, InitProbe, Outcome, Report};
 use crate::input::{Button, Touch};
-use crate::menu::Menu;
+use crate::menu::{Command, Info, Menu};
 use crate::screen::{Line, Screen};
 use crate::session::{self, Event, OffReason, State};
+use crate::settings::{battery_percent, Settings};
 use crate::sy6970::{self, Sy6970};
 
 pub const POLL: Duration = Duration::from_millis(50);
@@ -82,6 +83,8 @@ pub struct Boot {
     pub dev_mode: bool,
     /// The running image came over WiFi and is not confirmed yet.
     pub trial: bool,
+    /// The stored settings.
+    pub settings: Settings,
 }
 
 /// The hardware other than the PMU and the panel.
@@ -105,6 +108,10 @@ pub trait Platform {
     fn net(&self) -> Option<Net>;
     /// Stores the developer mode setting; it takes effect at the next boot.
     fn store_dev_mode(&mut self, on: bool) -> Result<(), String>;
+    /// Stores what the menu changed.
+    fn store_settings(&mut self, settings: Settings) -> Result<(), String>;
+    /// In percent; 0 switches the backlight off.
+    fn set_backlight(&mut self, percent: u8);
     /// Keeps the running image, which was on trial.
     fn keep_image(&mut self) -> Result<(), String>;
     /// Restarts the board. Only called with 5V confirmed off.
@@ -160,6 +167,20 @@ pub struct App {
     /// At the end of the last step 5V was confirmed off, the PMU set up, no
     /// warning on screen and no reboot due.
     menu_allowed: bool,
+    settings: Settings,
+    /// Chosen in the menu, not yet acted on.
+    command: Option<Command>,
+    /// Percent, from the last health check.
+    battery: Option<u8>,
+    /// The screen is dark for lack of input.
+    asleep: bool,
+    /// The current contact woke the screen, and does nothing else.
+    waking: bool,
+    /// Touched since the last step.
+    touched: bool,
+    last_input: Duration,
+    /// What the backlight was last set to.
+    backlight: Option<u8>,
     next_health: Duration,
     next_retry: Duration,
     warned: bool,
@@ -192,6 +213,14 @@ impl App {
             init: InitProbe::default(),
             menu: Menu::default(),
             menu_allowed: false,
+            settings: boot.settings,
+            command: None,
+            battery: None,
+            asleep: false,
+            waking: false,
+            touched: false,
+            last_input: Duration::ZERO,
+            backlight: None,
             next_health: Duration::ZERO,
             next_retry: Duration::ZERO,
             warned: false,
@@ -204,14 +233,40 @@ impl App {
     }
 
     /// A touch on the screen. A tap opens the menu; like the demo, it is only
-    /// there while 5V is confirmed off, and it does not cover a warning. The
-    /// firmware has no touch driver yet.
+    /// there while 5V is confirmed off, and it does not cover a warning. A
+    /// contact that starts on a dark screen only lights it.
     pub fn touch(&mut self, touch: Touch) {
-        if self.menu_allowed {
-            self.menu.touch(touch);
-            if self.menu.title().is_some() {
-                self.demo.stop();
+        self.touched = true;
+        if let Touch::Down(_) = touch {
+            self.waking = self.asleep;
+        }
+        if self.waking || !self.menu_allowed {
+            return;
+        }
+        if let Some(command) = self.menu.touch(touch) {
+            // The rows have to follow before the next tap.
+            if let Command::Set(settings) = command {
+                self.settings = settings;
+                self.menu.set_info(self.info());
             }
+            self.command = Some(command);
+        }
+        if self.menu.title().is_some() {
+            self.demo.stop();
+        }
+    }
+
+    /// Whether the touch controller may run: only with 5V confirmed off, so
+    /// that it cannot disturb the PMU's bus while 5V is on.
+    pub fn wants_touch<I: I2c, D: DelayNs>(&self, pmu: &Sy6970<I, D>) -> bool {
+        self.state == State::Off && !pmu.maybe_on() && self.reboot.is_none()
+    }
+
+    fn info(&self) -> Info {
+        Info {
+            settings: self.settings,
+            dev_mode: self.dev_mode,
+            battery: self.battery,
         }
     }
 
@@ -238,9 +293,11 @@ impl App {
         let pressed = board.buttons();
         let clicked = [0, 1].map(|i| pressed[i] && !self.was_pressed[i]);
         self.was_pressed = pressed;
+        let input = core::mem::take(&mut self.touched) || pressed.contains(&true);
         if self.toggle.update(pressed[Button::Boot as usize], now) {
             self.toggle_dev_mode(board, screen);
         }
+        self.obey(board, screen);
         match board.net() {
             Some(net) if net.installed => self.reboot = Some("Update installed: restarting"),
             Some(net) if devmode::stalled(net.last_beat, now) => {
@@ -267,6 +324,8 @@ impl App {
             screen.show_status();
             screen.set(Line::Power, "Checking the USB port...");
             screen.clear_device();
+            // A dark screen would hide that for as long as this takes.
+            self.light(board, supply(pmu, self.state), true, now);
             // Left over from the last time 5V was on.
             while board.usb_poll().is_some() {}
             match power_on(pmu, board) {
@@ -353,8 +412,14 @@ impl App {
                 }
             }
             match pmu.battery_mv() {
-                Ok(mv) => screen.set(Line::Battery, &format!("battery {mv} mV")),
-                Err(e) => screen.set(Line::Battery, &format!("battery ?: {e:?}")),
+                Ok(mv) => {
+                    self.battery = Some(battery_percent(mv));
+                    screen.set(Line::Battery, &format!("battery {mv} mV"));
+                }
+                Err(e) => {
+                    self.battery = None;
+                    screen.set(Line::Battery, &format!("battery ?: {e:?}"));
+                }
             }
         }
 
@@ -363,12 +428,13 @@ impl App {
         // to warnings and a coming reboot.
         let now = board.now();
         let supply = supply(pmu, self.state);
-        self.menu_allowed = supply == Supply::Ready
-            && self.reboot.is_none()
-            && !WARNINGS.contains(&screen.status().power.as_str());
+        let warning = WARNINGS.contains(&screen.status().power.as_str());
+        self.menu_allowed = supply == Supply::Ready && self.reboot.is_none() && !warning;
         if !self.menu_allowed {
             self.menu.close();
         }
+        self.light(board, supply, input || warning, now);
+        self.menu.set_info(self.info());
         let demo = self.demo.frame(supply, now);
         if self.menu.title().is_some() {
             screen.show_frame(|frame| self.menu.draw(frame));
@@ -381,6 +447,51 @@ impl App {
         self.demo
             .until_next_tick(board.now())
             .map_or(POLL, |left| left.clamp(MIN_SLEEP, POLL))
+    }
+
+    /// Acts on what was chosen in the menu.
+    fn obey<B, P>(&mut self, board: &mut B, screen: &mut Screen<P>)
+    where
+        B: Platform,
+        P: DrawTarget<Color = Rgb565>,
+        P::Error: Debug,
+    {
+        match self.command.take() {
+            Some(Command::Set(_)) => {
+                // Already in use; a failure only means it will not last.
+                if let Err(e) = board.store_settings(self.settings) {
+                    error!("could not store the settings: {e}");
+                    screen.set(Line::Detail, &format!("Settings not saved: {e}"));
+                    self.menu.set_notice("NOT SAVED");
+                }
+            }
+            Some(Command::ToggleDevMode) => {
+                // What comes of it is on the status screen.
+                self.menu.close();
+                self.toggle_dev_mode(board, screen);
+            }
+            None => {}
+        }
+    }
+
+    /// Sets the backlight. The screen only goes dark with 5V confirmed off and
+    /// no reboot due: a dark board looks off, and must then be safe to plug in.
+    /// `keep_lit` is for input and for a warning, which has to stay readable.
+    fn light<B: Platform>(&mut self, board: &mut B, supply: Supply, keep_lit: bool, now: Duration) {
+        let may_sleep = matches!(supply, Supply::Ready | Supply::Off) && self.reboot.is_none();
+        if keep_lit || !may_sleep {
+            self.last_input = now;
+        }
+        self.asleep = now.saturating_sub(self.last_input) >= self.settings.screen_off();
+        let percent = if self.asleep {
+            0
+        } else {
+            self.settings.brightness()
+        };
+        if self.backlight != Some(percent) {
+            self.backlight = Some(percent);
+            board.set_backlight(percent);
+        }
     }
 
     fn toggle_dev_mode<B, P>(&mut self, board: &mut B, screen: &mut Screen<P>)

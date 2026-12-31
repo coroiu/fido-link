@@ -5,10 +5,13 @@ use std::error::Error;
 
 use esp_idf_svc::hal::delay::Ets;
 use esp_idf_svc::hal::gpio::{AnyIOPin, Output, PinDriver};
+use esp_idf_svc::hal::interrupt;
 use esp_idf_svc::hal::spi::config::{Config, DriverConfig};
 use esp_idf_svc::hal::spi::{SpiDeviceDriver, SpiDriver, SPI2};
 use esp_idf_svc::hal::units::Hertz;
+use esp_idf_svc::sys::EspError;
 use key_unit_logic::screen::{self, PANEL_HEIGHT, PANEL_WIDTH};
+use key_unit_logic::settings::{backlight_level, BACKLIGHT_LEVELS};
 use mipidsi::interface::SpiInterface;
 use mipidsi::models::ST7796;
 use mipidsi::options::{ColorInversion, ColorOrder, Orientation};
@@ -25,8 +28,41 @@ type Panel = mipidsi::Display<
 
 pub type Screen = screen::Screen<Panel>;
 
-/// Keeps the backlight on for as long as it is held.
-pub type Backlight = PinDriver<'static, Output>;
+/// The backlight, on for as long as it is held.
+///
+/// The V1.1 board drives it with a constant current chip that counts pulses on
+/// this pin, as LilyGO's `AdjustBacklight` example does: a rising edge from off
+/// is full brightness, each further pulse steps down one of 16 levels, and 3 ms
+/// low is off. On a V1.0 board the pin is the LED's own, where the same signal
+/// gives only on and off. **Not verified on either.**
+pub struct Backlight {
+    pin: PinDriver<'static, Output>,
+}
+
+impl Backlight {
+    /// In percent; 0 is off.
+    pub fn set(&mut self, percent: u8) -> Result<(), EspError> {
+        let level = backlight_level(percent);
+        // Always from off, so that the chip's count cannot drift from ours.
+        self.pin.set_low()?;
+        Ets::delay_ms(3);
+        if level == 0 {
+            return Ok(());
+        }
+        self.pin.set_high()?;
+        Ets::delay_us(30);
+        // Uninterrupted: a low stretched to 3 ms would switch it off.
+        interrupt::free(|| {
+            for _ in level..BACKLIGHT_LEVELS {
+                self.pin.set_low()?;
+                Ets::delay_us(1);
+                self.pin.set_high()?;
+                Ets::delay_us(1);
+            }
+            Ok(())
+        })
+    }
+}
 
 pub fn new(
     spi: SPI2<'static>,
@@ -60,9 +96,11 @@ pub fn new(
         .map_err(|e| format!("display init: {e:?}"))?;
     let screen = Screen::new(panel).map_err(|e| format!("display clear: {e:?}"))?;
 
-    // High is full brightness on both board revisions.
-    let mut backlight = PinDriver::output(backlight)?;
-    backlight.set_high()?;
+    // Full brightness until the stored setting is applied.
+    let mut backlight = Backlight {
+        pin: PinDriver::output(backlight)?,
+    };
+    backlight.set(100)?;
 
     Ok((screen, backlight))
 }

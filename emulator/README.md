@@ -31,8 +31,10 @@ cargo run --release              # add `-- --double` for twice the size
 | Esc | quit |
 
 The title bar shows the fake states and whether 5V is on. While 5V is off, a
-click opens the menu (a demo list; drag to scroll), unless the screen shows a
-refusal or a 5V fault, or a restart is due.
+click opens the device settings menu, unless the screen shows a refusal or a 5V
+fault, or a restart is due. The picture is dimmed by the brightness setting and
+black once the screen has timed out; a click then only wakes it. Settings last
+until the emulator is closed.
 
 ## Scripts
 
@@ -59,6 +61,7 @@ END
 | `update` | an update has been installed over WiFi |
 | `hold B`, `release B` | keep a button down |
 | `set cable\|yubikey\|yubikey-mute\|boost-fault\|i2c-dead\|stuck-on\|net-stuck on\|off` | fake states |
+| `set store-fault on\|off` | settings cannot be stored |
 | `set battery MV`, `set wifi off\|down\|up` | `off` is a build without WiFi credentials; `up` at start |
 | `reset` | restart the firmware |
 | `shot PATH` | write the panel as PNG |
@@ -66,6 +69,7 @@ END
 | `expect 5v\|dev on\|off`, `expect text WORDS` | fail unless true |
 | `expect image confirmed\|installed\|trial`, `expect boots N` | same |
 | `expect menu TITLE\|closed` | the menu screen showing |
+| `expect backlight PERCENT` | 0 when the screen has timed out |
 
 The script stops at the first failing command with a non-zero exit status.
 Commands other than `shot`, `print` and `expect` let some simulated time pass.
@@ -75,5 +79,5 @@ Commands other than `shot`, `print` and `expect` let some simulated time pass.
 
 Put screens and behaviour in `key-unit-logic` so the firmware gets them too.
 Buttons arrive as levels through `app::Platform`, touches as
-`input::Touch::{Down, Move, Up}` through `App::touch`. The firmware has no touch
-driver yet.
+`input::Touch::{Down, Move, Up}` through `App::touch`; on the board they come
+from the `cst226se` driver, which the emulator does not run.

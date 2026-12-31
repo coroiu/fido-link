@@ -24,6 +24,7 @@ use key_unit_logic::app::{self, App, Net, Platform, UsbEvent};
 use key_unit_logic::input::Touch;
 use key_unit_logic::screen::{Line, Screen, PANEL_HEIGHT, PANEL_WIDTH};
 use key_unit_logic::session::State;
+use key_unit_logic::settings::Settings;
 use key_unit_logic::sy6970::{Sy6970, ADDRESS};
 use key_unit_logic::usb_desc;
 
@@ -120,6 +121,14 @@ pub struct World {
     pub wifi: Wifi,
     /// The stored developer mode setting.
     pub dev_mode: bool,
+    /// The stored menu settings: brightness and seconds until the screen is dark.
+    pub settings: (Option<u8>, Option<u16>),
+    /// The settings cannot be stored.
+    pub store_fault: bool,
+    /// What the backlight is set to, in percent.
+    pub backlight: u8,
+    /// What it was when 5V was last enabled.
+    pub backlight_at_5v: Option<u8>,
     pub image: Image,
     /// The network task stops making progress.
     pub net_stuck: bool,
@@ -149,6 +158,10 @@ impl Default for World {
             battery_mv: 3900,
             wifi: Wifi::Up,
             dev_mode: false,
+            settings: (None, None),
+            store_fault: false,
+            backlight: 100,
+            backlight_at_5v: None,
             image: Image::Confirmed,
             net_stuck: false,
             boots: 0,
@@ -197,6 +210,9 @@ impl World {
         if register == REG_POWER && value & OTG != 0 && self.cable {
             log::error!("HAZARD: 5V enabled while the port is powered");
         }
+        if register == REG_POWER && value & OTG != 0 && !self.five_volts() {
+            self.backlight_at_5v = Some(self.backlight);
+        }
         if let Some(slot) = self.registers.get_mut(usize::from(register)) {
             *slot = value;
         }
@@ -226,6 +242,15 @@ impl I2c for FakePmu {
         }
         Ok(())
     }
+}
+
+/// A panel pixel as seen with the backlight at `percent`.
+pub fn lit(color: u32, percent: u8) -> u32 {
+    let percent = u32::from(percent.min(100));
+    [16, 8, 0]
+        .map(|shift| (((color >> shift) & 0xFF) * percent / 100) << shift)
+        .into_iter()
+        .sum()
 }
 
 /// The panel's pixels as `0x00RRGGBB`, row by row.
@@ -365,6 +390,22 @@ impl Platform for Board {
         Ok(())
     }
 
+    fn store_settings(&mut self, settings: Settings) -> Result<(), String> {
+        let mut world = lock(&self.world);
+        if world.store_fault {
+            return Err("fake storage fault".into());
+        }
+        world.settings = (
+            Some(settings.brightness()),
+            Some(settings.screen_off_seconds()),
+        );
+        Ok(())
+    }
+
+    fn set_backlight(&mut self, percent: u8) {
+        lock(&self.world).backlight = percent;
+    }
+
     fn keep_image(&mut self) -> Result<(), String> {
         lock(&self.world).image = Image::Confirmed;
         Ok(())
@@ -459,6 +500,7 @@ impl Sim {
             let boot = app::Boot {
                 dev_mode: world.dev_mode,
                 trial: world.image == Image::Trial,
+                settings: Settings::from_stored(world.settings.0, world.settings.1),
             };
             (boot, world.dev_mode && world.wifi != Wifi::Off)
         };
