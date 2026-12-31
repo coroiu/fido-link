@@ -150,7 +150,9 @@ enum Stage {
 
 /// Hands on one IN report of an authenticator: to the link, and to the control
 /// loop. One that goes to the computer is only offered to the loop, which must
-/// not slow the relay.
+/// not slow the relay. The loop needs no such copy except the reply to its own
+/// `INIT`, which it repeats. A menu job holds the relay, so its reports are
+/// never relayed: they take the blocking send and are not dropped here.
 fn report_in(events: &SyncSender<Event>, report: Report) {
     if crate::ble::from_usb(&report) {
         // The loop wants it for its own `INIT`.

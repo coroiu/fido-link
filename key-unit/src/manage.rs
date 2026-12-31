@@ -4,7 +4,7 @@
 //! payloads or PINs.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,6 +12,7 @@ use bridge_core::ctap2::{Client, HidTransport, ReportPipe};
 use bridge_core::ctaphid::KeepaliveStatus;
 use key_unit_logic::fido::Report;
 use key_unit_logic::yubikey::{self, Job, Progress};
+use log::error;
 
 use crate::entropy::Random;
 use crate::usb_host::{self, Port};
@@ -29,6 +30,8 @@ pub struct Worker {
     reports: SyncSender<Report>,
     progress: Receiver<Progress>,
     stop: Arc<AtomicBool>,
+    /// An IN report did not fit the queue, so the job cannot be trusted.
+    lost: Arc<AtomicBool>,
 }
 
 impl Worker {
@@ -37,11 +40,13 @@ impl Worker {
         let (reports, incoming) = mpsc::sync_channel(IN_QUEUE);
         let (tell, progress) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
+        let lost = Arc::new(AtomicBool::new(false));
         let pipe = Pipe {
             port,
             incoming,
             tell: tell.clone(),
             stop: stop.clone(),
+            lost: lost.clone(),
         };
         std::thread::Builder::new()
             .stack_size(STACK)
@@ -56,12 +61,18 @@ impl Worker {
             reports,
             progress,
             stop,
+            lost,
         })
     }
 
     pub fn report(&self, report: &Report) {
-        // A full queue means the worker has stopped reading; it will time out.
-        let _ = self.reports.try_send(*report);
+        // Never blocks the control loop. A full queue fails the job; a closed
+        // one means the worker has finished.
+        if let Err(TrySendError::Full(_)) = self.reports.try_send(*report) {
+            if !self.lost.swap(true, Ordering::Release) {
+                error!("YubiKey IN report dropped: job queue full");
+            }
+        }
     }
 
     pub fn poll(&self) -> Option<Progress> {
@@ -79,6 +90,8 @@ impl Drop for Worker {
 #[allow(dead_code)] // the fields are only read through `Debug`
 enum PipeError {
     Stopped,
+    /// IN reports were dropped.
+    Lost,
     Usb(usb_host::Error),
 }
 
@@ -87,6 +100,7 @@ struct Pipe {
     incoming: Receiver<Report>,
     tell: Sender<Progress>,
     stop: Arc<AtomicBool>,
+    lost: Arc<AtomicBool>,
 }
 
 impl ReportPipe for Pipe {
@@ -101,7 +115,12 @@ impl ReportPipe for Pipe {
 
     fn receive(&mut self, timeout_ms: u32) -> Result<Option<Report>, PipeError> {
         let timeout = Duration::from_millis(timeout_ms.into());
-        match self.incoming.recv_timeout(timeout) {
+        let received = self.incoming.recv_timeout(timeout);
+        // A full queue never leaves this waiting, so the flag is seen.
+        if self.lost.load(Ordering::Acquire) {
+            return Err(PipeError::Lost);
+        }
+        match received {
             Ok(report) => Ok(Some(report)),
             Err(RecvTimeoutError::Timeout) => Ok(None),
             // The `Worker` was dropped.
