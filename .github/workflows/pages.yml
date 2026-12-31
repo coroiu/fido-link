@@ -1,0 +1,199 @@
+name: Pages
+
+# The settings page and the flasher with its release images. Deploys from main
+# only. The images are public: they are built with no features, and the build
+# fails if WIFI_SSID, WIFI_PASS, LOG_ADDR or DEV_UPDATE_PUBKEY is set.
+#
+# Until the repository variable PAGES_ENABLED is `true`, a push runs nothing
+# here and nothing is deployed. Running it by hand still builds.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "companion-web/**"
+      - "dongle/**"
+      - "key-unit/**"
+      - "key-unit-logic/**"
+      - "bridge-core/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: pages-${{ github.ref }}
+
+permissions:
+  contents: read
+
+# The versions are those of ci.yml, whose caches are shared.
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_VERSION: "1.98.0"
+  # The Xtensa toolchains, as in the READMEs: `esp` builds the key unit,
+  # `esp-1.100` the dongle (esp-hal needs Rust 1.100).
+  ESP_RUST_VERSION: "1.97.0.0"
+  ESP_DONGLE_RUST_VERSION: "1.100.0.0"
+  ESPUP_VERSION: "0.19.0"
+  ESPUP_SHA256: f31411c64dffff4da0f0e23c432b9a5fda48942ff8695b8b21009ceb7007bcc0
+  LDPROXY_VERSION: "0.3.4"
+  ESPFLASH_VERSION: "4.7.0"
+  ESPFLASH_SHA256: 8ab3bafeb212ccb1d7a9c422936b9bc86f8b00fe2731053ed8ab875c8d2f0c4d
+
+jobs:
+  dongle:
+    if: github.event_name == 'workflow_dispatch' || vars.PAGES_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: dongle
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Cache the Xtensa toolchain
+        id: toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.rustup/toolchains/esp-1.100
+          key: xtensa-${{ runner.os }}-${{ env.ESP_DONGLE_RUST_VERSION }}-espup${{ env.ESPUP_VERSION }}
+      # Never `target`: what is published is built from nothing, so nothing from a
+      # build with features or settings can end up in it.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: pages-dongle-${{ hashFiles('dongle/Cargo.lock') }}
+      - name: Install the Xtensa toolchain
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/espup" \
+            "https://github.com/esp-rs/espup/releases/download/v$ESPUP_VERSION/espup-x86_64-unknown-linux-gnu"
+          echo "$ESPUP_SHA256  $RUNNER_TEMP/espup" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/espup"
+          "$RUNNER_TEMP/espup" install --name esp-1.100 --toolchain-version "$ESP_DONGLE_RUST_VERSION" \
+            --targets esp32s3 --export-file "$RUNNER_TEMP/export-esp.sh"
+          cp "$RUNNER_TEMP/export-esp.sh" "$HOME/.rustup/toolchains/esp-1.100/export-esp.sh"
+      - name: Build the release firmware
+        run: |
+          . "$HOME/.rustup/toolchains/esp-1.100/export-esp.sh"
+          node ../companion-web/tools/pack.mjs --check
+          cargo build --release --locked
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dongle
+          path: dongle/target/xtensa-esp32s3-none-elf/release/dongle
+          if-no-files-found: error
+          retention-days: 1
+
+  key-unit:
+    if: github.event_name == 'workflow_dispatch' || vars.PAGES_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: key-unit
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # ESP-IDF's Python environment is tied to the runner's Python.
+      - id: python
+        run: echo "version=$(python3 -c 'import platform; print(platform.python_version())')" >> "$GITHUB_OUTPUT"
+      - name: Cache the Xtensa toolchain and ldproxy
+        id: toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.rustup/toolchains/esp
+            ~/.cargo/bin/ldproxy
+          key: xtensa-${{ runner.os }}-${{ env.ESP_RUST_VERSION }}-espup${{ env.ESPUP_VERSION }}-ldproxy${{ env.LDPROXY_VERSION }}
+      # `.cargo/config.toml` pins the ESP-IDF version, and esp-idf-sys installs
+      # it into ~/.espressif when it is missing.
+      - name: Cache ESP-IDF
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.espressif
+            !~/.espressif/dist
+          key: espidf-${{ runner.os }}-py${{ steps.python.outputs.version }}-${{ hashFiles('key-unit/.cargo/config.toml') }}
+      # Never `target`: what is published is built from nothing, so nothing from a
+      # build with features or settings can end up in it.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: pages-key-unit-${{ hashFiles('key-unit/Cargo.lock') }}
+      - name: Install the Xtensa toolchain and ldproxy
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/espup" \
+            "https://github.com/esp-rs/espup/releases/download/v$ESPUP_VERSION/espup-x86_64-unknown-linux-gnu"
+          echo "$ESPUP_SHA256  $RUNNER_TEMP/espup" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/espup"
+          "$RUNNER_TEMP/espup" install --name esp --toolchain-version "$ESP_RUST_VERSION" \
+            --targets esp32s3 --export-file "$RUNNER_TEMP/export-esp.sh"
+          cp "$RUNNER_TEMP/export-esp.sh" "$HOME/.rustup/toolchains/esp/export-esp.sh"
+          # Not from this directory, whose config builds for the board.
+          cd "$RUNNER_TEMP"
+          cargo "+stable" install ldproxy --version "$LDPROXY_VERSION" --locked
+      - name: Build the release firmware
+        run: |
+          . "$HOME/.rustup/toolchains/esp/export-esp.sh"
+          node ../companion-web/tools/pack.mjs --check
+          cargo build --release --locked
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: key-unit
+          path: |
+            key-unit/target/xtensa-esp32s3-espidf/release/key-unit
+            key-unit/target/xtensa-esp32s3-espidf/release/bootloader.bin
+          if-no-files-found: error
+          retention-days: 1
+
+  site:
+    needs: [dongle, key-unit]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dongle
+          path: dongle/target/xtensa-esp32s3-none-elf/release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: key-unit
+          path: key-unit/target/xtensa-esp32s3-espidf/release
+      - name: Install espflash
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/espflash.zip" \
+            "https://github.com/esp-rs/espflash/releases/download/v$ESPFLASH_VERSION/espflash-x86_64-unknown-linux-gnu.zip"
+          echo "$ESPFLASH_SHA256  $RUNNER_TEMP/espflash.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/espflash.zip" espflash -d "$RUNNER_TEMP/bin"
+          chmod +x "$RUNNER_TEMP/bin/espflash"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - run: node --test
+        working-directory: companion-web
+      - run: node companion-web/tools/pack.mjs _site
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: _site
+
+  # Needs Pages enabled with "GitHub Actions" as its source.
+  deploy:
+    if: github.ref == 'refs/heads/main' && vars.PAGES_ENABLED == 'true'
+    needs: site
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

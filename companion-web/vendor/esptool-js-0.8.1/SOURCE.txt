@@ -1,0 +1,10 @@
+esptool-js 0.8.1 (Apache-2.0), https://github.com/espressif/esptool-js
+bundle.js and LICENSE, unchanged, from https://registry.npmjs.org/esptool-js/-/esptool-js-0.8.1.tgz
+
+Checked against the registry's integrity for the tarball (dist.integrity):
+sha512-pr+CruYIBWisdrM+BkmG7RY67Torfp3dXzjUvmFdbg1Wga5n8KkH062JoFf/YOO/Gx4MRPHYyG5uejMXwSunrQ==
+
+bundle.js sha256 (checked by test/images.test.js):
+a19b9baeb7a29aeb497f60aa547c207a975d60d0f6360a3f1d5644d9beec14df
+
+The bundle includes pako 2.1.0 (MIT and Zlib) and Espressif's flasher stubs.

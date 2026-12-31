@@ -10,3 +10,6 @@
 .worktrees/
 .mcp.json
 .DS_Store
+
+# companion-web/tools/pack.mjs output
+_site/

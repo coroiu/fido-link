@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <!-- GitHub Pages sends no headers of ours, so the policy is here. -->
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
   <title>fido-link settings</title>
@@ -14,15 +14,18 @@
 <body>
   <main>
     <h1>fido-link settings</h1>
+    <nav><a href="./flash.html">Flash firmware</a></nav>
     <p id="demo" class="note" hidden>Demo. No device is used.</p>
     <p id="message" role="status" aria-live="polite"></p>
 
     <section id="start">
+      <img class="art" src="./art/searching.png" alt="" width="222" height="381">
       <p>Plug in the dongle and turn on the key unit.</p>
-      <button type="button" id="connect" hidden>Connect</button>
+      <button type="button" id="connect" class="go" hidden>Connect</button>
     </section>
 
     <div id="device" hidden>
+      <img class="art" src="./art/idle.png" alt="" width="222" height="381">
       <section>
         <h2>Key unit</h2>
         <dl>
@@ -63,8 +66,8 @@
             <label>Password <input id="password" type="text" class="secret" maxlength="63" autocomplete="off" spellcheck="false" autocapitalize="off"></label>
             <p class="hint">Leave empty for an open network.</p>
             <div class="row">
-              <button type="submit">Save</button>
-              <button type="button" id="wifi-clear">Clear</button>
+              <button type="submit" class="go">Save</button>
+              <button type="button" id="wifi-clear" class="stop">Clear</button>
             </div>
           </form>
         </section>
