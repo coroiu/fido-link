@@ -81,6 +81,8 @@ test('the manifest does not choose offsets, paths or parts', async () => {
   };
   const app = (e) => e.parts.find((p) => p.name === 'app');
   refused(changed((e) => { app(e).offset = NVS.offset; }), /app/);
+  // Clear of nvs and every other part, and still not where the app goes.
+  refused(changed((e) => { app(e).offset = 0x30000; }), /app/);
   refused(changed((e) => { app(e).size = 0x600001; }), /app/);
   refused(changed((e) => { app(e).path = 'https://example.org/app.bin'; }), /app/);
   refused(changed((e) => { app(e).path = 'dongle/app.bin'; }), /app/);
@@ -119,6 +121,9 @@ test('the pages load nothing from elsewhere', () => {
   for (const name of ['index.html', 'flash.html']) {
     const html = readFileSync(new URL(`../${name}`, import.meta.url), 'utf8');
     assert.match(html, /http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self';/);
+    // Only the flasher fetches, and only from its own site.
+    const connect = html.match(/connect-src ([^;"]*)/)?.[1];
+    assert.equal(connect, name === 'flash.html' ? "'self'" : undefined);
     // Relative only: the site is served under /fido-link/.
     for (const [, url] of html.matchAll(/(?:src|href)="([^"]*)"/g)) {
       assert.match(url, /^(\.\/|data:)/, url);
