@@ -10,7 +10,7 @@
 use core::fmt::Write;
 use core::sync::atomic::Ordering;
 
-use dongle::console::{ConsoleCommand, LineReader, OUTPUT_PREFIX};
+use dongle::console::{ConsoleCommand, Cut, LineReader, OUTPUT_PREFIX};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_time::{Instant, Timer};
@@ -58,7 +58,7 @@ impl log::Log for SerialLogger {
         let mut line = Line::new();
         // A line that does not fit is cut short.
         let _ = write!(
-            line,
+            Cut(&mut line),
             "{} {} {}",
             char::from(OUTPUT_PREFIX),
             record.level(),
@@ -138,9 +138,9 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     if let Some(at) = info.location() {
         // The file name alone, so that the message still fits.
         let file = at.file().rsplit('/').next().unwrap_or("");
-        let _ = write!(text, "{}:{} ", file, at.line());
+        let _ = write!(Cut(&mut text), "{}:{} ", file, at.line());
     }
-    let _ = write!(text, "{}", info.message());
+    let _ = write!(Cut(&mut text), "{}", info.message());
     for (i, slot) in PANIC_TEXT.iter().enumerate() {
         slot.store(*text.as_bytes().get(i).unwrap_or(&0), Ordering::Relaxed);
     }

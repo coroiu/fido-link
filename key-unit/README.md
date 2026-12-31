@@ -36,6 +36,21 @@ bootloader without rollback and another partition table: do not use it.
 Flashing after 5V has been used once: unplug the YubiKey, wait for `5V off`,
 hold BOOT, press RESET, release BOOT, then connect the cable and flash.
 
+## BLE link to the dongle (development only)
+
+**No pairing, no encryption:** whoever advertises the dongle's service gets the
+requests meant for the YubiKey. Throwaway accounts only. **Built only; nothing
+here has run on a board.**
+
+```sh
+cargo build --release --features plaintext-link
+FEATURES=plaintext-link ./dev.sh build         # with WiFi developer mode
+```
+
+The key unit scans for the dongle from boot and relays raw reports once 5V is on
+and the YubiKey's FIDO interface is open. Before that it answers
+`CTAPHID_ERROR`.
+
 ## WiFi developer mode
 
 Off by default: no WiFi and no listener. Hold BOOT for 3 s to toggle it; the

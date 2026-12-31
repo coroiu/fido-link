@@ -1,0 +1,145 @@
+//! The radio side of the fake key unit: a BLE central that finds the dongle.
+//! Report payloads are not printed.
+
+use std::error::Error;
+use std::time::{Duration, Instant};
+
+use ble_peer::{Action, FakeKey, Fault};
+use bridge_core::wire;
+use btleplug::api::{
+    Central, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType,
+};
+use btleplug::platform::{Adapter, Manager, Peripheral};
+use futures::StreamExt;
+use tokio::time::{sleep, timeout};
+use uuid::Uuid;
+
+/// Longest wait for any one radio operation.
+const STEP: Duration = Duration::from_secs(10);
+/// How often the connection is checked while nothing arrives.
+const LIVENESS: Duration = Duration::from_millis(500);
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+pub async fn run(fault: Fault) -> Result<()> {
+    let adapter = Manager::new()
+        .await?
+        .adapters()
+        .await?
+        .into_iter()
+        .next()
+        .ok_or("no Bluetooth adapter")?;
+    // Kept across connections, for `--late`.
+    let mut key = FakeKey::new(fault);
+    loop {
+        let dongle = find(&adapter).await?;
+        if let Err(e) = session(&dongle, &mut key).await {
+            println!("session ended: {e}");
+        }
+        let _ = timeout(STEP, dongle.disconnect()).await;
+        // After a dropped link, leave the computer side time to see the link gone.
+        sleep(Duration::from_secs(2)).await;
+    }
+}
+
+async fn find(adapter: &Adapter) -> Result<Peripheral> {
+    let service = Uuid::from_u128(wire::SERVICE_UUID);
+    println!("scanning for the dongle...");
+    adapter
+        .start_scan(ScanFilter {
+            services: vec![service],
+        })
+        .await?;
+    let found = loop {
+        let mut found = None;
+        for peripheral in adapter.peripherals().await? {
+            let properties = peripheral.properties().await?;
+            if properties.is_some_and(|p| p.services.contains(&service)) {
+                found = Some(peripheral);
+                break;
+            }
+        }
+        if let Some(found) = found {
+            break found;
+        }
+        sleep(Duration::from_millis(200)).await;
+    };
+    adapter.stop_scan().await?;
+    Ok(found)
+}
+
+fn characteristic(dongle: &Peripheral, uuid: u128) -> Result<Characteristic> {
+    let uuid = Uuid::from_u128(uuid);
+    dongle
+        .characteristics()
+        .into_iter()
+        .find(|c| c.uuid == uuid)
+        .ok_or_else(|| format!("the dongle has no characteristic {uuid}").into())
+}
+
+async fn session(dongle: &Peripheral, key: &mut FakeKey) -> Result<()> {
+    timeout(STEP, dongle.connect()).await??;
+    timeout(STEP, dongle.discover_services()).await??;
+    let to_dongle = characteristic(dongle, wire::TO_DONGLE_UUID)?;
+    let to_key = characteristic(dongle, wire::TO_KEY_UUID)?;
+    let mut notifications = dongle.notifications().await?;
+    timeout(STEP, dongle.subscribe(&to_key)).await??;
+    println!("connected");
+    let late = key.take_late();
+    if !late.is_empty() {
+        for reply in late {
+            timeout(
+                STEP,
+                dongle.write(&to_dongle, &reply, WriteType::WithResponse),
+            )
+            .await??;
+        }
+        println!("late reply sent");
+    }
+
+    let started = Instant::now();
+    let now = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    loop {
+        let wait = key
+            .deadline()
+            .map_or(LIVENESS, |at| {
+                Duration::from_millis(at.saturating_sub(now()))
+            })
+            .min(LIVENESS);
+        let replies = match timeout(wait, notifications.next()).await {
+            Ok(Some(notification)) if notification.uuid == to_key.uuid => {
+                match key.on_message(&notification.value, now()) {
+                    Ok(Action::Send(replies)) => {
+                        println!("report in, {} out", replies.len());
+                        replies
+                    }
+                    Ok(Action::Disconnect) => return Err("dropping the link".into()),
+                    Err(e) => {
+                        println!("bad frame: {e:?}");
+                        Vec::new()
+                    }
+                }
+            }
+            Ok(Some(_)) => Vec::new(),
+            Ok(None) => return Err("notifications ended".into()),
+            Err(_) => {
+                if !timeout(STEP, dongle.is_connected()).await?? {
+                    return Err("disconnected".into());
+                }
+                if key.deadline().is_some_and(|at| now() >= at) {
+                    println!("frame timeout");
+                    key.timeout().into_iter().collect()
+                } else {
+                    Vec::new()
+                }
+            }
+        };
+        for reply in replies {
+            timeout(
+                STEP,
+                dongle.write(&to_dongle, &reply, WriteType::WithResponse),
+            )
+            .await??;
+        }
+    }
+}

@@ -11,6 +11,7 @@ pub mod devupdate;
 pub mod fido;
 pub mod input;
 pub mod menu;
+pub mod relay;
 pub mod scene;
 pub mod screen;
 pub mod session;
