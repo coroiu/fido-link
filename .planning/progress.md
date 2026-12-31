@@ -4,7 +4,7 @@ As of 2026-12-31. The beads board (`bd list`) is the live status.
 
 ## Built
 - `bridge-core`: CTAPHID, CTAP2 client, cable pairing, Noise session with a rotating pairing secret; full-path property tests and fuzzing.
-- `key-unit` and `key-unit-logic`: 5V via SY6970, USB host, BLE relay, touch menu, YubiKey management, approve or deny, activity log, diagnostics, auto brightness, low battery warning, range lock, forget dongle, sleep and wake logic, stuck-task restart, WiFi developer mode.
+- `key-unit` and `key-unit-logic`: 5V via SY6970, USB host, BLE relay, touch menu, YubiKey management, approve or deny, activity log, site icons, diagnostics, auto brightness, low battery warning, range lock, forget dongle, sleep and wake logic, stuck-task restart, WiFi developer mode.
 - `key-unit-logic` and `emulator` only: TOTP codes (CCID and OATH; no hardware CCID, no time source).
 - `dongle`: FIDO HID device, BLE relay, pairing.
 - `emulator`, `fake-yubikey`, `ble-peer` (with a software authenticator), `dev-push`.
@@ -34,4 +34,4 @@ As of 2026-12-31. The beads board (`bd list`) is the live status.
 
 ## Later
 - Dongle types the long-press output (fido-link-81j.9, after 931.4).
-- Site icons, companions, several computers (fido-link-81j.16, .18, .20, .10).
+- Companions, several computers (fido-link-81j.18, .20, .10).

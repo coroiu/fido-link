@@ -18,6 +18,7 @@ use bridge_core::ctap2::{
 use bridge_core::link::Entropy;
 use zeroize::Zeroize;
 
+use crate::icons::Icon;
 use crate::oath::{Account, Entry};
 
 /// Most passkeys listed; a YubiKey 5 holds 100.
@@ -158,6 +159,8 @@ impl KeyStatus {
 #[derive(Debug, Clone)]
 pub struct Passkey {
     pub site: String,
+    /// By the relying party ID alone, not by the name a site gave itself.
+    pub icon: Icon,
     pub user: String,
     pub id: Box<CredentialId>,
 }
@@ -371,6 +374,7 @@ fn list<T: Transport, R: Entropy>(
                 ];
                 passkeys.push(Passkey {
                     site: first_named(&site),
+                    icon: passkey_icon(rp.id.as_str(), rp.name.as_str()),
                     user: first_named(&user),
                     id: Box::new(credential.id),
                 });
@@ -378,6 +382,14 @@ fn list<T: Transport, R: Entropy>(
         })?;
     }
     Ok(passkeys)
+}
+
+/// The name stands in for a missing ID, but never gets a bundled icon.
+fn passkey_icon(rp_id: &str, name: &str) -> Icon {
+    match rp_id {
+        "" => Icon::letter(&first_named(&[name])),
+        id => Icon::of_rp_id(id),
+    }
 }
 
 fn first_named(names: &[&str]) -> String {
@@ -524,6 +536,17 @@ pub(crate) mod tests {
         };
         assert_eq!(rest.len(), 1);
         assert_eq!(rest[0].site, "github.com");
+    }
+
+    #[test]
+    fn a_name_a_site_chose_gets_no_bundled_icon() {
+        assert_eq!(
+            passkey_icon("github.com", "x"),
+            Icon::of_rp_id("github.com")
+        );
+        for (id, name) in [("", "github.com"), ("evil.example", "github.com")] {
+            assert!(matches!(passkey_icon(id, name), Icon::Letter(..)));
+        }
     }
 
     #[test]

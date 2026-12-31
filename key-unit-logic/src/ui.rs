@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 use embedded_graphics::geometry::{Point, Size};
 use embedded_graphics::primitives::Rectangle;
 
+use crate::icons::{Icon, SIZE as ICON_SIZE};
 use crate::input::Touch;
 use crate::scene::{Frame, Ink, SCALE, WIDTH};
 
@@ -21,6 +22,8 @@ const ROW_HEIGHT: i32 = 18;
 const ROW_GAP: i32 = 2;
 #[cfg(test)]
 const ROW_PITCH: i32 = ROW_HEIGHT + ROW_GAP;
+/// Characters of a line beside a row's icon.
+pub const ICON_COLUMNS: usize = 13;
 /// Rows of a list with a note.
 const TALL_ROW_HEIGHT: i32 = 26;
 
@@ -146,6 +149,10 @@ pub struct Row {
     pub ink: Ink,
     /// A third line with its own ink; only a [tall](List::tall) list has room.
     pub note: Option<(String, Ink)>,
+    /// A tile under the label, which keeps the row's whole width. The lines of
+    /// `value` and the note go beside it, [`ICON_COLUMNS`] characters wide;
+    /// the list's [rows must be high enough](List::with_row_height).
+    pub icon: Option<Icon>,
 }
 
 impl Row {
@@ -155,6 +162,7 @@ impl Row {
             value: value.into(),
             ink: Ink::Text,
             note: None,
+            icon: None,
         }
     }
 }
@@ -187,6 +195,10 @@ impl List {
             row_height: TALL_ROW_HEIGHT,
             ..Self::new(top, height, rows)
         }
+    }
+
+    pub fn with_row_height(self, row_height: i32) -> Self {
+        Self { row_height, ..self }
     }
 
     fn pitch(&self) -> i32 {
@@ -239,6 +251,10 @@ impl List {
                     Ink::Dark
                 };
                 frame.rect(2, y, WIDTH as i32 - 4, self.row_height, fill);
+                if let Some(icon) = row.icon {
+                    draw_with_icon(frame, row, icon, y);
+                    continue;
+                }
                 let label_y = if row.value.is_empty() { 7 } else { 3 };
                 frame.text_at(&row.label, 5, y + label_y, row.ink, 1);
                 frame.text_at(&row.value, 5, y + 11, Ink::Metal, 1);
@@ -254,6 +270,20 @@ impl List {
             let travel = (self.height - thumb) * scrolled / (content - self.height);
             frame.rect(WIDTH as i32 - 1, self.top + travel, 1, thumb, Ink::Metal);
         }
+    }
+}
+
+/// A [`Row`] that has an icon, its top at `y`.
+fn draw_with_icon(frame: &mut Frame, row: &Row, icon: Icon, y: i32) {
+    frame.text_at(&row.label, 5, y + 3, row.ink, 1);
+    icon.draw(frame, 5, y + 11);
+    let value = row.value.lines().map(|line| (line, Ink::Metal));
+    let note = row.note.iter().map(|(text, ink)| (text.as_str(), *ink));
+    let lines: Vec<_> = value.chain(note).collect();
+    // One line sits level with the middle of the tile.
+    let top = if lines.len() == 1 { 14 } else { 11 };
+    for (i, (line, ink)) in (0..).zip(lines) {
+        frame.text_at(line, 7 + ICON_SIZE, y + top + 6 * i, ink, 1);
     }
 }
 

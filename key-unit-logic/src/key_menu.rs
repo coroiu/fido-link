@@ -15,12 +15,14 @@ use embedded_graphics::geometry::Point;
 use crate::menu::{centred, BACK, LIST_HEIGHT, LIST_TOP};
 use crate::oath::{Account, Entry, Value};
 use crate::scene::{Frame, Ink};
-use crate::ui::{List, Row, TouchButton};
+use crate::ui::{List, Row, TouchButton, ICON_COLUMNS};
 use crate::yubikey::{Failure, Job, KeyStatus, Outcome, Passkey, PinEntry};
 
 /// Characters that fit a list row and a full line.
 const ROW_TEXT: usize = 17;
 const LINE_TEXT: usize = 18;
+/// Passkey rows: a site, and beside its icon the user.
+const PASSKEY_ROW_HEIGHT: i32 = 25;
 
 /// The buttons of a destructive confirmation.
 pub(crate) const HOLD: TouchButton = TouchButton::new(4, 100, 66, 22, Ink::Bad, Ink::Bg);
@@ -553,6 +555,19 @@ fn wrapped(text: &str) -> Vec<String> {
     lines
 }
 
+/// A name as up to two lines beside a row's icon.
+fn beside_icon(text: &str) -> String {
+    let mut text = plain(text);
+    if text.len() > 2 * ICON_COLUMNS {
+        text.truncate(2 * ICON_COLUMNS - 2);
+        text.push_str("..");
+    }
+    if text.len() > ICON_COLUMNS {
+        text.insert(ICON_COLUMNS, '\n');
+    }
+    text
+}
+
 fn shortened(text: &str) -> String {
     let mut text = plain(text);
     if text.len() > ROW_TEXT {
@@ -617,7 +632,11 @@ impl KeyData {
     fn passkey_rows(&self) -> Vec<Row> {
         self.passkeys
             .iter()
-            .map(|p| Row::new(shortened(&p.site), shortened(&p.user)))
+            .map(|p| {
+                let mut row = Row::new(shortened(&p.site), beside_icon(&p.user));
+                row.icon = Some(p.icon);
+                row
+            })
             .collect()
     }
 
@@ -764,7 +783,8 @@ impl KeyData {
             Outcome::Listed(passkeys) => {
                 self.passkeys = passkeys;
                 self.listed = true;
-                let list = List::new(LIST_TOP, LIST_HEIGHT, self.passkey_rows());
+                let list = List::new(LIST_TOP, LIST_HEIGHT, self.passkey_rows())
+                    .with_row_height(PASSKEY_ROW_HEIGHT);
                 (false, Some(KeyPage::Passkeys(list)), None)
             }
             Outcome::Deleted(passkeys) => {
