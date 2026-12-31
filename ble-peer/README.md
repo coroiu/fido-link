@@ -57,6 +57,25 @@ subcommand name and its status, never what a request holds.
 | (nothing) | user presence only |
 | `--uv` | `uv` (built-in user verification) |
 | `--uv --with-pin` | `uv` and `clientPin`; every PIN is refused |
+| `--uv --uv-blocked` | as above, but built-in verification answers `UV_BLOCKED` |
+| `--prf` | also `hmac-secret`: PRF requests are logged, **no output returned** |
+
+## Settings page without a key unit
+
+`serve` answers companion messages with made-up settings: approval and range
+lock off, no WiFi, forgotten when it stops. `--companion` says what becomes of a
+change that the key unit would ask about, 3 s after `Asking`:
+
+| `--companion` | Answer |
+|---|---|
+| `allow` (default) | `Ok` |
+| `deny` | `Denied` |
+| `timeout` | `TimedOut`, after 30 s |
+| `silent` | nothing, not even to `GetInfo` |
+
+Turning approval or range lock off is always `NotAllowed`. The dongle needs
+firmware with the vendor interface. Page: `npm run serve` in `../companion-web`,
+then http://127.0.0.1:8000 in Chrome or Edge.
 
 ## webauthn.io through the dongle
 
@@ -80,3 +99,16 @@ Which box browsers show (fido-link-81j.3): run `serve --uv`, then
 `clientPIN/getPinUvAuthTokenUsingUvWithPermissions` means the browser used
 built-in verification; `clientPIN/getPINRetries` or a PIN box means it chose the
 PIN. **Type a made-up PIN**, never a real one: it is refused either way.
+Repeat with `--uv --with-pin --uv-blocked` to see whether the PIN box appears.
+
+For a PRF request, run `serve --uv --prf`, register with a discoverable
+credential, then in the browser's console on webauthn.io:
+
+```js
+await navigator.credentials.get({publicKey: {challenge: new Uint8Array(32),
+  userVerification: "required",
+  extensions: {prf: {eval: {first: new Uint8Array(32)}}}}})
+```
+
+`serve` should print `getAssertion with hmac-secret (PRF)`, after
+`clientPIN/getKeyAgreement`. The result holds no PRF output.

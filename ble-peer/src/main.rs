@@ -8,13 +8,16 @@ mod serve;
 
 use std::process::ExitCode;
 
+use ble_peer::companion::Confirm;
 use ble_peer::{Fault, Verification};
 
 use crate::serve::{Link, Options};
 
 const USAGE: &str = "usage:
   ble-peer pair [--no-press]            pair over USB; BOOT on the dongle
-  ble-peer serve [--uv [--with-pin]] [--rp ID]... [--silent | --drop | --late | --stranger | --plaintext]
+  ble-peer serve [--uv [--with-pin] [--uv-blocked]] [--prf] [--rp ID]...
+                 [--companion allow|deny|timeout|silent]
+                 [--silent | --drop | --late | --stranger | --plaintext]
                                         be the key unit (BLE), with a TEST key
   ble-peer check [no-key | silent | drop | late]
                                         test the dongle (USB HID)";
@@ -24,6 +27,9 @@ fn serve_options(args: &[&str]) -> Option<Options> {
         fault: Fault::None,
         link: Link::Sealed,
         verification: Verification::None,
+        companion: Confirm::Allow,
+        uv_blocked: false,
+        prf: false,
         rp_ids: Vec::new(),
     };
     let (mut uv, mut pin, mut modes) = (false, false, 0);
@@ -32,6 +38,17 @@ fn serve_options(args: &[&str]) -> Option<Options> {
         match arg {
             "--uv" => uv = true,
             "--with-pin" => pin = true,
+            "--uv-blocked" => options.uv_blocked = true,
+            "--prf" => options.prf = true,
+            "--companion" => {
+                options.companion = match *args.next()? {
+                    "allow" => Confirm::Allow,
+                    "deny" => Confirm::Deny,
+                    "timeout" => Confirm::TimeOut,
+                    "silent" => Confirm::Silent,
+                    _ => return None,
+                }
+            }
             "--rp" => options.rp_ids.push((*args.next()?).into()),
             _ => {
                 match arg {
@@ -52,7 +69,7 @@ fn serve_options(args: &[&str]) -> Option<Options> {
         (true, true) => Verification::UvAndPin,
         (false, true) => return None,
     };
-    (modes <= 1).then_some(options)
+    (modes <= 1 && (uv || !options.uv_blocked)).then_some(options)
 }
 
 #[tokio::main]
@@ -79,5 +96,21 @@ async fn main() -> ExitCode {
             eprintln!("{e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serve_takes_the_companion_and_browser_options() {
+        let options = serve_options(&["--uv", "--uv-blocked", "--prf", "--companion", "deny"])
+            .expect("options");
+        assert!(options.uv_blocked && options.prf);
+        assert_eq!(options.companion, Confirm::Deny);
+        assert!(serve_options(&["--uv-blocked"]).is_none());
+        assert!(serve_options(&["--companion"]).is_none());
+        assert!(serve_options(&["--companion", "maybe"]).is_none());
     }
 }
