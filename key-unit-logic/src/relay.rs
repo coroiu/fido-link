@@ -46,6 +46,10 @@ pub struct KeyRelay {
     cancels: VecDeque<Report>,
     /// Requests the computer is waiting for.
     outstanding: Outstanding,
+    /// Requests handed to the authenticator that it has not finished. Kept
+    /// apart from `outstanding`: a request queued on the same channel says
+    /// nothing about whether the one before it was sent.
+    sent: Outstanding,
     /// Requests it has given up on that the authenticator has not finished.
     cancelled: Outstanding,
 }
@@ -58,6 +62,7 @@ impl KeyRelay {
             to_usb: VecDeque::new(),
             cancels: VecDeque::new(),
             outstanding: Outstanding::new(),
+            sent: Outstanding::new(),
             cancelled: Outstanding::new(),
         }
     }
@@ -92,7 +97,11 @@ impl KeyRelay {
             .to_usb
             .iter()
             .position(|r| !self.cancelled.owes(cid(r)))?;
-        self.to_usb.remove(at)
+        let report = self.to_usb.remove(at)?;
+        // At most as many as `outstanding` holds, which has reported any
+        // eviction to the computer already.
+        let _ = self.sent.request(&report);
+        Some(report)
     }
 
     /// An IN report: whether to pass it on to the dongle.
@@ -109,6 +118,7 @@ impl KeyRelay {
         }
         // As in `DongleRelay::from_key`: broadcast replies carry a nonce, and
         // several may be on their way at once, this board's own among them.
+        self.sent.response(report);
         let owed = self.outstanding.response(report);
         owed || cid == BROADCAST_CID
     }
@@ -147,24 +157,16 @@ impl KeyRelay {
         self.to_usb.clear();
         self.cancels.clear();
         self.cancelled = Outstanding::new();
+        self.sent = Outstanding::new();
         self.outstanding.abort().collect()
     }
 
     /// The dongle is gone: give up what it was waiting for.
     pub fn link_down(&mut self, now: Duration) {
-        // A request whose first report is still queued never left. `CANCEL` and
-        // `ERROR` are not requests: one in the queue says nothing about that.
-        let queued = &self.to_usb;
         let cancels = &mut self.cancels;
-        self.outstanding.give_up(
+        self.sent.give_up(
             &mut self.cancelled,
             millis(now + DRAIN_TIMEOUT),
-            |id| {
-                !queued.iter().any(|r| {
-                    matches!(Packet::parse(r), Packet::Init { cid, command, .. }
-                            if cid == id && command != Command::CANCEL && command != Command::ERROR)
-                })
-            },
             |id| {
                 // An empty message: always one report.
                 if let Ok(mut reports) = Fragmenter::new(id, Command::CANCEL, &[]) {
@@ -172,6 +174,8 @@ impl KeyRelay {
                 }
             },
         );
+        // What is still queued never left.
+        self.outstanding = Outstanding::new();
         self.to_usb.clear();
     }
 }
@@ -350,6 +354,32 @@ mod tests {
             assert!(!relay.from_usb(&cbor(0xa), T0));
             assert_eq!(relay.next_to_usb(T0), Some(cbor(0xb)));
         }
+    }
+
+    /// Request B queued behind A on one channel says nothing about A.
+    #[test]
+    fn a_queued_request_does_not_hide_the_sent_one_before_it() {
+        let mut relay = open();
+        relay.from_link(cbor(0xa));
+        assert_eq!(relay.next_to_usb(T0), Some(cbor(0xa)));
+        relay.from_link(cbor(0xb));
+        relay.link_down(T0);
+        assert_eq!(relay.next_to_usb(T0), Some(cancel()));
+        relay.from_link(cbor(0xc));
+        // Held until A is done, and A's reply goes nowhere.
+        assert_eq!(relay.next_to_usb(T0), None);
+        assert!(!relay.from_usb(&cbor(0xa), T0));
+        assert_eq!(relay.next_to_usb(T0), Some(cbor(0xc)));
+    }
+
+    #[test]
+    fn an_answered_request_is_not_cancelled() {
+        let mut relay = open();
+        relay.from_link(cbor(0xa));
+        assert_eq!(relay.next_to_usb(T0), Some(cbor(0xa)));
+        assert!(relay.from_usb(&cbor(0xa), T0));
+        relay.link_down(T0);
+        assert_eq!(relay.next_to_usb(T0), None);
     }
 
     fn busy(channel: u32) -> Report {

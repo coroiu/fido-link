@@ -5,5 +5,7 @@
 pub mod ctap2;
 pub mod ctaphid;
 pub mod link;
+pub mod pairing;
 pub mod relay;
+pub mod tunnel;
 pub mod wire;
