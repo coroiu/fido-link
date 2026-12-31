@@ -9,6 +9,7 @@ name = "key-unit"
 harness = false # no host tests; they live in ../key-unit-logic
 
 [dependencies]
+bridge-core = { path = "../bridge-core" }
 embedded-graphics = "0.8.2"
 embedded-hal = "1.0"
 esp-idf-svc = { version = "0.54.2", features = ["binstart", "std"] }

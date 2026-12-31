@@ -1252,6 +1252,7 @@ dependencies = [
 name = "key-unit"
 version = "0.1.0"
 dependencies = [
+ "bridge-core",
  "embedded-graphics",
  "embedded-hal 1.0.0",
  "embuild",
@@ -1273,6 +1274,7 @@ dependencies = [
  "libm",
  "log",
  "sha2 0.11.3",
+ "zeroize",
 ]
 
 [[package]]

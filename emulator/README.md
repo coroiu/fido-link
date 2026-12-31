@@ -2,8 +2,10 @@
 
 The key unit's UI on the desktop (macOS). The control loop, PMU driver, screens
 and drawing are the firmware's own (`../key-unit-logic`). The PMU registers, USB
-host, buttons, panel, WiFi, stored setting and OTA state are fakes (the fake YubiKey answers `CTAPHID_INIT`), so nothing here says anything about the
-hardware. The panel is shown in pixels (222x480), not in physical size.
+host, buttons, panel, WiFi, stored setting and OTA state are fakes, so nothing here
+says anything about the hardware. The fake YubiKey answers `CTAPHID_INIT` and, for
+the YubiKey menu, is `bridge-core`'s test authenticator (`../fake-yubikey`): PIN
+`1234`, passkeys for webauthn.io and github.com. The panel is shown in pixels (222x480), not in physical size.
 
 ## Window
 
@@ -21,6 +23,8 @@ cargo run --release              # add `-- --double` for twice the size
 | `N` | network task stuck |
 | `C` | cable powering the USB-C port |
 | `Y` | YubiKey in the port (in at start) |
+| `T` | touch the YubiKey (for a reset) |
+| `M` | YubiKey stops answering requests |
 | `F` | 5V boost fault |
 | `I` | PMU not answering |
 | `S` | 5V stuck on |
@@ -31,7 +35,7 @@ cargo run --release              # add `-- --double` for twice the size
 | Esc | quit |
 
 The title bar shows the fake states and whether 5V is on. While 5V is off, a
-click opens the device settings menu, unless the screen shows a refusal or a 5V
+click opens the menu, unless the screen shows a refusal or a 5V
 fault, or a restart is due. The picture is dimmed by the brightness setting and
 black once the screen has timed out; a click then only wakes it. Settings last
 until the emulator is closed.
@@ -62,6 +66,10 @@ END
 | `hold B`, `release B` | keep a button down |
 | `set cable\|yubikey\|yubikey-mute\|boost-fault\|i2c-dead\|stuck-on\|net-stuck on\|off` | fake states |
 | `set store-fault on\|off` | settings cannot be stored |
+| `set pin DIGITS\|none`, `set retries N` | the fake YubiKey's PIN |
+| `set touch on` | touch the YubiKey |
+| `set cbor-mute on\|off` | it takes `INIT` but answers nothing else |
+| `expect pin DIGITS\|none`, `expect passkeys N` | what is on the fake YubiKey |
 | `set battery MV`, `set wifi off\|down\|up` | `off` is a build without WiFi credentials; `up` at start |
 | `reset` | restart the firmware |
 | `shot PATH` | write the panel as PNG |
@@ -81,3 +89,6 @@ Put screens and behaviour in `key-unit-logic` so the firmware gets them too.
 Buttons arrive as levels through `app::Platform`, touches as
 `input::Touch::{Down, Move, Up}` through `App::touch`; on the board they come
 from the `cst226se` driver, which the emulator does not run.
+
+The YubiKey menu switches 5V on for each job and off again, so that the touchscreen
+never runs while 5V is on; GPIO12 or GPIO16 cancels a job. The PIN pad is digits only.

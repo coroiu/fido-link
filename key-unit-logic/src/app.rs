@@ -24,6 +24,7 @@ use crate::screen::{Line, Screen};
 use crate::session::{self, Event, OffReason, State};
 use crate::settings::{battery_percent, Settings};
 use crate::sy6970::{self, Sy6970};
+use crate::yubikey::{Failure, Job, Outcome as KeyOutcome, Progress};
 
 pub const POLL: Duration = Duration::from_millis(50);
 /// One FreeRTOS tick; a shorter sleep would busy-wait.
@@ -40,6 +41,11 @@ const WARNINGS: [&str; 3] = [REFUSED, FAILED, FAULT];
 const DEV_OFF: &str = "Dev mode off. Hold BOOT 3 s";
 /// How long the reason for a reboot stays readable.
 const REBOOT_NOTICE: Duration = Duration::from_millis(500);
+/// From 5V on to the YubiKey answering `INIT`, for a menu job.
+const KEY_TIMEOUT: Duration = Duration::from_secs(10);
+/// For a whole job, which is longer than the YubiKey waits for a touch.
+const JOB_TIMEOUT: Duration = Duration::from_secs(60);
+const KEY_DONE: &str = "5V off. YubiKey menu done";
 
 /// What the USB host reports.
 pub enum UsbEvent<E> {
@@ -102,6 +108,14 @@ pub trait Platform {
     fn usb_poll(&mut self) -> Option<UsbEvent<Self::UsbError>>;
     /// Queues one OUT report for the FIDO interface, without blocking.
     fn fido_send(&mut self, report: &Report) -> Result<(), Self::UsbError>;
+    /// Starts `job` on `channel` without blocking, with a fresh CTAP2 client.
+    fn manage_start(&mut self, channel: u32, job: Job) -> Result<(), String>;
+    /// An IN report for the running job. Never log it.
+    fn manage_report(&mut self, report: &Report);
+    /// News from the running job, without blocking.
+    fn manage_poll(&mut self) -> Option<Progress>;
+    /// Drops the running job, if any: it must send nothing more.
+    fn manage_stop(&mut self);
     /// Random bytes to tell our replies from others. Not for keys.
     fn nonce(&mut self) -> [u8; 8];
     /// `None` if the network task is not running.
@@ -152,6 +166,43 @@ pub fn show_boot<I, D, P>(
     }
 }
 
+/// A menu job and the 5V session around it.
+struct Run {
+    /// Until it has been handed to the platform.
+    job: Option<Job>,
+    mutates: bool,
+    phase: Phase,
+}
+
+#[derive(Clone, Copy)]
+enum Phase {
+    /// The busy screen has yet to be drawn: switching 5V on blocks.
+    Start,
+    Power,
+    /// Waiting for the YubiKey to answer `INIT`.
+    Device {
+        deadline: Duration,
+    },
+    Working {
+        deadline: Duration,
+    },
+}
+
+impl Run {
+    fn new(job: Job) -> Self {
+        Self {
+            mutates: job.mutates(),
+            job: Some(job),
+            phase: Phase::Start,
+        }
+    }
+
+    /// Whether an interruption now leaves the outcome unknown.
+    fn unknown(&self) -> bool {
+        self.mutates && matches!(self.phase, Phase::Working { .. })
+    }
+}
+
 pub struct App {
     state: State,
     was_pressed: [bool; 3],
@@ -170,6 +221,8 @@ pub struct App {
     settings: Settings,
     /// Chosen in the menu, not yet acted on.
     command: Option<Command>,
+    /// The YubiKey job in progress.
+    run: Option<Run>,
     /// Percent, from the last health check.
     battery: Option<u8>,
     /// The screen is dark for lack of input.
@@ -215,6 +268,7 @@ impl App {
             menu_allowed: false,
             settings: boot.settings,
             command: None,
+            run: None,
             battery: None,
             asleep: false,
             waking: false,
@@ -240,26 +294,35 @@ impl App {
         if let Touch::Down(_) = touch {
             self.waking = self.asleep;
         }
-        if self.waking || !self.menu_allowed {
+        if self.waking || !self.menu_allowed || self.run.is_some() {
             return;
         }
         if let Some(command) = self.menu.touch(touch) {
-            // The rows have to follow before the next tap.
-            if let Command::Set(settings) = command {
-                self.settings = settings;
-                self.menu.set_info(self.info());
-            }
-            self.command = Some(command);
+            self.take(command);
         }
         if self.menu.title().is_some() {
             self.demo.stop();
         }
     }
 
+    /// The finger is gone without an `Up`: a held confirmation must not count.
+    pub fn touch_lost(&mut self) {
+        self.menu.cancel_contact();
+    }
+
+    fn take(&mut self, command: Command) {
+        // The rows have to follow before the next tap.
+        if let Command::Set(settings) = command {
+            self.settings = settings;
+            self.menu.set_info(self.info());
+        }
+        self.command = Some(command);
+    }
+
     /// Whether the touch controller may run: only with 5V confirmed off, so
     /// that it cannot disturb the PMU's bus while 5V is on.
     pub fn wants_touch<I: I2c, D: DelayNs>(&self, pmu: &Sy6970<I, D>) -> bool {
-        self.state == State::Off && !pmu.maybe_on() && self.reboot.is_none()
+        self.state == State::Off && !pmu.maybe_on() && self.reboot.is_none() && self.run.is_none()
     }
 
     fn info(&self) -> Info {
@@ -294,6 +357,9 @@ impl App {
         let clicked = [0, 1].map(|i| pressed[i] && !self.was_pressed[i]);
         self.was_pressed = pressed;
         let input = core::mem::take(&mut self.touched) || pressed.contains(&true);
+        if let Some(command) = self.menu.tick(now) {
+            self.take(command);
+        }
         if self.toggle.update(pressed[Button::Boot as usize], now) {
             self.toggle_dev_mode(board, screen);
         }
@@ -306,15 +372,29 @@ impl App {
             _ => {}
         }
 
+        // Either button cancels a menu job, and does nothing else.
+        let cancel = self.run.is_some() && (clicked[0] || clicked[1]);
+        if cancel {
+            let unknown = self.run.as_ref().is_some_and(Run::unknown);
+            self.finish_job(
+                board,
+                pmu,
+                screen,
+                KeyOutcome::Failed(Failure::Cancelled { unknown }),
+            );
+        } else if self.reboot.is_none() {
+            self.start_job(board, pmu, screen);
+        }
+
         // No switching on while the last switch-off is unconfirmed, or with a
         // reboot due.
         let action = match self.reboot {
-            None => demo::action(
+            None if !cancel && self.run.is_none() => demo::action(
                 clicked[Button::Power as usize],
                 clicked[Button::Demo as usize],
                 supply(pmu, self.state),
             ),
-            Some(_) => None,
+            _ => None,
         };
 
         if action == Some(Action::PowerOn) {
@@ -362,7 +442,8 @@ impl App {
         if let Some(reason) = off {
             turn_off(pmu, screen, reason);
         }
-        self.poll_init(board, screen);
+        self.poll_init(board, pmu, screen);
+        self.poll_job(board, pmu, screen);
 
         // Every path that leaves 5V unconfirmed or the PMU unset ends up here.
         if self.state == State::Off && !pmu.is_ready() && now >= self.next_retry {
@@ -429,11 +510,24 @@ impl App {
         let now = board.now();
         let supply = supply(pmu, self.state);
         let warning = WARNINGS.contains(&screen.status().power.as_str());
-        self.menu_allowed = supply == Supply::Ready && self.reboot.is_none() && !warning;
+        if self.run.is_some() && (self.reboot.is_some() || warning) {
+            let unknown = self.run.as_ref().is_some_and(Run::unknown);
+            self.finish_job(
+                board,
+                pmu,
+                screen,
+                KeyOutcome::Failed(Failure::Cancelled { unknown }),
+            );
+        }
+        self.menu_allowed =
+            (supply == Supply::Ready || self.run.is_some()) && self.reboot.is_none() && !warning;
         if !self.menu_allowed {
             self.menu.close();
         }
-        self.light(board, supply, input || warning, now);
+        self.light(board, supply, input || warning || self.run.is_some(), now);
+        if self.asleep {
+            self.menu.lock();
+        }
         self.menu.set_info(self.info());
         let demo = self.demo.frame(supply, now);
         if self.menu.title().is_some() {
@@ -444,6 +538,10 @@ impl App {
             screen.show_status();
         }
 
+        if self.run.is_some() {
+            // Reports go through this loop.
+            return MIN_SLEEP;
+        }
         self.demo
             .until_next_tick(board.now())
             .map_or(POLL, |left| left.clamp(MIN_SLEEP, POLL))
@@ -470,8 +568,126 @@ impl App {
                 self.menu.close();
                 self.toggle_dev_mode(board, screen);
             }
+            Some(Command::Yubikey(job)) => {
+                self.demo.stop();
+                self.run = Some(Run::new(job));
+            }
             None => {}
         }
+    }
+
+    /// Switches 5V on for a job whose busy screen has been drawn.
+    fn start_job<B, I, D, P>(
+        &mut self,
+        board: &mut B,
+        pmu: &mut Sy6970<I, D>,
+        screen: &mut Screen<P>,
+    ) where
+        B: Platform,
+        I: I2c,
+        D: DelayNs,
+        P: DrawTarget<Color = Rgb565>,
+        P::Error: Debug,
+    {
+        let Some(run) = self.run.as_mut() else { return };
+        match run.phase {
+            Phase::Start => run.phase = Phase::Power,
+            Phase::Power => {
+                screen.clear_device();
+                // Left over from the last time 5V was on.
+                while board.usb_poll().is_some() {}
+                match power_on(pmu, board) {
+                    Ok(()) => {
+                        let now = board.now();
+                        self.state = session::step(self.state, Event::PoweredOn, now).0;
+                        info!("5V on for the YubiKey menu");
+                        screen.set(Line::Power, "5V on. Waiting for a device");
+                        screen.set(Line::Detail, "");
+                        run.phase = Phase::Device {
+                            deadline: now + KEY_TIMEOUT,
+                        };
+                    }
+                    Err(e) => {
+                        warn!("5V on for the YubiKey menu: {e:?}");
+                        let failure = match e {
+                            PowerOnError::Pmu(sy6970::Error::InputPresent(_)) => Failure::Cabled,
+                            _ => Failure::PowerFailed,
+                        };
+                        self.finish_job(board, pmu, screen, KeyOutcome::Failed(failure));
+                    }
+                }
+                // A button may have been held all along.
+                self.was_pressed = [true; 3];
+            }
+            Phase::Device { .. } | Phase::Working { .. } => {}
+        }
+    }
+
+    /// Takes what the job has to say, and gives up on one that says nothing.
+    fn poll_job<B, I, D, P>(
+        &mut self,
+        board: &mut B,
+        pmu: &mut Sy6970<I, D>,
+        screen: &mut Screen<P>,
+    ) where
+        B: Platform,
+        I: I2c,
+        D: DelayNs,
+        P: DrawTarget<Color = Rgb565>,
+        P::Error: Debug,
+    {
+        let Some(run) = self.run.as_ref() else { return };
+        let (phase, unknown) = (run.phase, run.unknown());
+        let failed = match phase {
+            Phase::Start | Phase::Power => return,
+            Phase::Device { deadline } => {
+                (self.state == State::Off || board.now() >= deadline).then_some(Failure::NoKey)
+            }
+            Phase::Working { deadline } => {
+                while let Some(progress) = board.manage_poll() {
+                    match progress {
+                        Progress::Touch => self.menu.touch_wanted(),
+                        Progress::Done(outcome) => {
+                            return self.finish_job(board, pmu, screen, outcome);
+                        }
+                    }
+                }
+                if self.state == State::Off {
+                    Some(Failure::Removed { unknown })
+                } else {
+                    (board.now() >= deadline).then_some(Failure::NoAnswer { unknown })
+                }
+            }
+        };
+        if let Some(failure) = failed {
+            self.finish_job(board, pmu, screen, KeyOutcome::Failed(failure));
+        }
+    }
+
+    /// Ends a job: 5V off, then the result on the menu.
+    fn finish_job<B, I, D, P>(
+        &mut self,
+        board: &mut B,
+        pmu: &mut Sy6970<I, D>,
+        screen: &mut Screen<P>,
+        outcome: KeyOutcome,
+    ) where
+        B: Platform,
+        I: I2c,
+        D: DelayNs,
+        P: DrawTarget<Color = Rgb565>,
+        P::Error: Debug,
+    {
+        if self.run.take().is_none() {
+            return;
+        }
+        board.manage_stop();
+        if self.state != State::Off {
+            self.power_off(pmu, screen, KEY_DONE, board.now());
+        }
+        // Time to read the result.
+        self.last_input = board.now();
+        self.menu.finish(outcome);
     }
 
     /// Sets the backlight. The screen only goes dark with 5V confirmed off and
@@ -607,6 +823,13 @@ impl App {
                     if let Some(outcome) = self.init.on_report(&report) {
                         info!("CTAPHID_INIT finished");
                         screen.set(Line::Fido, &outcome.line());
+                        self.hand_over(board, pmu, screen, outcome);
+                    } else if self
+                        .run
+                        .as_ref()
+                        .is_some_and(|run| matches!(run.phase, Phase::Working { .. }))
+                    {
+                        board.manage_report(&report);
                     }
                     continue;
                 }
@@ -617,6 +840,11 @@ impl App {
                 UsbEvent::Failed(e) => {
                     error!("USB: {e:?}");
                     screen.set(Line::Detail, &format!("USB: {e:?}"));
+                    if let Some(run) = self.run.as_ref() {
+                        let unknown = run.unknown();
+                        let failure = Failure::NoAnswer { unknown };
+                        self.finish_job(board, pmu, screen, KeyOutcome::Failed(failure));
+                    }
                     continue;
                 }
             };
@@ -628,10 +856,52 @@ impl App {
         }
     }
 
-    /// Repeats an unanswered `INIT`, and drops it with the 5V session.
-    fn poll_init<B, P>(&mut self, board: &mut B, screen: &mut Screen<P>)
-    where
+    /// Gives a waiting job the channel that `INIT` got.
+    fn hand_over<B, I, D, P>(
+        &mut self,
+        board: &mut B,
+        pmu: &mut Sy6970<I, D>,
+        screen: &mut Screen<P>,
+        init: Outcome,
+    ) where
         B: Platform,
+        I: I2c,
+        D: DelayNs,
+        P: DrawTarget<Color = Rgb565>,
+        P::Error: Debug,
+    {
+        let Some(run) = self.run.as_mut() else { return };
+        if !matches!(run.phase, Phase::Device { .. }) {
+            return;
+        }
+        let failure = match (init, run.job.take()) {
+            (Outcome::Reply(reply), Some(job)) => match board.manage_start(reply.channel, job) {
+                Ok(()) => {
+                    run.phase = Phase::Working {
+                        deadline: board.now() + JOB_TIMEOUT,
+                    };
+                    return;
+                }
+                Err(e) => {
+                    error!("YubiKey job not started: {e}");
+                    Failure::Internal
+                }
+            },
+            _ => Failure::NoAnswer { unknown: false },
+        };
+        self.finish_job(board, pmu, screen, KeyOutcome::Failed(failure));
+    }
+
+    /// Repeats an unanswered `INIT`, and drops it with the 5V session.
+    fn poll_init<B, I, D, P>(
+        &mut self,
+        board: &mut B,
+        pmu: &mut Sy6970<I, D>,
+        screen: &mut Screen<P>,
+    ) where
+        B: Platform,
+        I: I2c,
+        D: DelayNs,
         P: DrawTarget<Color = Rgb565>,
         P::Error: Debug,
     {
@@ -644,6 +914,7 @@ impl App {
             Some(Expired::GiveUp) => {
                 warn!("CTAPHID_INIT: no reply");
                 screen.set(Line::Fido, &Outcome::NoReply.line());
+                self.hand_over(board, pmu, screen, Outcome::NoReply);
             }
             None => {}
         }

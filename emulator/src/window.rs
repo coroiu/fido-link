@@ -22,6 +22,8 @@ U         an update arrives over WiFi
 N         network task stuck
 C         cable powering the port
 Y         YubiKey in the port
+T         touch the YubiKey
+M         YubiKey stops answering requests
 F         5V boost fault
 I         PMU not answering
 S         5V stuck on
@@ -85,6 +87,8 @@ pub fn run(double: bool) -> Result<(), Box<dyn Error>> {
                 match key {
                     Key::C => world.cable = !world.cable,
                     Key::Y => world.yubikey = !world.yubikey,
+                    Key::T => world.key_touched = true,
+                    Key::M => world.cbor_mute = !world.cbor_mute,
                     Key::F => world.boost_fault = !world.boost_fault,
                     Key::I => world.i2c_dead = !world.i2c_dead,
                     Key::S => world.stuck_on = !world.stuck_on,
