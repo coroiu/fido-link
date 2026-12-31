@@ -476,7 +476,8 @@ where
                 Failure::NoAnswer { unknown: false }
             }
             // The page does not say how a touch that never came is reported.
-            Error::Status(_) if waited => Failure::NotTouched,
+            // 0x6982 included: after a wait it is not about the password.
+            Error::Status(_) | Error::PasswordNeeded if waited => Failure::NotTouched,
             Error::Status(status) => Failure::Card(status),
             Error::NoApplet | Error::Unsupported => Failure::Unsupported,
             Error::PasswordNeeded => Failure::PasswordNeeded,
@@ -619,9 +620,15 @@ pub(crate) mod tests {
             account: Box::new(account.clone()),
             password: None,
         };
-        let (outcome, touches) = job(&mut card, ask(&entries[0].account), Some(59));
-        assert!(matches!(outcome, Outcome::Failed(Failure::NotTouched)));
-        assert_eq!(touches, 1);
+        for status in [[0x69, 0x85], [0x69, 0x82]] {
+            card.pipe().0.missed_touch = Some(status);
+            let (outcome, touches) = job(&mut card, ask(&entries[0].account), Some(59));
+            assert!(
+                matches!(outcome, Outcome::Failed(Failure::NotTouched)),
+                "{status:?}: {outcome:?}"
+            );
+            assert_eq!(touches, 1);
+        }
         card.pipe().0.touched = true;
         let (outcome, touches) = job(&mut card, ask(&entries[0].account), Some(59));
         let Outcome::Code(entry) = outcome else {

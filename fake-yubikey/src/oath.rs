@@ -61,6 +61,8 @@ pub struct Card {
     unlocked: bool,
     /// The next touch credential gets its touch; used up by it.
     pub touched: bool,
+    /// The status word of a touch that never came, instead of 0x6985.
+    pub missed_touch: Option<[u8; 2]>,
     /// Answers `VALIDATE` without knowing the key.
     pub forge_proof: bool,
     pub fault: Option<Fault>,
@@ -281,7 +283,7 @@ impl Card {
             *waits = EXTENSIONS;
             if !std::mem::take(&mut self.touched) {
                 // What a YubiKey answers here is not documented.
-                return Err([0x69, 0x85]);
+                return Err(self.missed_touch.unwrap_or([0x69, 0x85]));
             }
         }
         Ok(tlv(0x76, &truncated(credential, challenge)))
