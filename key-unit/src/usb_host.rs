@@ -1,6 +1,7 @@
-//! Safe wrapper around the ESP-IDF USB host library: reports what is plugged in.
+//! Safe wrapper around the ESP-IDF USB host library: reports what is plugged in
+//! and carries the reports of its FIDO interface.
 //!
-//! All FFI of the key unit's USB side is here. The library is installed once
+//! All FFI of the key unit's USB side is here and in [`usb_link`](crate::usb_link). The library is installed once
 //! and stays installed; it notices 5V going away as a disconnect.
 
 use core::ffi::c_void;
@@ -10,12 +11,17 @@ use std::time::Duration;
 use esp_idf_svc::hal::delay::{TickType, BLOCK};
 use esp_idf_svc::sys::{self, esp, EspError};
 use key_unit_logic::app::UsbEvent;
-use key_unit_logic::usb_desc;
+use key_unit_logic::fido::Report;
+use key_unit_logic::usb_desc::{self, HidPair};
 use log::{info, warn};
+
+use crate::usb_link::Link;
 
 /// Longest configuration descriptor read.
 const MAX_CONFIG_LEN: usize = 1024;
 const START_TIMEOUT: Duration = Duration::from_secs(2);
+/// OUT reports waiting for the endpoint.
+const OUT_QUEUE: usize = 8;
 
 #[derive(Debug, Clone, Copy)]
 #[allow(dead_code)] // the fields are only read through `Debug`
@@ -23,6 +29,12 @@ pub enum Error {
     Esp(EspError),
     Malformed,
     Thread,
+    /// No HID interface with the FIDO usage.
+    NoFido,
+    /// A transfer ended with this status.
+    Transfer(sys::usb_transfer_status_t),
+    /// The transfer or the OUT queue is in use.
+    Busy,
 }
 
 impl From<EspError> for Error {
@@ -40,25 +52,43 @@ struct Pending {
     gone: bool,
 }
 
+/// The client, as far as other tasks use it.
+struct Client(sys::usb_host_client_handle_t);
+
+// SAFETY: the handle is only used from other tasks to unblock the client, which
+// the library guards with a critical section.
+unsafe impl Send for Client {}
+
 /// Remembers how far starting got, so that a retry continues from there.
 #[derive(Default)]
 pub struct UsbHost {
     installed: bool,
     daemon: bool,
     /// Set once the client task is spawned; yields its registration result.
-    client: Option<Receiver<Result<(), Error>>>,
-    started: bool,
+    client: Option<Receiver<Result<Client, Error>>>,
+    /// Set once the client is registered.
+    running: Option<(Client, SyncSender<Report>)>,
+    out: Option<SyncSender<Report>>,
 }
 
 impl UsbHost {
     pub fn is_started(&self) -> bool {
-        self.started
+        self.running.is_some()
+    }
+
+    /// Queues one OUT report for the FIDO interface, without blocking.
+    pub fn send_report(&mut self, report: &Report) -> Result<(), Error> {
+        let (client, out) = self.running.as_ref().ok_or(Error::Thread)?;
+        out.try_send(*report).map_err(|_| Error::Busy)?;
+        // SAFETY: the client is registered and never deregistered.
+        esp!(unsafe { sys::usb_host_client_unblock(client.0) })?;
+        Ok(())
     }
 
     /// Installs the host library, which takes the USB PHY away from the serial
     /// console, and starts its two tasks.
     pub fn start(&mut self, events: &SyncSender<Event>) -> Result<(), Error> {
-        if self.started {
+        if self.is_started() {
             return Ok(());
         }
         if !self.installed {
@@ -83,18 +113,21 @@ impl UsbHost {
             None => {
                 let (ready_tx, ready_rx) = mpsc::sync_channel(1);
                 let events = events.clone();
+                let (out_tx, out_rx) = mpsc::sync_channel(OUT_QUEUE);
                 std::thread::Builder::new()
-                    .stack_size(6144)
-                    .spawn(move || client(events, ready_tx))
+                    .stack_size(8192)
+                    .spawn(move || client(events, out_rx, ready_tx))
                     .map_err(|_| Error::Thread)?;
+                self.out = Some(out_tx);
                 ready_rx
             }
         };
         // The client must be registered before a device can appear.
         match ready.recv_timeout(START_TIMEOUT) {
             Ok(result) => {
-                result?;
-                self.started = true;
+                let client = result?;
+                let out = self.out.take().ok_or(Error::Thread)?;
+                self.running = Some((client, out));
                 Ok(())
             }
             // Still coming up: wait for this task again instead of adding one.
@@ -141,7 +174,18 @@ unsafe extern "C" fn on_client_event(
     }
 }
 
-fn client(events: SyncSender<Event>, ready: SyncSender<Result<(), Error>>) {
+/// The open device. `link` is absent if it has no usable FIDO interface.
+struct Device {
+    handle: sys::usb_device_handle_t,
+    link: Option<Link>,
+    closing: bool,
+}
+
+fn client(
+    events: SyncSender<Event>,
+    out: Receiver<Report>,
+    ready: SyncSender<Result<Client, Error>>,
+) {
     // Leaked: the library keeps the pointer for as long as this task runs.
     let pending: *mut Pending = Box::into_raw(Box::default());
     let mut config = sys::usb_host_client_config_t {
@@ -157,16 +201,21 @@ fn client(events: SyncSender<Event>, ready: SyncSender<Result<(), Error>>) {
     // valid forever.
     let registered = esp!(unsafe { sys::usb_host_client_register(&config, &mut handle) });
     let failed = registered.is_err();
-    let _ = ready.send(registered.map_err(Error::from));
+    let _ = ready.send(registered.map(|()| Client(handle)).map_err(Error::from));
     if failed {
         return;
     }
 
-    let mut device: sys::usb_device_handle_t = core::ptr::null_mut();
+    let mut device: Option<Device> = None;
+    // A new device, to be opened once the old one is closed.
+    let mut next = None;
     loop {
+        // While closing, look again soon.
+        let closing = device.as_ref().is_some_and(|d| d.closing);
+        let wait = if closing { 20 } else { 1000 };
         // SAFETY: `handle` is a registered client used only by this task.
         let result = unsafe {
-            sys::usb_host_client_handle_events(handle, TickType::new_millis(1000).ticks())
+            sys::usb_host_client_handle_events(handle, TickType::new_millis(wait).ticks())
         };
         if result != sys::ESP_OK && result != sys::ESP_ERR_TIMEOUT {
             warn!("usb_host_client_handle_events: {result}");
@@ -177,26 +226,77 @@ fn client(events: SyncSender<Event>, ready: SyncSender<Result<(), Error>>) {
         // so nothing else is accessing `pending` here.
         let Pending { new_address, gone } = unsafe { core::mem::take(&mut *pending) };
 
-        if gone && !device.is_null() {
-            close(handle, &mut device);
-            send(&events, Event::Gone);
-        }
-        if let Some(address) = new_address {
+        if let Some(open_device) = device.as_mut() {
             // Without a hub there is only ever one device.
-            if !device.is_null() {
-                close(handle, &mut device);
+            if (gone || new_address.is_some()) && !open_device.closing {
+                open_device.closing = true;
+                if let Some(link) = open_device.link.as_mut() {
+                    link.cancel();
+                }
+                send(&events, Event::Gone);
             }
-            let event = match open(handle, address, &mut device) {
-                Ok(lines) => Event::Attached(lines),
-                // Left open if it got that far, so that removal is still seen.
-                Err(e) => Event::Failed(e),
-            };
-            send(&events, event);
+        }
+        next = new_address.or(next);
+
+        match device.as_mut() {
+            Some(d) if d.closing => {
+                if d.link.as_mut().is_none_or(Link::close) {
+                    d.link = None;
+                    close(handle, d.handle);
+                    device = None;
+                }
+            }
+            Some(d) => {
+                if let Some(link) = d.link.as_mut() {
+                    link.poll(&events, &out);
+                }
+            }
+            None => {}
+        }
+
+        if device.is_none() {
+            if let Some(address) = next.take() {
+                device = attach(handle, address, &events);
+            }
+        }
+        if device.as_ref().is_none_or(|d| d.link.is_none()) {
+            while out.try_recv().is_ok() {}
         }
     }
 }
 
-fn send(events: &SyncSender<Event>, event: Event) {
+/// Opens and describes a new device, and starts looking for its FIDO interface.
+fn attach(
+    client: sys::usb_host_client_handle_t,
+    address: u8,
+    events: &SyncSender<Event>,
+) -> Option<Device> {
+    let mut handle = core::ptr::null_mut();
+    let described = open(client, address, &mut handle);
+    // Left open if it got that far, so that removal is still seen.
+    let mut device = (!handle.is_null()).then_some(Device {
+        handle,
+        link: None,
+        closing: false,
+    });
+    match described {
+        Ok((lines, pairs)) => {
+            send(events, Event::Attached(lines));
+            match Link::new(client, handle, pairs) {
+                Ok(link) => {
+                    if let Some(device) = device.as_mut() {
+                        device.link = Some(link);
+                    }
+                }
+                Err(e) => send(events, Event::Failed(e)),
+            }
+        }
+        Err(e) => send(events, Event::Failed(e)),
+    }
+    device
+}
+
+pub fn send(events: &SyncSender<Event>, event: Event) {
     // Blocks while the main loop is busy, which keeps events in order: a lost
     // "gone" would leave 5V on.
     if events.send(event).is_err() {
@@ -204,13 +304,12 @@ fn send(events: &SyncSender<Event>, event: Event) {
     }
 }
 
-fn close(client: sys::usb_host_client_handle_t, device: &mut sys::usb_device_handle_t) {
-    // SAFETY: `*device` was opened by this client, has no claimed interfaces or
-    // transfers, and is nulled so that it cannot be used again.
-    if let Err(e) = esp!(unsafe { sys::usb_host_device_close(client, *device) }) {
+fn close(client: sys::usb_host_client_handle_t, device: sys::usb_device_handle_t) {
+    // SAFETY: `device` was opened by this client, has no claimed interfaces or
+    // transfers, and is not used again.
+    if let Err(e) = esp!(unsafe { sys::usb_host_device_close(client, device) }) {
         warn!("usb_host_device_close: {e}");
     }
-    *device = core::ptr::null_mut();
 }
 
 /// Opens the device and describes it from the descriptors the library read
@@ -219,7 +318,7 @@ fn open(
     client: sys::usb_host_client_handle_t,
     address: u8,
     device: &mut sys::usb_device_handle_t,
-) -> Result<Vec<String>, Error> {
+) -> Result<(Vec<String>, Vec<HidPair>), Error> {
     // SAFETY: `client` is registered and `device` is a valid out pointer.
     esp!(unsafe { sys::usb_host_device_open(client, address, device) })?;
 
@@ -267,5 +366,5 @@ fn open(
     for line in &lines {
         info!("{line}");
     }
-    Ok(lines)
+    Ok((lines, usb_desc::hid_pairs(&interfaces)))
 }

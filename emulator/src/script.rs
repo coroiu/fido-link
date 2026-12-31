@@ -174,6 +174,7 @@ impl Script {
             match what {
                 "cable" => world.cable = switch(value)?,
                 "yubikey" => world.yubikey = switch(value)?,
+                "yubikey-mute" => world.mute = switch(value)?,
                 "boost-fault" => world.boost_fault = switch(value)?,
                 "i2c-dead" => world.i2c_dead = switch(value)?,
                 "stuck-on" => world.stuck_on = switch(value)?,
@@ -292,6 +293,33 @@ mod tests {
             "expect 5v off; press power; wait 100; expect 5v on; \
              expect text 5V on. Device enumerated; expect text 1050:0407; \
              set yubikey off; expect 5v off; expect text 5V off: device removed",
+        );
+    }
+
+    #[test]
+    fn the_yubikey_answers_init() {
+        run(
+            &mut script(),
+            "press power; wait 200; expect text INIT ok: ch 00000001 proto 2 fw 5.4.3 caps 05; \
+             set yubikey off; set yubikey on; press power; wait 200; expect text ch 00000002",
+        );
+    }
+
+    #[test]
+    fn a_silent_yubikey_is_reported() {
+        run(
+            &mut script(),
+            "set yubikey-mute on; press power; wait 8000; expect text INIT sent; \
+             wait 2000; expect text INIT: no reply; expect 5v on",
+        );
+    }
+
+    #[test]
+    fn a_lost_init_is_sent_again() {
+        run(
+            &mut script(),
+            "set yubikey-mute on; press power; wait 500; set yubikey-mute off; \
+             expect text INIT sent; wait 3000; expect text INIT ok",
         );
     }
 

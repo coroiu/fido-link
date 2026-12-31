@@ -6,6 +6,7 @@ publish = false
 
 # The key unit's UI on the desktop, with the hardware faked.
 [dependencies]
+bridge-core = { path = "../bridge-core" }
 embedded-graphics = "0.8.2"
 embedded-hal = "1.0"
 key-unit-logic = { path = "../key-unit-logic" }

@@ -12,6 +12,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use bridge_core::ctaphid::{
+    error_packet, Capabilities, Command, ErrorCode, Fragmenter, InitResponse, Reassembler, Report,
+    BROADCAST_CID, INIT_DATA_LEN,
+};
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::*;
 use embedded_hal::delay::DelayNs;
@@ -105,6 +109,8 @@ pub struct World {
     pub cable: bool,
     /// A YubiKey is in the port.
     pub yubikey: bool,
+    /// The YubiKey does not answer.
+    pub mute: bool,
     /// The 5V boost does not come up.
     pub boost_fault: bool,
     /// The PMU does not answer.
@@ -143,6 +149,7 @@ impl Default for World {
             registers,
             cable: false,
             yubikey: true,
+            mute: false,
             boost_fault: false,
             i2c_dead: false,
             stuck_on: false,
@@ -293,6 +300,10 @@ struct Board {
     clock: Clock,
     started: bool,
     attached: bool,
+    /// USB events not yet polled.
+    events: VecDeque<UsbEvent<Infallible>>,
+    /// Channels the fake YubiKey has handed out.
+    channels: u32,
     /// Clock time of this boot.
     booted: Duration,
     /// The network task runs.
@@ -322,17 +333,35 @@ impl Platform for Board {
 
     /// A YubiKey enumerates while it is in the port and powered.
     fn usb_poll(&mut self) -> Option<UsbEvent<Infallible>> {
-        let world = lock(&self.world);
-        let present = self.started && world.yubikey && world.boosting();
-        if present == self.attached {
-            return None;
+        let present = {
+            let world = lock(&self.world);
+            self.started && world.yubikey && world.boosting()
+        };
+        if present != self.attached {
+            self.attached = present;
+            if present {
+                self.events.push_back(UsbEvent::Attached(yubikey_lines()));
+                self.events.push_back(UsbEvent::FidoReady);
+            } else {
+                self.events.clear();
+                self.events.push_back(UsbEvent::Gone);
+            }
         }
-        self.attached = present;
-        Some(if present {
-            UsbEvent::Attached(yubikey_lines())
-        } else {
-            UsbEvent::Gone
-        })
+        self.events.pop_front()
+    }
+
+    fn fido_send(&mut self, report: &Report) -> Result<(), Infallible> {
+        if self.attached && !lock(&self.world).mute {
+            if let Some(reply) = self.answer(report) {
+                self.events.push_back(UsbEvent::Report(reply));
+            }
+        }
+        Ok(())
+    }
+
+    fn nonce(&mut self) -> [u8; 8] {
+        // Changes from call to call and repeats from run to run.
+        (self.clock.now().as_nanos() as u64).to_be_bytes()
     }
 
     fn net(&self) -> Option<Net> {
@@ -378,6 +407,35 @@ impl Platform for Board {
 
     fn reboot(&mut self) {
         lock(&self.world).reset = true;
+    }
+}
+
+impl Board {
+    /// The fake YubiKey: `INIT` on the broadcast channel gets a new channel,
+    /// any other one-packet request an error.
+    fn answer(&mut self, report: &Report) -> Option<Report> {
+        let mut reassembler = Reassembler::<INIT_DATA_LEN>::new();
+        let message = match reassembler.push(report) {
+            Ok(message) => message?,
+            Err(e) => return Some(error_packet(e.cid, e.code)),
+        };
+        let nonce = message.data.try_into();
+        let (BROADCAST_CID, Command::INIT, Ok(nonce)) = (message.cid, message.command, nonce)
+        else {
+            return Some(error_packet(message.cid, ErrorCode::INVALID_CMD));
+        };
+        self.channels += 1;
+        let data = InitResponse {
+            nonce,
+            channel: self.channels,
+            protocol_version: 2,
+            device_version: [5, 4, 3],
+            capabilities: Capabilities(Capabilities::WINK | Capabilities::CBOR),
+        }
+        .encode();
+        Fragmenter::new(BROADCAST_CID, Command::INIT, &data)
+            .ok()?
+            .next()
     }
 }
 
@@ -450,6 +508,8 @@ impl Sim {
             clock: clock.clone(),
             started: false,
             attached: false,
+            events: VecDeque::new(),
+            channels: 0,
             booted,
             net,
             last_beat: Duration::ZERO,

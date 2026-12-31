@@ -29,6 +29,7 @@ pub enum Line {
     Wifi,
     Battery,
     Power,
+    Fido,
     Detail,
 }
 
@@ -83,6 +84,7 @@ where
             Line::Wifi => &mut self.status.wifi,
             Line::Battery => &mut self.status.battery,
             Line::Power => &mut self.status.power,
+            Line::Fido => &mut self.status.fido,
             Line::Detail => &mut self.status.detail,
         };
         if field != text {
@@ -100,7 +102,9 @@ where
         }
     }
 
+    /// Forgets the device and what it answered.
     pub fn clear_device(&mut self) {
+        self.set(Line::Fido, "");
         self.set_device(&[]);
     }
 
