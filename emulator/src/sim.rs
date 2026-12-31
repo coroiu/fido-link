@@ -25,6 +25,7 @@ use embedded_hal::i2c::{ErrorKind, ErrorType, I2c, Operation};
 use fake_yubikey::{cred, Fake, Pipe};
 use key_unit_logic::app::{self, App, Net, Platform, UsbEvent};
 use key_unit_logic::input::Touch;
+use key_unit_logic::relay::KeyRelay;
 use key_unit_logic::screen::{Line, Screen, PANEL_HEIGHT, PANEL_WIDTH};
 use key_unit_logic::session::State;
 use key_unit_logic::settings::Settings;
@@ -156,6 +157,12 @@ pub struct World {
     /// Buttons held down, indexed by `Button`.
     pub buttons: [bool; 3],
     pub touches: VecDeque<Touch>,
+    /// Reports the computer has sent through the dongle, not yet relayed.
+    pub from_computer: VecDeque<Report>,
+    /// What the relay has sent back to it.
+    pub to_computer: VecDeque<Report>,
+    /// Relayed reports that reached the YubiKey.
+    pub relayed: usize,
     /// Restart the firmware, as the RESET button does.
     pub reset: bool,
 }
@@ -189,6 +196,9 @@ impl Default for World {
             boots: 0,
             buttons: [false; 3],
             touches: VecDeque::new(),
+            from_computer: VecDeque::new(),
+            to_computer: VecDeque::new(),
+            relayed: 0,
             reset: false,
         }
     }
@@ -358,6 +368,9 @@ struct Board {
     attached: bool,
     /// USB events not yet polled.
     events: VecDeque<UsbEvent<Infallible>>,
+    /// The relay the firmware runs next to the control loop, as in a build with
+    /// the BLE link.
+    relay: KeyRelay,
     /// Channels the fake YubiKey has handed out.
     channels: u32,
     /// Clock time of this boot.
@@ -400,6 +413,12 @@ impl Platform for Board {
                 lock(&self.world).key.power_cycle();
             }
             if present {
+                self.relay.open();
+            } else {
+                let errors = self.relay.close();
+                lock(&self.world).to_computer.extend(errors);
+            }
+            if present {
                 self.events.push_back(UsbEvent::Attached(yubikey_lines()));
                 self.events.push_back(UsbEvent::FidoReady);
             } else {
@@ -413,6 +432,10 @@ impl Platform for Board {
     fn fido_send(&mut self, report: &Report) -> Result<(), Infallible> {
         if self.attached && !lock(&self.world).mute {
             if let Some(reply) = self.answer(report) {
+                // The relay sees every IN report, the key unit's own too.
+                if self.relay.from_usb(&reply, self.now()) {
+                    lock(&self.world).to_computer.push_back(reply);
+                }
                 self.events.push_back(UsbEvent::Report(reply));
             }
         }
@@ -467,6 +490,15 @@ impl Platform for Board {
         self.job = None;
     }
 
+    fn relay_hold(&mut self, held: bool) {
+        if held {
+            let errors = self.relay.hold();
+            lock(&self.world).to_computer.extend(errors);
+        } else {
+            self.relay.release();
+        }
+    }
+
     fn nonce(&mut self) -> [u8; 8] {
         // Changes from call to call and repeats from run to run.
         (self.clock.now().as_nanos() as u64).to_be_bytes()
@@ -519,6 +551,28 @@ impl Platform for Board {
 }
 
 impl Board {
+    /// What the BLE and USB client tasks do, apart from the control loop.
+    fn relay_reports(&mut self) {
+        loop {
+            let Some(report) = lock(&self.world).from_computer.pop_front() else {
+                break;
+            };
+            let error = self.relay.from_link(report);
+            lock(&self.world).to_computer.extend(error);
+        }
+        while let Some(report) = self.relay.next_to_usb(self.now()) {
+            lock(&self.world).relayed += 1;
+            if !self.attached || lock(&self.world).mute {
+                continue;
+            }
+            if let Some(reply) = self.answer(&report) {
+                if self.relay.from_usb(&reply, self.now()) {
+                    lock(&self.world).to_computer.push_back(reply);
+                }
+            }
+        }
+    }
+
     /// The fake YubiKey: `INIT` on the broadcast channel gets a new channel,
     /// any other one-packet request an error.
     fn answer(&mut self, report: &Report) -> Option<Report> {
@@ -617,6 +671,7 @@ impl Sim {
             started: false,
             attached: false,
             events: VecDeque::new(),
+            relay: KeyRelay::new(),
             channels: 0,
             booted,
             net,
@@ -648,6 +703,7 @@ impl Sim {
                 None => break,
             }
         }
+        self.board.relay_reports();
         self.app
             .step(&mut self.board, &mut self.pmu, &mut self.screen)
     }

@@ -5,6 +5,7 @@ use std::error::Error;
 use std::path::Path;
 use std::time::Duration;
 
+use bridge_core::ctaphid::{init_request, Command, ErrorCode, Packet, Report, BROADCAST_CID};
 use embedded_graphics::geometry::Point;
 use key_unit_logic::input::{Button, Touch};
 use key_unit_logic::menu::SETTLE_TIME;
@@ -69,6 +70,7 @@ impl Script {
                 png_file::write(Path::new(path), &self.sim.pixels, percent)?;
                 println!("wrote {path}");
             }
+            ["computer"] => self.computer_sends(),
             ["update"] => {
                 lock(&self.sim.world).image = Image::Installed;
                 self.sim.advance(Duration::from_millis(PRESS_MS));
@@ -90,6 +92,19 @@ impl Script {
                 let boots = lock(&self.sim.world).boots;
                 if boots != value.parse()? {
                     return Err(format!("booted {boots} times").into());
+                }
+            }
+            ["expect", "computer", value] => {
+                let report = lock(&self.sim.world).to_computer.pop_front();
+                let got = report.as_ref().map_or("nothing", reply_name);
+                if got != *value {
+                    return Err(format!("the computer got {got}").into());
+                }
+            }
+            ["expect", "relayed", value] => {
+                let count = lock(&self.sim.world).relayed;
+                if count != value.parse()? {
+                    return Err(format!("{count} relayed reports reached the YubiKey").into());
                 }
             }
             ["expect", "5v", value] => {
@@ -134,6 +149,14 @@ impl Script {
             _ => return Err(format!("unknown command: {line}").into()),
         }
         Ok(())
+    }
+
+    /// A request from the computer: `CTAPHID_INIT`, which the YubiKey answers
+    /// if it gets there.
+    fn computer_sends(&mut self) {
+        let request = init_request(BROADCAST_CID, &[0xC0; 8]);
+        lock(&self.sim.world).from_computer.push_back(request);
+        self.sim.advance(Duration::from_millis(PRESS_MS));
     }
 
     fn down(&mut self, at: Point) -> Result<(), Box<dyn Error>> {
@@ -248,6 +271,21 @@ impl Script {
         for row in self.sim.status_rows().filter(|row| !row.is_empty()) {
             println!("  {row}");
         }
+    }
+}
+
+/// What a report to the computer is, for `expect computer`.
+fn reply_name(report: &Report) -> &'static str {
+    match Packet::parse(report) {
+        Packet::Init {
+            command: Command::ERROR,
+            data,
+            ..
+        } => match data.first() {
+            Some(&code) if code == ErrorCode::CHANNEL_BUSY.0 => "busy",
+            _ => "error",
+        },
+        _ => "reply",
     }
 }
 
@@ -773,6 +811,49 @@ mod tests {
                 ),
             );
         }
+    }
+
+    #[test]
+    fn the_computer_reaches_the_yubikey_while_5v_is_on() {
+        // The first reply after power-up answers the key unit's own `INIT`:
+        // broadcast replies all go back.
+        run(
+            &mut script(),
+            "computer; expect computer error; press power; wait 200; expect computer reply; \
+             expect computer nothing; computer; expect computer reply; expect relayed 1",
+        );
+    }
+
+    #[test]
+    fn the_computer_is_answered_busy_during_a_job() {
+        let mut script = yubikey();
+        run(&mut script, RESET_ROW);
+        run(&mut script, CONFIRM);
+        // The YubiKey is powered and waiting for the job's touch. Its answer to
+        // the key unit's own `INIT` has not gone to the computer either.
+        run(
+            &mut script,
+            "wait 1500; expect menu TOUCH; expect 5v on; expect computer nothing; \
+             computer; expect computer busy; expect computer nothing; expect relayed 0",
+        );
+        run(
+            &mut script,
+            "set touch on; wait 500; expect menu RESULT; expect passkeys 0; expect 5v off; \
+             computer; expect computer error; expect relayed 0; \
+             press power; wait 200; expect computer reply; computer; expect computer reply; expect relayed 1",
+        );
+    }
+
+    #[test]
+    fn a_cancelled_job_lets_the_computer_back_in() {
+        let mut script = yubikey();
+        run(&mut script, RESET_ROW);
+        run(&mut script, CONFIRM);
+        run(
+            &mut script,
+            "wait 1500; expect menu TOUCH; press power; expect menu RESULT; expect 5v off; \
+             press power; wait 200; expect computer reply; computer; expect computer reply",
+        );
     }
 
     #[test]

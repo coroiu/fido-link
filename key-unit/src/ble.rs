@@ -80,6 +80,18 @@ pub fn closed() {
     errors.into_iter().for_each(to_link);
 }
 
+/// While held, requests from the dongle are answered busy and do not reach the
+/// authenticator. For the control loop.
+pub fn hold(held: bool) {
+    let errors = if held {
+        relay().hold()
+    } else {
+        relay().release();
+        Vec::new()
+    };
+    errors.into_iter().for_each(to_link);
+}
+
 /// The next report for the authenticator, when the OUT endpoint is free.
 pub fn next_to_usb() -> Option<Report> {
     relay().next_to_usb(crate::uptime())
