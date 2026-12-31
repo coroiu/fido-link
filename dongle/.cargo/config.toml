@@ -1,0 +1,10 @@
+[build]
+target = "xtensa-esp32s3-none-elf"
+
+[target.xtensa-esp32s3-none-elf]
+# First flash, or a release build: see README.md. Later development builds: tools/flash.sh.
+runner = "espflash flash --chip esp32s3"
+rustflags = ["-C", "link-arg=-nostartfiles"]
+
+[unstable]
+build-std = ["core"]
