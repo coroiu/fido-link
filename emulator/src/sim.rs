@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use bridge_core::ctap2::{Client, HidTransport};
 use bridge_core::ctaphid::{
-    error_packet, Capabilities, Command, ErrorCode, Fragmenter, InitResponse, Reassembler, Report,
-    BROADCAST_CID, INIT_DATA_LEN,
+    error_packet, Capabilities, Command, ErrorCode, Fragmenter, InitResponse, Packet, Reassembler,
+    Report, BROADCAST_CID,
 };
 use bridge_core::link::{Entropy, EntropyUnavailable, PairingRecord, PairingStore};
 use bridge_core::pairing::{PairingDevice, Reports, SlotStore, Slots, IMAGE_LEN, SLOTS};
@@ -25,6 +25,7 @@ use embedded_hal::delay::DelayNs;
 use embedded_hal::i2c::{ErrorKind, ErrorType, I2c, Operation};
 use fake_yubikey::{cred, Fake, Pipe};
 use key_unit_logic::app::{self, App, Net, Platform, UsbEvent};
+use key_unit_logic::approval::Ask;
 use key_unit_logic::input::Touch;
 use key_unit_logic::relay::KeyRelay;
 use key_unit_logic::scene::Scene;
@@ -152,8 +153,9 @@ pub struct World {
     pub wifi: Wifi,
     /// The stored developer mode setting.
     pub dev_mode: bool,
-    /// The stored menu settings: brightness and seconds until the screen is dark.
-    pub settings: (Option<u8>, Option<u16>),
+    /// The stored menu settings: brightness, seconds until the screen is dark
+    /// and whether requests need approval.
+    pub settings: (Option<u8>, Option<u16>, Option<u8>),
     /// The settings cannot be stored.
     pub store_fault: bool,
     /// What the backlight is set to, in percent.
@@ -170,8 +172,10 @@ pub struct World {
     pub touches: VecDeque<Touch>,
     /// Reports the computer has sent through the dongle, not yet relayed.
     pub from_computer: VecDeque<Report>,
-    /// What the relay has sent back to it.
+    /// What the relay has sent back to it, but for keepalives.
     pub to_computer: VecDeque<Report>,
+    /// `CTAPHID_KEEPALIVE`s it got.
+    pub keepalives: usize,
     /// Relayed reports that reached the YubiKey.
     pub relayed: usize,
     /// Restart the firmware, as the RESET button does.
@@ -203,7 +207,7 @@ impl Default for World {
             battery_mv: 3900,
             wifi: Wifi::Up,
             dev_mode: false,
-            settings: (None, None),
+            settings: (None, None, None),
             store_fault: false,
             backlight: 100,
             backlight_at_5v: None,
@@ -214,6 +218,7 @@ impl Default for World {
             touches: VecDeque::new(),
             from_computer: VecDeque::new(),
             to_computer: VecDeque::new(),
+            keepalives: 0,
             relayed: 0,
             reset: false,
         }
@@ -224,6 +229,16 @@ impl World {
     /// Whether the PMU's 5V output is enabled.
     pub fn five_volts(&self) -> bool {
         self.registers[usize::from(REG_POWER)] & OTG != 0
+    }
+
+    fn computer_gets(&mut self, report: Report) {
+        match Packet::parse(&report) {
+            Packet::Init {
+                command: Command::KEEPALIVE,
+                ..
+            } => self.keepalives += 1,
+            _ => self.to_computer.push_back(report),
+        }
     }
 
     fn boosting(&self) -> bool {
@@ -424,6 +439,8 @@ struct Board {
     relay: KeyRelay,
     /// Channels the fake YubiKey has handed out.
     channels: u32,
+    /// What the fake YubiKey is receiving.
+    requests: Reassembler<1024>,
     /// Clock time of this boot.
     booted: Duration,
     /// The network task runs.
@@ -467,7 +484,7 @@ impl Platform for Board {
                 } else {
                     lock(&self.world).key.power_cycle();
                     let errors = self.relay.close();
-                    lock(&self.world).to_computer.extend(errors);
+                    self.computer_gets(errors);
                 }
                 self.events.clear();
                 self.events.push_back(UsbEvent::Gone);
@@ -503,7 +520,7 @@ impl Platform for Board {
             if let Some(reply) = self.answer(report) {
                 // The relay sees every IN report, the key unit's own too.
                 if self.relay.from_usb(&reply, self.now()) {
-                    lock(&self.world).to_computer.push_back(reply);
+                    lock(&self.world).computer_gets(reply);
                 }
                 self.events.push_back(UsbEvent::Report(reply));
             }
@@ -559,10 +576,23 @@ impl Platform for Board {
         self.job = None;
     }
 
+    fn relay_approval(&mut self, on: bool) {
+        self.relay.set_approval(on);
+    }
+
+    fn asking(&mut self) -> Option<Ask> {
+        self.relay.asking()
+    }
+
+    fn decide(&mut self, id: u32, allow: bool) {
+        let reply = self.relay.decide(id, allow, self.now());
+        self.computer_gets(reply);
+    }
+
     fn relay_hold(&mut self, held: bool) {
         if held {
             let errors = self.relay.hold();
-            lock(&self.world).to_computer.extend(errors);
+            self.computer_gets(errors);
         } else {
             self.relay.release();
         }
@@ -623,6 +653,7 @@ impl Platform for Board {
         world.settings = (
             Some(settings.brightness()),
             Some(settings.screen_off_seconds()),
+            Some(settings.approval().into()),
         );
         Ok(())
     }
@@ -642,6 +673,11 @@ impl Platform for Board {
 }
 
 impl Board {
+    fn computer_gets(&mut self, reports: impl IntoIterator<Item = Report>) {
+        let mut world = lock(&self.world);
+        reports.into_iter().for_each(|r| world.computer_gets(r));
+    }
+
     fn dongle_sends(&mut self, reports: Reports) {
         self.events
             .extend(reports.into_iter().flatten().map(UsbEvent::Report));
@@ -665,9 +701,11 @@ impl Board {
             let Some(report) = lock(&self.world).from_computer.pop_front() else {
                 break;
             };
-            let error = self.relay.from_link(report);
-            lock(&self.world).to_computer.extend(error);
+            let error = self.relay.from_link(report, self.now());
+            self.computer_gets(error);
         }
+        let due = self.relay.poll(self.now());
+        self.computer_gets(due);
         while let Some(report) = self.relay.next_to_usb(self.now()) {
             lock(&self.world).relayed += 1;
             if !self.attached || lock(&self.world).mute {
@@ -675,20 +713,24 @@ impl Board {
             }
             if let Some(reply) = self.answer(&report) {
                 if self.relay.from_usb(&reply, self.now()) {
-                    lock(&self.world).to_computer.push_back(reply);
+                    lock(&self.world).computer_gets(reply);
                 }
             }
         }
     }
 
-    /// The fake YubiKey: `INIT` on the broadcast channel gets a new channel,
-    /// any other one-packet request an error.
+    /// The fake YubiKey: `INIT` on the broadcast channel gets a new channel, a
+    /// `CBOR` request success, as if touched, and any other an error.
     fn answer(&mut self, report: &Report) -> Option<Report> {
-        let mut reassembler = Reassembler::<INIT_DATA_LEN>::new();
-        let message = match reassembler.push(report) {
+        let message = match self.requests.push(report) {
             Ok(message) => message?,
             Err(e) => return Some(error_packet(e.cid, e.code)),
         };
+        if message.command == Command::CBOR {
+            return Fragmenter::new(message.cid, Command::CBOR, &[0])
+                .ok()?
+                .next();
+        }
         let nonce = message.data.try_into();
         let (BROADCAST_CID, Command::INIT, Ok(nonce)) = (message.cid, message.command, nonce)
         else {
@@ -776,7 +818,11 @@ impl Sim {
             let boot = app::Boot {
                 dev_mode: world.dev_mode,
                 trial: world.image == Image::Trial,
-                settings: Settings::from_stored(world.settings.0, world.settings.1),
+                settings: Settings::from_stored(
+                    world.settings.0,
+                    world.settings.1,
+                    world.settings.2,
+                ),
             };
             (boot, world.dev_mode && world.wifi != Wifi::Off)
         };
@@ -796,6 +842,7 @@ impl Sim {
             events: VecDeque::new(),
             relay: KeyRelay::new(),
             channels: 0,
+            requests: Reassembler::new(),
             booted,
             net,
             job: None,
@@ -851,6 +898,15 @@ impl Sim {
 
     pub fn pairing_scene(&self) -> Option<Scene> {
         self.app.pairing_scene(self.board.now())
+    }
+
+    pub fn prompt(&self) -> Option<&Ask> {
+        self.app.prompt()
+    }
+
+    /// Whether the touch controller would be out of reset.
+    pub fn wants_touch(&self) -> bool {
+        self.app.wants_touch(&self.pmu)
     }
 
     pub fn menu_title(&self) -> Option<&'static str> {

@@ -29,6 +29,7 @@ use esp_idf_svc::hal::task::watchdog::{TWDTConfig, TWDTDriver};
 use esp_idf_svc::hal::units::Hertz;
 use esp_idf_svc::nvs::{EspDefaultNvs, EspDefaultNvsPartition};
 use key_unit_logic::app::{self, App, Net, Platform};
+use key_unit_logic::approval::Ask;
 use key_unit_logic::cst226se::{self, Cst226se};
 use key_unit_logic::devmode;
 use key_unit_logic::fido::Report;
@@ -61,6 +62,7 @@ const SETTINGS: &str = "devmode";
 const SETTING: &str = "on";
 const BRIGHTNESS: &str = "bright";
 const SCREEN_OFF: &str = "screen_off";
+const APPROVAL: &str = "approve";
 const PMU_TIMEOUT: Duration = Duration::from_millis(100);
 /// Short, so that a stuck touch controller does not hold up the loop.
 const TOUCH_TIMEOUT: Duration = Duration::from_millis(30);
@@ -208,6 +210,12 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
                 .ok()
                 .flatten()
         }),
+        stored.and_then(|s| {
+            s.get_u8(APPROVAL)
+                .map_err(|e| warn!("settings: {e}"))
+                .ok()
+                .flatten()
+        }),
     );
     let boot = app::Boot {
         dev_mode: on,
@@ -324,6 +332,18 @@ impl Platform for Board {
         ble::hold(held);
     }
 
+    fn relay_approval(&mut self, on: bool) {
+        ble::set_approval(on);
+    }
+
+    fn asking(&mut self) -> Option<Ask> {
+        ble::asking()
+    }
+
+    fn decide(&mut self, id: u32, allow: bool) {
+        ble::decide(id, allow);
+    }
+
     fn nonce(&mut self) -> [u8; 8] {
         let mut nonce = [0; 8];
         // SAFETY: fills exactly the given buffer. Without a radio this is only
@@ -366,6 +386,7 @@ impl Platform for Board {
         store
             .set_u8(BRIGHTNESS, settings.brightness())
             .and_then(|()| store.set_u16(SCREEN_OFF, settings.screen_off_seconds()))
+            .and_then(|()| store.set_u8(APPROVAL, settings.approval().into()))
             .map_err(|e| e.to_string())
     }
 

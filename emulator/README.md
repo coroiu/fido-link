@@ -31,6 +31,7 @@ cargo run --release              # add `-- --double` for twice the size
 | `W` | WiFi off / down / up |
 | Up, Down | battery voltage |
 | `R` | reset (the PMU keeps its registers) |
+| `G`, `H` | the computer asks for a sign-in, a registration (answer on screen) |
 | `P` | save `target/screenshot-N.png` |
 | Esc | quit |
 
@@ -73,7 +74,11 @@ END
 | `expect pairing SCENE\|none`, `expect paired on\|off` | the pairing screen; both boards paired |
 | `set cbor-mute on\|off` | it takes `INIT` but answers nothing else |
 | `computer` | the computer sends `CTAPHID_INIT` through the dongle and the relay |
-| `expect computer reply\|busy\|error\|nothing` | the oldest report it got back, which is then dropped |
+| `computer register\|signin\|preflight SITE`, `computer cancel` | CTAP2 requests from the computer; `preflight` is a silent one |
+| `expect computer reply\|busy\|error\|denied\|timeout\|cancelled\|nothing` | the oldest report it got back, keepalives aside, which is then dropped |
+| `expect keepalives` | it got keepalives since the last such line |
+| `expect prompt register SITE\|signin SITE\|none` | the approval screen |
+| `expect touch on\|off` | whether the touch controller would be out of reset |
 | `expect relayed N` | relayed reports that reached the YubiKey |
 | `expect pin DIGITS\|none`, `expect passkeys N` | what is on the fake YubiKey |
 | `set battery MV`, `set wifi off\|down\|up` | `off` is a build without WiFi credentials; `up` at start |

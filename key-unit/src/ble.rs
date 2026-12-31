@@ -22,6 +22,7 @@ use esp32_nimble::utilities::BleUuid;
 use esp32_nimble::{BLEClient, BLEDevice, BLEError, BLERemoteCharacteristic, BLEScan};
 use esp_idf_svc::hal::task::block_on;
 use esp_idf_svc::sys::{self, esp};
+use key_unit_logic::approval::{Ask, KEEPALIVE_PERIOD};
 use key_unit_logic::fido::Report;
 use key_unit_logic::relay::{KeyRelay, QUEUE};
 use log::{info, warn};
@@ -40,8 +41,9 @@ const RETRY: Duration = Duration::from_secs(1);
 /// buffers.
 const SEND_ATTEMPTS: u8 = 100;
 const SEND_WAIT: Duration = Duration::from_millis(10);
-/// How often the connection is checked while there is nothing to send.
-const LIVENESS: Duration = Duration::from_millis(200);
+/// How often the connection is checked while there is nothing to send, and the
+/// keepalives of a request waiting for approval are due.
+const LIVENESS: Duration = KEEPALIVE_PERIOD;
 
 static RELAY: Mutex<KeyRelay> = Mutex::new(KeyRelay::new());
 /// Work for the link task.
@@ -115,6 +117,27 @@ pub fn hold(held: bool) {
     errors.into_iter().for_each(to_link);
 }
 
+/// Whether registrations and sign-ins have to be approved. For the control
+/// loop.
+pub fn set_approval(on: bool) {
+    relay().set_approval(on);
+}
+
+/// What waits for the user. For the control loop.
+pub fn asking() -> Option<Ask> {
+    relay().asking()
+}
+
+/// The user's answer. For the control loop.
+pub fn decide(id: u32, allow: bool) {
+    let error = relay().decide(id, allow, crate::uptime());
+    if let Some(report) = error {
+        to_link(report);
+    }
+    // An allowed request is now queued for the authenticator.
+    usb_host::wake();
+}
+
 /// The next report for the authenticator, when the OUT endpoint is free.
 pub fn next_to_usb() -> Option<Report> {
     relay().next_to_usb(crate::uptime())
@@ -148,7 +171,7 @@ fn received(message: &[u8]) {
 
 /// A report from the dongle, out of the tunnel.
 fn from_dongle(report: Report) {
-    let error = relay().from_link(report);
+    let error = relay().from_link(report, crate::uptime());
     if let Some(error) = error {
         to_link(error);
     }
@@ -392,6 +415,11 @@ async fn relay_over(
     let deadline = crate::uptime() + Duration::from_millis(KEY_HANDSHAKE_TIMEOUT_MS);
     while !lost.get() && !PAUSED.load(Ordering::Acquire) {
         let mut len = None;
+        // Queued behind what is already waiting.
+        let due = relay().poll(crate::uptime());
+        if let Some(report) = due {
+            to_link(report);
+        }
         if !tunnel.is_up() && crate::uptime() >= deadline {
             return Err(Error::Handshake);
         }

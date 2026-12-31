@@ -23,7 +23,7 @@
 //! * The YubiKey may drop an enumeration if 30 seconds pass between two of its
 //!   commands (section 6), so the callbacks must not wait for the user.
 
-mod cbor;
+pub(crate) mod cbor;
 mod client;
 mod credential;
 mod info;
@@ -49,6 +49,7 @@ pub struct Status(pub u8);
 impl Status {
     pub const INVALID_COMMAND: Self = Self(0x01);
     pub const INVALID_PARAMETER: Self = Self(0x02);
+    pub const INVALID_CBOR: Self = Self(0x12);
     pub const MISSING_PARAMETER: Self = Self(0x14);
     pub const OPERATION_DENIED: Self = Self(0x27);
     pub const KEEPALIVE_CANCEL: Self = Self(0x2d);

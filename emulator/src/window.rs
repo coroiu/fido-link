@@ -6,11 +6,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use bridge_core::ctaphid::{Command, Fragmenter};
 use embedded_graphics::geometry::Point;
 use key_unit_logic::input::{Button, Touch};
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Scale, Window, WindowOptions};
 
 use crate::png_file;
+use crate::request;
 use crate::sim::{blank_pixels, lit, lock, Clock, Image, Sim, Wifi, World, HEIGHT, WIDTH};
 
 pub const KEYS: &str = "\
@@ -30,6 +32,8 @@ S         5V stuck on
 W         WiFi off / down / up
 Up, Down  battery voltage
 R         reset
+G         the computer asks for a sign-in
+H         the computer asks for a registration
 P         save a screenshot
 Esc       quit";
 
@@ -106,6 +110,8 @@ pub fn run(double: bool) -> Result<(), Box<dyn Error>> {
                     Key::R => world.reset = true,
                     Key::U => world.image = Image::Installed,
                     Key::N => world.net_stuck = !world.net_stuck,
+                    Key::G => send(&mut world, request::assertion("webauthn.io", true)),
+                    Key::H => send(&mut world, request::registration("webauthn.io")),
                     _ => {}
                 }
             }
@@ -129,6 +135,14 @@ pub fn run(double: bool) -> Result<(), Box<dyn Error>> {
         window.update_with_buffer(&frame, WIDTH, HEIGHT)?;
     }
     Ok(())
+}
+
+/// Queues one `CTAPHID_CBOR` request from the computer.
+fn send<E>(world: &mut World, data: Result<Vec<u8>, E>) {
+    let Ok(data) = data else { return };
+    if let Ok(reports) = Fragmenter::new(request::CHANNEL, Command::CBOR, &data) {
+        world.from_computer.extend(reports);
+    }
 }
 
 /// The fake states, for the title bar.

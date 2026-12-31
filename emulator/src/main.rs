@@ -1,6 +1,7 @@
 //! The key unit on the desktop. See the README.
 
 mod png_file;
+mod request;
 mod script;
 mod sim;
 mod window;

@@ -17,6 +17,7 @@ pub const BACKLIGHT_LEVELS: u8 = 16;
 pub struct Settings {
     brightness: u8,
     screen_off_s: u16,
+    approval: bool,
 }
 
 impl Default for Settings {
@@ -24,6 +25,7 @@ impl Default for Settings {
         Self {
             brightness: DEFAULT_BRIGHTNESS,
             screen_off_s: DEFAULT_SCREEN_OFF,
+            approval: true,
         }
     }
 }
@@ -31,7 +33,11 @@ impl Default for Settings {
 impl Settings {
     /// From what is stored. Anything missing or not one of the choices is the
     /// default.
-    pub fn from_stored(brightness: Option<u8>, screen_off_s: Option<u16>) -> Self {
+    pub fn from_stored(
+        brightness: Option<u8>,
+        screen_off_s: Option<u16>,
+        approval: Option<u8>,
+    ) -> Self {
         let default = Self::default();
         Self {
             brightness: brightness
@@ -40,6 +46,20 @@ impl Settings {
             screen_off_s: screen_off_s
                 .filter(|s| SCREEN_OFF.contains(s))
                 .unwrap_or(default.screen_off_s),
+            // Only a stored "off" switches it off.
+            approval: approval != Some(0),
+        }
+    }
+
+    /// Whether registrations and sign-ins have to be approved on the key unit.
+    pub fn approval(self) -> bool {
+        self.approval
+    }
+
+    pub fn toggle_approval(self) -> Self {
+        Self {
+            approval: !self.approval,
+            ..self
         }
     }
 
@@ -129,9 +149,14 @@ mod tests {
 
     #[test]
     fn stored_values_that_are_not_choices_become_the_defaults() {
-        assert_eq!(Settings::from_stored(None, None), Settings::default());
-        assert_eq!(Settings::from_stored(Some(0), Some(0)), Settings::default());
-        let stored = Settings::from_stored(Some(30), Some(300));
+        assert_eq!(Settings::from_stored(None, None, None), Settings::default());
+        assert_eq!(
+            Settings::from_stored(Some(0), Some(0), Some(7)),
+            Settings::default()
+        );
+        assert!(Settings::default().approval());
+        assert!(!Settings::from_stored(None, None, Some(0)).approval());
+        let stored = Settings::from_stored(Some(30), Some(300), None);
         assert_eq!(stored.brightness(), 30);
         assert_eq!(stored.screen_off(), Duration::from_secs(300));
     }

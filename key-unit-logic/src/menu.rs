@@ -59,14 +59,17 @@ enum Item {
     /// Read only.
     Battery,
     DevMode,
+    /// Whether registrations and sign-ins have to be approved here.
+    Approval,
 }
 
-const ITEMS: [Item; 5] = [
+const ITEMS: [Item; 6] = [
     Item::ScreenOff,
     Item::Brightness,
     Item::Pairing,
     Item::Battery,
     Item::DevMode,
+    Item::Approval,
 ];
 
 impl Item {
@@ -92,6 +95,7 @@ impl Item {
                     .map_or_else(|| String::from("?"), |percent| format!("{percent}")),
             ),
             Item::DevMode => Row::new("DEV MODE", on_off(info.dev_mode)),
+            Item::Approval => Row::new("APPROVAL", on_off(info.settings.approval())),
         }
     }
 }
@@ -241,6 +245,7 @@ impl Menu {
             (Some(Page::Device(list)), Gesture::Tap(at)) => match ITEMS.get(list.hit(at)?)? {
                 Item::ScreenOff => Some(Command::Set(info.settings.next_screen_off())),
                 Item::Brightness => Some(Command::Set(info.settings.next_brightness())),
+                Item::Approval => Some(Command::Set(info.settings.toggle_approval())),
                 Item::DevMode => {
                     self.pages.push(Page::ConfirmDevMode);
                     None
@@ -471,14 +476,20 @@ mod tests {
     #[test]
     fn rows_show_what_they_are_given() {
         let mut menu = open();
-        assert_eq!(values(&menu), ["30 SEC", "70", "NO DONGLE", "?", "OFF"]);
+        assert_eq!(
+            values(&menu),
+            ["30 SEC", "70", "NO DONGLE", "?", "OFF", "ON"]
+        );
         menu.set_info(Info {
-            settings: Settings::from_stored(Some(100), Some(300)),
+            settings: Settings::from_stored(Some(100), Some(300), Some(0)),
             dev_mode: true,
             battery: Some(82),
             paired: true,
         });
-        assert_eq!(values(&menu), ["5 MIN", "100", "1 DONGLE", "82", "ON"]);
+        assert_eq!(
+            values(&menu),
+            ["5 MIN", "100", "1 DONGLE", "82", "ON", "OFF"]
+        );
     }
 
     #[test]
