@@ -6,6 +6,7 @@
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use bridge_core::ctaphid::Report;
 use bridge_core::link::PairingStore;
 use bridge_core::pairing::SlotError;
 use bridge_core::tunnel::{Fault, Step};
@@ -22,6 +23,7 @@ use trouble_host::att::AttClient;
 use trouble_host::connection::RequestedConnParams;
 use trouble_host::prelude::*;
 
+use crate::companion;
 use crate::pairing::REPAIRED;
 use crate::relay;
 use crate::session::Session;
@@ -70,6 +72,12 @@ fn set_interval(interval: Duration) {
 }
 
 type Bytes = heapless::Vec<u8, MAX_PACKET_LEN>;
+
+/// What goes to the key unit next.
+enum Outgoing {
+    Report(Report),
+    Companion(Report),
+}
 
 // The host drops a write that finds the queue full, so the key unit's window
 // must fit in it. The packet pool also holds the 8 outgoing packets.
@@ -217,7 +225,11 @@ async fn serve<C>(
         // Nothing is taken off the queue before the key unit listens.
         let next = async {
             if up {
-                relay::TO_KEY.receive().await
+                // Reports first: the first branch is looked at first.
+                match select(relay::TO_KEY.receive(), companion::TO_KEY.receive()).await {
+                    Either::First(report) => Outgoing::Report(report),
+                    Either::Second(report) => Outgoing::Companion(report),
+                }
             } else {
                 core::future::pending().await
             }
@@ -281,8 +293,8 @@ async fn serve<C>(
                                 log::info!("key unit authenticated");
                             }
                         }
-                        // The companion channel is not wired up yet.
-                        Ok(Step::Nothing | Step::Companion(_)) => {}
+                        Ok(Step::Companion(report)) => companion::from_key(report),
+                        Ok(Step::Nothing) => {}
                         Err(Fault::Broken) => {
                             log::warn!("bad sealed message: disconnecting");
                             connection.raw().disconnect();
@@ -311,14 +323,19 @@ async fn serve<C>(
                 log_link();
             }
             Either::First(_) => {}
-            Either::Second(report) => {
-                let sealed = session.seal(&report, &mut out);
+            Either::Second(outgoing) => {
+                let sealed = match &outgoing {
+                    Outgoing::Report(report) => session.seal(report, &mut out),
+                    Outgoing::Companion(report) => session.seal_companion(report, &mut out),
+                };
                 let bytes = sealed.and_then(|len| out.get(..len));
                 if !notify(server, connection, bytes).await {
                     connection.raw().disconnect();
                     return;
                 }
-                relay::record(Point::ToKey);
+                if matches!(outgoing, Outgoing::Report(_)) {
+                    relay::record(Point::ToKey);
+                }
             }
         }
         // Ready once it listens and a whole packet fits.

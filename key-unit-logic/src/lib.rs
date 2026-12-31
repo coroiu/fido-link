@@ -37,4 +37,5 @@ pub mod status;
 pub mod sy6970;
 pub mod ui;
 pub mod usb_desc;
+pub mod wifi;
 pub mod yubikey;

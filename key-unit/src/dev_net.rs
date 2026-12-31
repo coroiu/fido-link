@@ -1,22 +1,25 @@
 //! WiFi developer mode: sends the log over UDP and takes firmware updates over
 //! TCP. Nothing here runs, and the radio stays off, unless the mode is on.
 //!
-//! `WIFI_SSID`, `WIFI_PASS`, `DEV_UPDATE_PUBKEY` and optionally `LOG_ADDR` come
-//! from the build environment and are never committed.
+//! The network is the one stored from the companion page, else `WIFI_SSID` and
+//! `WIFI_PASS`. Those, `DEV_UPDATE_PUBKEY` and optionally `LOG_ADDR` come from
+//! the build environment and are never committed.
 
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
+use bridge_core::companion::Wifi;
 use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::hal::modem::Modem;
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_svc::ota::EspOta;
 use esp_idf_svc::sys::{self, EspError};
-use esp_idf_svc::wifi::{BlockingWifi, ClientConfiguration, Configuration, EspWifi};
+use esp_idf_svc::wifi::{AuthMethod, BlockingWifi, ClientConfiguration, Configuration, EspWifi};
 use key_unit_logic::app::Net;
 use key_unit_logic::devupdate::{self, parse_key, Hello, Served, Stream, VerifyingKey, PORT};
+use key_unit_logic::wifi;
 use log::{error, info, warn};
 
 use crate::ota::{Running, Updater};
@@ -53,8 +56,8 @@ static BEAT: AtomicU32 = AtomicU32::new(0);
 #[derive(Debug)]
 pub enum Error {
     Esp(EspError),
-    /// Built without `WIFI_SSID`.
-    NotBuilt,
+    /// None stored, and built without `WIFI_SSID`.
+    NoNetwork,
     Credentials,
     Thread,
 }
@@ -69,7 +72,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::Esp(e) => e.fmt(f),
-            Error::NotBuilt => f.write_str("built without WIFI_SSID"),
+            Error::NoNetwork => f.write_str("no WiFi network set"),
             Error::Credentials => f.write_str("SSID or password too long"),
             Error::Thread => f.write_str("no memory for thread"),
         }
@@ -94,18 +97,27 @@ fn beat() {
 /// Starts the thread that connects, sends the log and serves updates.
 pub fn start(
     modem: Modem<'static>,
+    stored: Option<&Wifi>,
     nvs: EspDefaultNvsPartition,
     running: Running,
 ) -> Result<(), Error> {
-    let Some(ssid) = SSID else {
-        return Err(Error::NotBuilt);
+    let Some((ssid, password)) = wifi::choose(stored, SSID, PASSWORD) else {
+        return Err(Error::NoNetwork);
     };
-    let (Ok(ssid), Ok(password)) = (ssid.try_into(), PASSWORD.unwrap_or("").try_into()) else {
+    // The default, WPA2, is the weakest network joined: an open one has to be
+    // asked for.
+    let auth_method = if password.is_empty() {
+        AuthMethod::None
+    } else {
+        AuthMethod::default()
+    };
+    let (Ok(ssid), Ok(password)) = (ssid.try_into(), password.try_into()) else {
         return Err(Error::Credentials);
     };
     let config = Configuration::Client(ClientConfiguration {
         ssid,
         password,
+        auth_method,
         ..Default::default()
     });
     let events = EspSystemEventLoop::take()?;

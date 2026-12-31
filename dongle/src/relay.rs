@@ -15,6 +15,7 @@ use embassy_time::{with_timeout, Duration, Instant, Timer};
 use embassy_usb::class::hid::device::{HidReader, HidWriter};
 use esp_hal::usb::otg::embassy_usb_device::Driver;
 
+use crate::companion;
 use crate::pairing::FROM_HOST;
 
 /// A full queue stops the computer's writes (the endpoint NAKs) this long
@@ -80,6 +81,7 @@ pub fn link_up() {
     if !with(|r| r.is_up()) {
         TO_KEY.clear();
         with(DongleRelay::link_up);
+        companion::link_up();
         log::info!("link up");
     }
 }
@@ -97,6 +99,7 @@ pub async fn link_down() {
         (was_up, errors)
     });
     TO_KEY.clear();
+    companion::link_down();
     if was_up {
         log::info!("link down, {} requests unanswered", errors.len());
     }

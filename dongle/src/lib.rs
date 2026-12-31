@@ -6,3 +6,4 @@
 pub mod console;
 pub mod fido;
 pub mod timing;
+pub mod vendor;

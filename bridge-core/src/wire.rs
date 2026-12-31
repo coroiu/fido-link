@@ -14,6 +14,8 @@
 //! | [`TO_DONGLE_UUID`] | key unit to dongle | write, mostly without response |
 //! | [`TO_KEY_UUID`]    | dongle to key unit | notification        |
 
+use core::fmt;
+
 use crate::ctaphid::{Report, REPORT_LEN};
 use crate::link::DATA_OVERHEAD;
 
@@ -69,7 +71,9 @@ impl WritePacer {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// `Debug` leaves a companion report's bytes out: they may carry a `WiFi`
+/// password.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Frame {
     /// One raw CTAPHID report, in either direction.
     Report(Report),
@@ -77,6 +81,15 @@ pub enum Frame {
     /// direction. Never a CTAPHID report for the authenticator or the
     /// computer's FIDO interface.
     Companion(Report),
+}
+
+impl fmt::Debug for Frame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Frame::Report(report) => f.debug_tuple("Report").field(report).finish(),
+            Frame::Companion(_) => f.write_str("Companion(..)"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

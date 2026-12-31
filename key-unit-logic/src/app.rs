@@ -231,7 +231,8 @@ pub trait Platform {
     }
     /// Sends an answer to the dongle, without blocking.
     fn companion_send(&mut self, _reports: Reports) {}
-    /// Whether a `WiFi` network is stored.
+    /// Whether a `WiFi` network is stored. One built into the image does not
+    /// count ([`crate::wifi`]).
     fn wifi_set(&mut self) -> bool {
         false
     }

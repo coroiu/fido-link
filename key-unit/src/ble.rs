@@ -4,10 +4,12 @@
 //! The key unit is the central; see [`bridge_core::wire`] for the service.
 //! Reports pass between this module and the USB client task, not through the
 //! control loop, which is too slow for them. Payloads are never logged.
+//! Companion reports do go through the control loop, apart from the relay.
 //!
 //! One task owns the tunnel: everything received is queued to it, which also
 //! keeps the crypto and the flash writes off the NimBLE host task.
 
+use std::collections::VecDeque;
 use std::future::{poll_fn, Future};
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicI8, Ordering};
@@ -16,6 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::task::{Poll, Waker};
 use std::time::Duration;
 
+use bridge_core::companion::Reports;
 use bridge_core::tunnel::{Fault, Step, KEY_HANDSHAKE_TIMEOUT_MS};
 use bridge_core::wire::{self, WritePacer, MAX_PACKET_LEN};
 use esp32_nimble::utilities::BleUuid;
@@ -55,7 +58,13 @@ const RSSI_PERIOD: Duration = Duration::from_secs(1);
 /// What the controller says when it cannot tell, as HCI has it.
 const NO_RSSI: i8 = 127;
 
+/// Companion reports kept for the control loop: two messages' worth. The dongle
+/// sends one request at a time.
+const COMPANION_QUEUE: usize = 4;
+
 static RELAY: Mutex<KeyRelay> = Mutex::new(KeyRelay::new());
+/// Companion reports from the dongle. They may carry a `WiFi` password.
+static COMPANION: Mutex<VecDeque<Report>> = Mutex::new(VecDeque::new());
 /// Work for the link task.
 static TO_LINK: OnceLock<SyncSender<Message>> = OnceLock::new();
 /// The link stays down: a dongle is in the port.
@@ -79,6 +88,8 @@ static FAULT: Mutex<Option<&'static str>> = Mutex::new(None);
 enum Message {
     /// A report for the dongle.
     Out(Report),
+    /// A companion report for the dongle.
+    Companion(Report),
     /// One notification from it.
     In {
         bytes: [u8; MAX_PACKET_LEN],
@@ -95,6 +106,37 @@ fn to_link(report: Report) {
     if let Some(queue) = TO_LINK.get() {
         if queue.try_send(Message::Out(report)).is_err() {
             warn!("BLE queue full: report dropped");
+        }
+    }
+}
+
+fn companion() -> MutexGuard<'static, VecDeque<Report>> {
+    COMPANION.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A companion report from the dongle, out of the tunnel.
+fn from_page(report: Report) {
+    let mut queue = companion();
+    if queue.len() < COMPANION_QUEUE {
+        queue.push_back(report);
+    } else {
+        warn!("companion queue full: report dropped");
+    }
+}
+
+/// The next companion report from the dongle. For the control loop.
+pub fn companion_poll() -> Option<Report> {
+    companion().pop_front()
+}
+
+/// Sends an answer to the dongle, if the link is up. For the control loop.
+pub fn companion_send(reports: Reports) {
+    let Some(queue) = TO_LINK.get() else {
+        return;
+    };
+    for report in reports.into_iter().flatten() {
+        if queue.try_send(Message::Companion(report)).is_err() {
+            warn!("BLE queue full: companion report dropped");
         }
     }
 }
@@ -363,6 +405,7 @@ fn run(queue: Receiver<Message>) {
             }
             UP.store(false, Ordering::Release);
             relay().link_down(crate::uptime());
+            companion().clear();
             STACK_WATCH.check();
             // For the `CANCEL`s.
             usb_host::wake();
@@ -600,6 +643,7 @@ async fn relay_over(
             match queue.recv_timeout(LIVENESS) {
                 // Dropped while the tunnel is not up.
                 Ok(Message::Out(report)) => len = tunnel.seal(&report, &mut out),
+                Ok(Message::Companion(report)) => len = tunnel.seal_companion(&report, &mut out),
                 Ok(Message::In { bytes, len: n }) => {
                     let message = bytes.get(..usize::from(n)).unwrap_or_default();
                     match tunnel.receive(message, &mut out) {
@@ -609,8 +653,8 @@ async fn relay_over(
                             len = Some(n);
                         }
                         Ok(Step::Report(report)) => from_dongle(report),
-                        // The companion channel is not wired up yet.
-                        Ok(Step::Nothing | Step::Companion(_)) => {}
+                        Ok(Step::Companion(report)) => from_page(report),
+                        Ok(Step::Nothing) => {}
                         Err(Fault::Restart) => return Err(Error::Handshake),
                         Err(Fault::Broken) => return Err(Error::Broken),
                         Err(Fault::Ignored) => warn!("message not taken"),

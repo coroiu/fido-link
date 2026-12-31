@@ -1321,7 +1321,7 @@ impl Sim {
             (boot, world.dev_mode && world.wifi != Wifi::Off)
         };
         if boot.dev_mode && !net {
-            screen.set(Line::Wifi, "Dev mode failed: built without WIFI_SSID");
+            screen.set(Line::Wifi, "Dev mode failed: no WiFi network set");
         }
         let app = App::new(&pmu, &mut screen, boot);
         let booted = clock.now();
