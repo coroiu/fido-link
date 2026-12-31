@@ -18,6 +18,8 @@ use bridge_core::ctap2::{
 use bridge_core::link::Entropy;
 use zeroize::Zeroize;
 
+use crate::oath::{Account, Entry};
+
 /// Most passkeys listed; a YubiKey 5 holds 100.
 pub const MAX_PASSKEYS: usize = 128;
 
@@ -45,6 +47,11 @@ impl PinEntry {
                 self.len += 1;
             }
         }
+    }
+
+    /// The digits typed.
+    pub(crate) fn digits(&self) -> &[u8] {
+        &self.bytes[..self.len]
     }
 
     pub fn pop(&mut self) {
@@ -105,12 +112,25 @@ pub enum Job {
     },
     /// Only within seconds of powering the YubiKey, and with a touch.
     Reset,
+    /// The OATH accounts and their codes: [`crate::oath::run`], not [`run`].
+    Codes {
+        /// The applet's password, if one was typed.
+        password: Option<Box<PinEntry>>,
+    },
+    /// One account's code, also one that needs a touch.
+    Code {
+        account: Box<Account>,
+        password: Option<Box<PinEntry>>,
+    },
 }
 
 impl Job {
     /// Whether an interrupted job may have changed the YubiKey.
     pub fn mutates(&self) -> bool {
-        !matches!(self, Job::Status | Job::List { .. })
+        !matches!(
+            self,
+            Job::Status | Job::List { .. } | Job::Codes { .. } | Job::Code { .. }
+        )
     }
 }
 
@@ -173,6 +193,13 @@ pub enum Failure {
     Refused(u8),
     /// A bad response, no entropy, or no worker.
     Internal,
+    /// Codes need the time, and it is not known.
+    NoTime,
+    /// The OATH applet has a password.
+    PasswordNeeded,
+    WrongPassword,
+    /// Any other status word of the OATH applet.
+    Card(u16),
 }
 
 #[derive(Debug)]
@@ -184,6 +211,8 @@ pub enum Outcome {
     /// `None`: the list could not be read again.
     Deleted(Option<Vec<Passkey>>),
     Reset(Option<KeyStatus>),
+    Codes(Vec<Entry>),
+    Code(Entry),
     Failed(Failure),
 }
 
@@ -259,6 +288,8 @@ fn execute<T: Transport, R: Entropy>(
     unknown: &mut bool,
 ) -> Result<Outcome, Stop<T::Error>> {
     Ok(match job {
+        // Not CTAP2: these go over the smart card interface.
+        Job::Codes { .. } | Job::Code { .. } => return Err(Failure::Unsupported.into()),
         Job::Status => Outcome::Status(status(client)?),
         Job::SetPin { new } => {
             let info = client.get_info()?;

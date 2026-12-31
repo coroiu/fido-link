@@ -3,7 +3,8 @@
 The key unit's UI on the desktop (macOS). The control loop, PMU driver, screens
 and drawing are the firmware's own (`../key-unit-logic`). The PMU registers, USB
 host, buttons, panel, WiFi, stored setting and OTA state are fakes, so nothing here
-says anything about the hardware. The fake YubiKey answers `CTAPHID_INIT` and, for
+says anything about the hardware. The menu's CODES row is there only here: its fake smart card has four OATH accounts,
+and the firmware cannot reach a real one yet. The fake YubiKey answers `CTAPHID_INIT` and, for
 the YubiKey menu, is `bridge-core`'s test authenticator (`../fake-yubikey`): PIN
 `1234`, passkeys for webauthn.io and github.com. The panel is shown in pixels (222x480), not in physical size.
 
@@ -73,6 +74,9 @@ END
 | `set store-fault on\|off` | settings cannot be stored |
 | `set pin DIGITS\|none`, `set retries N` | the fake YubiKey's PIN |
 | `set touch on` | touch the YubiKey |
+| `set time SECONDS\|none` | the Unix time the key unit started at, for codes; `none`: it has no time |
+| `set password DIGITS\|none` | the fake OATH applet's password |
+| `expect codes WORDS` | the code list contains these; a row is `label\|account\|note` |
 | `set dongle on\|off` | the dongle in the port, in place of the YubiKey |
 | `set dongle-button on\|off` | the dongle's BOOT button, for pairing |
 | `expect pairing SCENE\|none`, `expect paired on\|off` | the pairing screen; both boards paired |

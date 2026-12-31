@@ -182,6 +182,12 @@ pub trait Platform {
     fn secure_random(&mut self, out: &mut [u8]) -> Result<(), EntropyUnavailable>;
     /// How the link to the dongle is, without blocking.
     fn link(&mut self) -> Link;
+    /// Whether [`Platform::manage_start`] can do [`Job::Codes`] and
+    /// [`Job::Code`] with [`crate::oath::run`]. That takes the YubiKey's smart
+    /// card interface and the time of day.
+    fn has_codes(&self) -> bool {
+        false
+    }
     /// The firmware's version, for the diagnostics screen.
     fn version(&self) -> &'static str;
     /// Whether a pairing is stored.
@@ -348,6 +354,8 @@ pub struct App {
     low_battery: LowBattery,
     link: Link,
     version: &'static str,
+    /// [`Platform::has_codes`].
+    codes: bool,
     /// The last thing that went wrong since boot, for the diagnostics screen.
     /// Only fixed texts: an error's own may quote what came from outside.
     last_error: Option<&'static str>,
@@ -440,6 +448,7 @@ impl App {
             low_battery: LowBattery::default(),
             link: Link::default(),
             version: "",
+            codes: false,
             asleep: false,
             waking: false,
             touched: false,
@@ -550,6 +559,7 @@ impl App {
             five_volts_off: self.five_volts_off,
             last_error: self.last_error,
             version: self.version,
+            codes: self.codes,
         }
     }
 
@@ -562,6 +572,11 @@ impl App {
                 .filter(|until| now < *until)
                 .map(|_| Scene::PairingFailed),
         }
+    }
+
+    /// [`Menu::code_lines`].
+    pub fn code_lines(&self) -> Vec<String> {
+        self.menu.code_lines()
     }
 
     /// The title of the menu screen that is showing, if any.
@@ -604,6 +619,7 @@ impl App {
         self.note_link(link, now);
         self.link = link;
         self.version = board.version();
+        self.codes = board.has_codes();
         if let Some(command) = self.menu.tick(now) {
             self.take(command);
         }

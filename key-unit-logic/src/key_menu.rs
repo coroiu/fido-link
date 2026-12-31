@@ -7,11 +7,13 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::time::Duration;
 
 use bridge_core::ctap2::{CredentialId, MIN_PIN_CODE_POINTS};
 use embedded_graphics::geometry::Point;
 
 use crate::menu::{centred, BACK, LIST_HEIGHT, LIST_TOP};
+use crate::oath::{Account, Entry, Value};
 use crate::scene::{Frame, Ink};
 use crate::ui::{List, Row, TouchButton};
 use crate::yubikey::{Failure, Job, KeyStatus, Outcome, Passkey, PinEntry};
@@ -35,6 +37,8 @@ pub(crate) enum Intent {
     List,
     Delete(Box<CredentialId>),
     Reset,
+    Codes,
+    Code(Box<Account>),
 }
 
 #[derive(Debug)]
@@ -42,6 +46,8 @@ pub(crate) enum Stage {
     /// The PIN that opens the passkeys, for listing or deleting.
     Unlock(Intent),
     Current,
+    /// The OATH applet's password, for what was asked of it.
+    Password(Intent),
     New {
         current: Option<Box<PinEntry>>,
     },
@@ -57,6 +63,7 @@ pub(crate) enum Banner {
     None,
     Wrong(Option<u64>),
     NoMatch,
+    WrongPassword,
 }
 
 #[derive(Debug)]
@@ -83,6 +90,8 @@ impl PinPad {
     fn needed(&self) -> usize {
         match self.stage {
             Stage::Unlock(_) | Stage::Current => MIN_PIN_CODE_POINTS,
+            // Yubico names no minimum.
+            Stage::Password(_) => 1,
             Stage::New { .. } | Stage::Repeat { .. } => self.new_min,
         }
     }
@@ -105,13 +114,18 @@ impl Message {
 
 #[derive(Debug)]
 pub(crate) enum KeyPage {
-    Busy { intent: Intent, touch: bool },
+    Busy {
+        intent: Intent,
+        touch: bool,
+    },
     Home(List),
     Info,
     Pin(PinPad),
     Passkeys(List),
     Delete(usize),
     Reset,
+    /// The OATH accounts.
+    Codes(List),
     Message(Message),
 }
 
@@ -121,6 +135,56 @@ pub(crate) struct KeyData {
     status: Option<KeyStatus>,
     passkeys: Vec<Passkey>,
     listed: bool,
+    codes: Vec<Account>,
+    /// One for each of `codes`.
+    shown: Vec<Shown>,
+}
+
+/// What an account's row says.
+#[derive(Debug)]
+enum Shown {
+    /// Wiped with the entry, at the latest when it stops being valid.
+    Code {
+        entry: Entry,
+        until: Duration,
+    },
+    Expired,
+    Touch,
+    Hotp,
+}
+
+impl Shown {
+    fn new(entry: Entry, now: Duration) -> Self {
+        match &entry.value {
+            Value::Code(code) => {
+                // Whole seconds of the wall clock: up to one less is left.
+                let left = code.valid_for.saturating_sub(Duration::from_secs(1));
+                Shown::Code {
+                    until: now + left,
+                    entry,
+                }
+            }
+            Value::Touch => Shown::Touch,
+            Value::Hotp => Shown::Hotp,
+        }
+    }
+
+    fn note(&self, now: Duration) -> (String, Ink) {
+        match self {
+            Shown::Code { entry, until } => {
+                let Value::Code(code) = &entry.value else {
+                    return (String::new(), Ink::Gold);
+                };
+                let digits = code.digits();
+                let (first, last) = digits.split_at(digits.len() / 2);
+                let left = until.saturating_sub(now).as_millis().div_ceil(1000);
+                (format!("{first} {last} {left}S"), Ink::Gold)
+            }
+            Shown::Expired => (String::from("EXPIRED: TAP"), Ink::Metal),
+            Shown::Touch => (String::from("TAP AND TOUCH"), Ink::Request),
+            Shown::Hotp => (String::from("HOTP: NOT SHOWN"), Ink::Metal),
+        }
+    }
 }
 
 /// Where a touch or an outcome leads.
@@ -151,17 +215,22 @@ impl KeyPage {
             KeyPage::Busy { .. } => "BUSY",
             KeyPage::Home(_) => "YUBIKEY",
             KeyPage::Info => "INFO",
+            KeyPage::Pin(PinPad {
+                stage: Stage::Password(_),
+                ..
+            }) => "PASSWORD",
             KeyPage::Pin(_) => "PIN",
             KeyPage::Passkeys(_) => "PASSKEYS",
             KeyPage::Delete(_) => "DELETE",
             KeyPage::Reset => "RESET",
+            KeyPage::Codes(_) => "CODES",
             KeyPage::Message(_) => "RESULT",
         }
     }
 
     pub(crate) fn list_mut(&mut self) -> Option<&mut List> {
         match self {
-            KeyPage::Home(list) | KeyPage::Passkeys(list) => Some(list),
+            KeyPage::Home(list) | KeyPage::Passkeys(list) | KeyPage::Codes(list) => Some(list),
             _ => None,
         }
     }
@@ -196,6 +265,7 @@ impl KeyPage {
                 Some(index) if index < data.passkeys.len() => Nav::Push(KeyPage::Delete(index)),
                 _ => Nav::Stay,
             },
+            KeyPage::Codes(list) => list.hit(at).map_or(Nav::Stay, |row| data.ask_code(row)),
         }
     }
 
@@ -225,6 +295,12 @@ impl KeyPage {
         match self {
             KeyPage::Busy { intent, touch } => draw_busy(frame, intent, *touch),
             KeyPage::Home(list) => list.draw(frame, pressed),
+            KeyPage::Codes(list) => {
+                if list.rows.is_empty() {
+                    centred(frame, "NONE SAVED", 70, Ink::Metal, 1);
+                }
+                list.draw(frame, pressed);
+            }
             KeyPage::Passkeys(list) => {
                 if list.rows.is_empty() {
                     centred(frame, "NONE SAVED", 70, Ink::Metal, 1);
@@ -306,6 +382,8 @@ fn draw_busy(frame: &mut Frame, intent: &Intent, touch: bool) {
             Intent::List => ["READING", "PASSKEYS"],
             Intent::Delete(_) => ["DELETING", "PASSKEY"],
             Intent::Reset => ["RESETTING", "YUBIKEY"],
+            Intent::Codes => ["READING", "CODES"],
+            Intent::Code(_) => ["READING", "CODE"],
         };
         for (line, y) in what.into_iter().zip([56, 70]) {
             centred(frame, line, y, Ink::Request, 2);
@@ -352,6 +430,19 @@ impl PinPad {
                 Nav::Run(Intent::Delete(id), job)
             }
             Stage::Unlock(_) => Nav::Run(Intent::List, Job::List { pin: entry }),
+            Stage::Password(Intent::Code(account)) => {
+                let job = Job::Code {
+                    account: account.clone(),
+                    password: Some(entry),
+                };
+                Nav::Run(Intent::Code(account), job)
+            }
+            Stage::Password(_) => {
+                let job = Job::Codes {
+                    password: Some(entry),
+                };
+                Nav::Run(Intent::Codes, job)
+            }
             Stage::Current => {
                 let stage = Stage::New {
                     current: Some(entry),
@@ -384,6 +475,7 @@ impl PinPad {
             Stage::Current => ("OLD PIN", "CURRENT ONE"),
             Stage::New { .. } => ("NEW PIN", "DIGITS ONLY"),
             Stage::Repeat { .. } => ("REPEAT", "NEW PIN"),
+            Stage::Password(_) => ("PASSWORD", "DIGITS ONLY"),
         };
         match self.banner {
             Banner::None => {
@@ -394,6 +486,10 @@ impl PinPad {
                 centred(frame, "WRONG PIN", 5, Ink::Bad, 2);
                 let left = left.map_or_else(|| subtitle.to_string(), tries_left);
                 centred(frame, &left, 19, Ink::Bad, 1);
+            }
+            Banner::WrongPassword => {
+                centred(frame, "WRONG", 5, Ink::Bad, 2);
+                centred(frame, "PASSWORD", 19, Ink::Bad, 1);
             }
             Banner::NoMatch => {
                 centred(frame, "NO MATCH", 5, Ink::Bad, 2);
@@ -525,6 +621,62 @@ impl KeyData {
             .collect()
     }
 
+    fn code_rows(&self, now: Duration) -> Vec<Row> {
+        self.codes
+            .iter()
+            .zip(&self.shown)
+            .map(|(account, shown)| {
+                let (issuer, name) = account.labels();
+                let mut row = if issuer.is_empty() {
+                    Row::new(shortened(&name), "")
+                } else {
+                    Row::new(shortened(&issuer), shortened(&name))
+                };
+                row.note = Some(shown.note(now));
+                row
+            })
+            .collect()
+    }
+
+    /// An account was tapped: one without a code to read asks for it.
+    fn ask_code(&self, row: usize) -> Nav {
+        match (self.codes.get(row), self.shown.get(row)) {
+            (Some(account), Some(Shown::Touch | Shown::Expired)) => {
+                let account = Box::new(account.clone());
+                let job = Job::Code {
+                    account: account.clone(),
+                    password: None,
+                };
+                Nav::Run(Intent::Code(account), job)
+            }
+            _ => Nav::Stay,
+        }
+    }
+
+    /// Drops the codes that are no longer valid and brings an open list up to
+    /// date.
+    pub(crate) fn tick(&mut self, page: &mut KeyPage, now: Duration) {
+        for shown in &mut self.shown {
+            if matches!(shown, Shown::Code { until, .. } if now >= *until) {
+                *shown = Shown::Expired;
+            }
+        }
+        if let KeyPage::Codes(list) = page {
+            list.rows = self.code_rows(now);
+        }
+    }
+
+    /// The rows of the OATH accounts, for tests.
+    pub(crate) fn code_lines(&self, now: Duration) -> Vec<String> {
+        self.code_rows(now)
+            .into_iter()
+            .map(|row| {
+                let note = row.note.map(|(text, _)| text).unwrap_or_default();
+                format!("{}|{}|{note}", row.label, row.value)
+            })
+            .collect()
+    }
+
     /// A row of the YubiKey screen was tapped.
     fn choose(&self, row: usize, status: &KeyStatus) -> Nav {
         let message = |lines: &[&str]| Nav::Push(KeyPage::Message(Message::new(Ink::Text, lines)));
@@ -592,6 +744,7 @@ impl KeyData {
         &mut self,
         intent: Intent,
         outcome: Outcome,
+        now: Duration,
     ) -> (bool, Option<KeyPage>, Option<KeyPage>) {
         let done = |lines: &[&str]| Some(KeyPage::Message(Message::new(Ink::Ok, lines)));
         match outcome {
@@ -627,6 +780,19 @@ impl KeyData {
                 };
                 (status.is_none(), None, done(&["YUBIKEY RESET"]))
             }
+            Outcome::Codes(entries) => {
+                self.codes = entries.iter().map(|e| e.account.clone()).collect();
+                self.shown = entries.into_iter().map(|e| Shown::new(e, now)).collect();
+                let list = List::tall(LIST_TOP, LIST_HEIGHT, self.code_rows(now));
+                (false, Some(KeyPage::Codes(list)), None)
+            }
+            Outcome::Code(entry) => {
+                let row = self.codes.iter().position(|a| *a == entry.account);
+                if let Some(slot) = row.and_then(|row| self.shown.get_mut(row)) {
+                    *slot = Shown::new(entry, now);
+                }
+                (false, None, None)
+            }
             Outcome::Failed(failure) => self.failed(intent, failure),
         }
     }
@@ -636,6 +802,13 @@ impl KeyData {
         intent: Intent,
         failure: Failure,
     ) -> (bool, Option<KeyPage>, Option<KeyPage>) {
+        if matches!(failure, Failure::PasswordNeeded | Failure::WrongPassword) {
+            let mut pad = PinPad::new(Stage::Password(intent), MIN_PIN_CODE_POINTS);
+            if failure == Failure::WrongPassword {
+                pad.banner = Banner::WrongPassword;
+            }
+            return (false, None, Some(KeyPage::Pin(pad)));
+        }
         if let Failure::WrongPin(left) = failure {
             if let Some(retries) = self.status.as_mut().and_then(|s| s.retries.as_mut()) {
                 retries.retries = left.unwrap_or(retries.retries);
@@ -688,10 +861,17 @@ impl KeyData {
             Failure::Unsupported => &["NOT SUPPORTED"],
             Failure::Refused(_) => &["YUBIKEY", "REFUSED"],
             Failure::Internal => &["FAILED"],
+            Failure::NoTime => &["TIME NOT SET", "", "CODES NEED IT"],
+            // Handled above.
+            Failure::PasswordNeeded | Failure::WrongPassword => &["PASSWORD"],
+            Failure::Card(_) => &["YUBIKEY", "REFUSED"],
         };
         let mut message = Message::new(Ink::Bad, lines);
         if let Failure::Refused(code) = failure {
             message.lines.push(format!("CODE {code:02X}"));
+        }
+        if let Failure::Card(status) = failure {
+            message.lines.push(format!("STATUS {status:04X}"));
         }
         (stale, None, Some(KeyPage::Message(message)))
     }
