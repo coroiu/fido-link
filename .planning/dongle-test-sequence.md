@@ -111,7 +111,7 @@ terminal, then https://webauthn.io with "security key", a made-up user name and
 User Verification set to **Required**. Register, then Authenticate. Do it in
 Chrome, Safari and Firefox. Runs 5 to 7 are profiles A and B of section 7 of the
 [PIN on key amendment](decisions/2026-12-31-pin-on-key-amendment.md) (Proposed);
-runs 1 to 4 are profile C.
+runs 1 and 4 are profile C; runs 2 and 3 add `clientPin`.
 
 | Run | `serve` | Record |
 |---|---|---|
