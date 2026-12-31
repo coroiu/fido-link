@@ -1,10 +1,21 @@
-// A dongle and key unit that exist only in the page, for `?mock` and tests.
+// A dongle and key unit that exist only in the page, for tests and for `?mock`
+// on localhost.
 // It answers as the ADR says the real ones will; it enforces nothing real.
 //
 // Modes: `allow` (default), `deny`, `timeout` (the question), `offline` (no key
 // unit), `old` (firmware that does not answer).
 
 import { Inbox, Op, Status, decodeRequest, encodeAnswer, toReports } from './protocol.js';
+
+/**
+ * The demo's mode if the URL asks for it, else `null`. Only on this computer:
+ * on a public site the demo could pass for a real change.
+ */
+export function demoMode({ hostname, search }) {
+  if (hostname !== 'localhost' && hostname !== '127.0.0.1') return null;
+  const mode = new URLSearchParams(search).get('mock');
+  return mode === null ? null : mode || 'allow';
+}
 
 const BRIGHTNESS = [0, 10, 30, 50, 70, 100];
 const SCREEN_OFF = [15, 30, 60, 300];

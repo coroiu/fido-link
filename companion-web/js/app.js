@@ -1,6 +1,6 @@
 import { createClient, NoAnswer } from './client.js';
 import * as hid from './hid.js';
-import { createMock } from './mock.js';
+import { createMock, demoMode } from './mock.js';
 import { Op, Status, validWifi } from './protocol.js';
 
 // The key unit menu's choices.
@@ -69,7 +69,7 @@ async function refresh() {
   }
 }
 
-/** Sends a change and shows how it went. */
+/** Sends a change, shows how it went and returns the answer's status. */
 async function change(request) {
   const current = client;
   $('controls').disabled = true;
@@ -78,12 +78,12 @@ async function change(request) {
     const answer = await current.request(request, {
       onAsking: () => say('On the key unit, hold for 3 seconds to confirm.'),
     });
-    if (current !== client) return false;
+    if (current !== client) return null;
     say(TEXT[answer.status]);
-    return answer.status === Status.Ok;
+    return answer.status;
   } catch (error) {
     if (current === client) say(failure(error));
-    return false;
+    return null;
   } finally {
     if (current === client) {
       await refresh();
@@ -145,7 +145,9 @@ function wire() {
       say('Use plain characters (no accents or emoji). Password: 8 to 63, or empty.');
       return;
     }
-    if (await change({ op: Op.SetWifi, ssid, password })) $('wifi-form').reset();
+    const status = await change({ op: Op.SetWifi, ssid, password });
+    if (status === Status.Ok) $('wifi-form').reset();
+    if (status === Status.Denied || status === Status.TimedOut) $('password').value = '';
   });
 }
 
@@ -158,10 +160,10 @@ async function main() {
   }
   wire();
 
-  const mode = new URLSearchParams(location.search).get('mock');
+  const mode = demoMode(location);
   if (mode !== null) {
     $('demo').hidden = false;
-    start(createMock({ mode: mode || 'allow' }));
+    start(createMock({ mode }));
     return;
   }
 

@@ -3,7 +3,7 @@ import { test } from 'node:test';
 
 import { createClient, NoAnswer } from '../js/client.js';
 import { choose, FILTER, known, transportFor } from '../js/hid.js';
-import { createMock } from '../js/mock.js';
+import { createMock, demoMode } from '../js/mock.js';
 import { Op, Status, encodeAnswer, toReports } from '../js/protocol.js';
 
 const connect = (options) => {
@@ -30,6 +30,23 @@ test('a confirmed change asks first', async () => {
   assert.equal(answer.status, Status.Ok);
   assert.equal(asked, 1);
   assert.equal((await client.request({ op: Op.GetInfo })).info.wifiSet, true);
+});
+
+test('a question is waited for longer than an answer', async () => {
+  const { client } = connect({ holdMs: 75 }); // between the 50 and the 100
+  assert.equal((await client.request({ op: Op.ApprovalOn })).status, Status.Ok);
+});
+
+test('the demo is only for this computer', () => {
+  const at = (hostname, search) => demoMode({ hostname, search });
+  for (const host of ['localhost', '127.0.0.1']) {
+    assert.equal(at(host, '?mock'), 'allow');
+    assert.equal(at(host, '?mock=deny'), 'deny');
+    assert.equal(at(host, ''), null);
+  }
+  for (const host of ['coroiu.github.io', 'localhost.example.com', '127.0.0.1.example.com', '']) {
+    assert.equal(at(host, '?mock'), null, host);
+  }
 });
 
 test('a refused change changes nothing', async () => {
