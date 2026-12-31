@@ -213,11 +213,12 @@ pub fn set_range(lock: bool, near_on: Option<u32>) {
     replies.into_iter().for_each(to_link);
 }
 
-/// What waits for the user. For the control loop.
+/// How much the computer is using the authenticator. For the control loop.
 pub fn usage() -> Usage {
-    relay().usage(crate::uptime())
+    relay().usage()
 }
 
+/// What waits for the user. For the control loop.
 pub fn asking() -> Option<Ask> {
     relay().asking()
 }

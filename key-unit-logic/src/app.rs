@@ -973,9 +973,9 @@ impl App {
     }
 
     /// Switches 5V off once nothing has used it for [`session::IDLE_LIMIT`].
-    /// In use: a report between the computer and the authenticator, a request
-    /// under way (being read, waiting for the user or for the authenticator), a
-    /// menu job or a dongle in the port. Switching 5V on starts the time.
+    /// In use: a report between the computer and the authenticator (keepalives
+    /// too), a request being read or waiting for the user, a menu job or a
+    /// dongle in the port. Switching 5V on starts the time.
     fn check_idle<B, I, D, P>(
         &mut self,
         board: &mut B,

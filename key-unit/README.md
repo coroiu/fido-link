@@ -263,10 +263,12 @@ board awake until 5V is switched on again or the board is reset.
 - 5V also goes off after 2 minutes idle: `5V off: idle 2 min. Press GPIO12`, and
   `IDLE 2 MIN` in the diagnostics log. Until then the computer gets errors, as
   with any 5V off. The screen goes dark and the board sleeps as usual after that.
-  Idle means that for 2 minutes no report passed between the computer and the
-  YubiKey in either direction (switching 5V on starts the time), and that
-  nothing is under way: a request being read, waiting for approval or not yet
-  answered by the YubiKey, a YubiKey menu job, or a dongle in the port.
+  Idle means that for 2 minutes no report or keepalive passed between the
+  computer and the YubiKey in either direction (switching 5V on starts the
+  time), with no request being read or waiting for approval, no YubiKey menu job
+  and no dongle in the port. A request the YubiKey stops answering is idle too.
+  **Typing a PIN in the browser for over 2 minutes fails**: nothing is sent
+  meanwhile, so 5V goes off under it. Press GPIO12 and start over.
 - `5V MAY BE ON` means the PMU has not confirmed the output off; it retries
   every second.
 - Charge current is 256 mA, precharge and termination 64 mA. The cell's limits
@@ -283,11 +285,9 @@ board awake until 5V is switched on again or the board is reset.
   control loop gives up on it after 60 s. Its stack use is unmeasured (32 KB;
   see the checklist).
 - A USB host that keeps running but misses a removal is not noticed: the tasks
-  still report, and 5V stays on until a button is pressed or it has been idle
-  for 2 minutes.
-- A request that the YubiKey never answers counts as under way for good, so 5V
-  stays on until a button is pressed, the YubiKey is unplugged or the link
-  drops.
+  still report. The idle limit switches 5V off only once the computer has also
+  been quiet for 2 minutes: each request it goes on sending restarts the time,
+  and until then the port is live with nothing in it.
 - If shutting Bluetooth down for sleep fails, the board sleeps all the same. Kept
   awake instead, it restarts (5V off first, after any YubiKey menu job or
   pairing) to get the link back.
@@ -359,8 +359,11 @@ The PMU watchdog, with only a meter on the port (no computer):
 13b. **A jammed bus.** 5V on, then short SDA to ground (a plain wire: a series
      resistor would not pull it low). VBUS falls within about 40 s without the
      ESP32's help, and the screen says `5V MAY BE ON` until the short is removed.
-13c. After 13b, with `./dev.sh logs` running: the PMU is set up again (`5V off`),
-     and after the next 5V on and off nothing but the expected lines shows.
+13c. With `./dev.sh logs` running (developer mode on), remove the short. The
+     screen says `5V off`, and the log has a `PMU registers: 03=.. 04=.. 07=..
+     0C=..` line, read before the PMU is set up again. Note it. If the expiry
+     reset the PMU, bit 5 of 03 is clear, 04 is the 2048 mA default (`20`), bits
+     5:4 of 07 are `01` and, going by the BQ25896, bit 7 of 0C is set.
 
 ### C. Screen, settings, updates
 

@@ -165,6 +165,25 @@ impl<I: I2c, D: DelayNs> Sy6970<I, D> {
         Ok(())
     }
 
+    /// What the PMU holds before it is set up again, which after a watchdog
+    /// expiry is what the expiry left. Reading clears latched faults. Nothing
+    /// is logged if the bus does not answer.
+    fn log_registers(&mut self) {
+        let mut read = || -> Result<_, I::Error> {
+            Ok([
+                self.read(REG_POWER)?,
+                self.read(REG_CHARGE_CURRENT)?,
+                self.read(REG_TIMERS)?,
+                self.read(REG_FAULT)?,
+            ])
+        };
+        if let Ok([power, current, timers, fault]) = read() {
+            log::info!(
+                "PMU registers: 03={power:02x} 04={current:02x} 07={timers:02x} 0C={fault:02x}"
+            );
+        }
+    }
+
     fn configure_charger(&mut self) -> Result<(), I::Error> {
         self.update(
             REG_CHARGE_CURRENT,
@@ -184,6 +203,10 @@ impl<I: I2c, D: DelayNs> Sy6970<I, D> {
         self.feeding = false;
         if let Some(hook) = self.before_off.as_mut() {
             hook();
+        }
+        // Only with a setup due: at boot, and after a failure.
+        if !self.configured {
+            self.log_registers();
         }
         let charge = if self.charger_limited {
             POWER_CHARGE
@@ -248,9 +271,12 @@ impl<I: I2c, D: DelayNs> Sy6970<I, D> {
         self.read(REG_FAULT)?;
         let result = self.arm().and_then(|()| self.start_boost());
         if result.is_err() {
-            // The first error is the one worth reporting. If this fails,
-            // `maybe_on` stays true and the caller retries.
-            let _ = self.disable_5v();
+            // The first error is the one worth reporting. If this fails
+            // the PMU counts as not set up, so that `init` is retried: the
+            // boost may be on, or the watchdog still running.
+            if self.disable_5v().is_err() {
+                self.configured = false;
+            }
         }
         result
     }
@@ -371,6 +397,8 @@ mod tests {
         timers_stuck: bool,
         /// Writing the timer register fails.
         timers_write_fails: bool,
+        /// The bus stops working right after the watchdog is started.
+        dies_after_arm: bool,
         /// Seconds since the watchdog was last restarted.
         unfed: u32,
         /// Writes that restarted the watchdog.
@@ -394,6 +422,7 @@ mod tests {
                 stuck_on: false,
                 timers_stuck: false,
                 timers_write_fails: false,
+                dies_after_arm: false,
                 unfed: 0,
                 feeds: 0,
                 other_live: None,
@@ -479,6 +508,10 @@ mod tests {
                         }
                     }
                     self.regs[*reg as usize] = value;
+                    if *reg == REG_TIMERS && self.dies_after_arm && self.armed() {
+                        self.dead = true;
+                        return Err(ErrorKind::Other);
+                    }
                 }
                 _ => panic!("unexpected transaction"),
             }
@@ -649,6 +682,22 @@ mod tests {
         assert_eq!(p.enable_5v(), Err(Error::WatchdogNotSet));
         assert_eq!(p.i2c.otg_writes, 0);
         assert!(!p.maybe_on());
+    }
+
+    #[test]
+    fn a_switch_off_that_fails_after_arming_has_init_retried() {
+        let mut fake = Fake::new();
+        // Disarmed, so that only arming can trigger the failure.
+        fake.dies_after_arm = true;
+        let mut p = pmu(fake);
+        assert!(matches!(p.enable_5v(), Err(Error::I2c(_))));
+        assert_eq!(p.i2c.otg_writes, 0);
+        assert!(p.i2c.armed());
+        assert!(!p.is_ready());
+        p.i2c.dead = false;
+        p.i2c.dies_after_arm = false;
+        p.init().unwrap();
+        assert!(!p.i2c.armed() && p.is_ready());
     }
 
     #[test]

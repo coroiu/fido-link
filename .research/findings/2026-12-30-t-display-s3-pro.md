@@ -21,6 +21,6 @@ Sources: https://github.com/Xinyuan-LilyGO/T-Display-S3-Pro (README, examples/US
 
 ## Not verified
 - A YubiKey on this board.
-- SY6970 watchdog behaviour (assumed BQ25896-like: disable it).
+- SY6970 watchdog behaviour (assumed BQ25896-like: disable it). Superseded: the watchdog now runs while 5V is on, see [the decision](../../.planning/decisions/2026-12-31-5v-dead-man-switch.md).
 - Sleep current.
 - Board revision (V1.0 and V1.1 differ in backlight control).

@@ -55,8 +55,9 @@ fn cid(report: &Report) -> u32 {
 /// [idle limit](crate::session::IDLE_LIMIT) of 5V.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Usage {
-    /// A request is being read, waits for the user or is owed an answer by
-    /// the authenticator.
+    /// A request is being read or waits for the user. One that has been passed
+    /// on does not count: only its reports do, the authenticator's keepalives
+    /// among them, so that one it never answers does not keep 5V on.
     pub busy: bool,
     /// Reports taken from the computer or passed back to it so far, wrapping.
     pub reports: u32,
@@ -298,17 +299,10 @@ impl KeyRelay {
         owed || cid == BROADCAST_CID
     }
 
-    /// Whether a request is under way, and how many reports have passed.
-    pub fn usage(&mut self, now: Duration) -> Usage {
-        self.cancelled.expire(millis(now));
-        let busy = self.gate.busy()
-            || !self.to_usb.is_empty()
-            || !self.cancels.is_empty()
-            || !self.outstanding.is_empty()
-            || !self.sent.is_empty()
-            || !self.cancelled.is_empty();
+    /// Whether a request is held up here, and how many reports have passed.
+    pub fn usage(&self) -> Usage {
         Usage {
-            busy,
+            busy: self.gate.busy(),
             reports: self.reports,
         }
     }
@@ -421,38 +415,24 @@ mod tests {
     }
 
     #[test]
-    fn busy_from_the_request_to_its_answer() {
+    fn a_passed_on_request_counts_by_its_reports_only() {
         let mut relay = open();
-        assert_eq!(relay.usage(T0), Usage::default());
+        assert_eq!(relay.usage(), Usage::default());
         // Broadcast replies to the key unit's own requests are not use.
         relay.from_usb(&other(BROADCAST_CID), T0);
-        assert_eq!(relay.usage(T0), Usage::default());
+        assert_eq!(relay.usage(), Usage::default());
+        let usage = |reports| Usage {
+            busy: false,
+            reports,
+        };
         relay.from_link(cbor(1), T0);
-        assert_eq!(
-            relay.usage(T0),
-            Usage {
-                busy: true,
-                reports: 1
-            }
-        );
+        assert_eq!(relay.usage(), usage(1));
         relay.next_to_usb(T0);
-        assert!(relay.usage(T0).busy);
+        assert_eq!(relay.usage(), usage(1));
         relay.from_usb(&keepalive_packet(5, KeepaliveStatus::UP_NEEDED), T0);
-        assert_eq!(
-            relay.usage(T0),
-            Usage {
-                busy: true,
-                reports: 2
-            }
-        );
+        assert_eq!(relay.usage(), usage(2));
         relay.from_usb(&message(5, Command::CBOR, &[0])[0], T0);
-        assert_eq!(
-            relay.usage(T0),
-            Usage {
-                busy: false,
-                reports: 3
-            }
-        );
+        assert_eq!(relay.usage(), usage(3));
     }
 
     #[test]
@@ -463,21 +443,13 @@ mod tests {
         let data = [1; 100];
         let first = message(5, Command::CBOR, &data)[0];
         relay.from_link(first, T0);
-        assert!(relay.usage(T0).busy);
+        assert!(relay.usage().busy);
         // `reset` waits for the user.
         let mut relay = KeyRelay::new();
         relay.open();
         relay.from_link(message(5, Command::CBOR, &[7])[0], T0);
         assert!(relay.asking().is_some());
-        assert!(relay.usage(T0).busy);
-    }
-
-    #[test]
-    fn a_given_up_request_is_busy_until_drained() {
-        let mut relay = lost(cbor(1));
-        assert!(relay.usage(T0).busy);
-        relay.next_to_usb(T0);
-        assert!(!relay.usage(T0 + DRAIN_TIMEOUT).busy);
+        assert!(relay.usage().busy);
     }
 
     #[test]

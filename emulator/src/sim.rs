@@ -833,8 +833,7 @@ impl Platform for Board {
     }
 
     fn relay_use(&mut self) -> Usage {
-        let now = self.now();
-        self.relay.usage(now)
+        self.relay.usage()
     }
 
     fn asking(&mut self) -> Option<Ask> {

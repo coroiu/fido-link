@@ -1441,11 +1441,11 @@ mod tests {
     }
 
     #[test]
-    fn a_request_at_the_yubikey_keeps_5v_on() {
+    fn a_request_the_yubikey_never_answers_counts_as_idle() {
         run(
             &mut script(),
-            "press power; wait 500; set yubikey-mute on; computer; wait 300000; \
-             expect 5v on; expect relayed 1",
+            "press power; wait 500; set yubikey-mute on; computer; wait 115000; \
+             expect 5v on; wait 10000; expect 5v off; expect relayed 1",
         );
     }
 
@@ -1461,13 +1461,12 @@ mod tests {
 
     #[test]
     fn a_dongle_in_the_port_is_not_idle() {
-        let mut script = script();
+        // Past the idle time in all, with no report passing the relay.
         run(
-            &mut script,
-            "set dongle on; press power; wait 50000; expect 5v on",
+            &mut script(),
+            "set dongle on; press power; wait 55000; press power; wait 50000; expect 5v on; \
+             wait 20000; expect 5v on",
         );
-        run(&mut script, "press power; wait 50000; expect 5v on");
-        assert!(!script.sim.recent().contains(&"IDLE 2 MIN"));
     }
 
     #[test]

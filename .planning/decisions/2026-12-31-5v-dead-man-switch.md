@@ -64,7 +64,7 @@ Heartbeats: each USB task stores the uptime on every pass, as `dev_net` does. Th
 - 5V can stay on for up to about 40 s after the ESP32 stops (no specified maximum), so **the rule stays: connect a computer only at `5V off` or a measured 0 V.**
 - After an expiry with the ESP32 still stopped, a cable charges at the PMU's defaults until the firmware runs again.
 - One more read and write per second on the bus while 5V is on.
-- **Not covered:** a USB library that keeps running but misses a removal. The heartbeats stay fresh and 5V stays on until a button is pressed. The PMU cannot help: it does not measure boost current. An idle limit on 5V bounds it: added in fido-link-931.31 (2 minutes).
+- **Not covered:** a USB library that keeps running but misses a removal. The heartbeats stay fresh and 5V stays on. The PMU cannot help: it does not measure boost current. The 2-minute idle limit on 5V (fido-link-931.31) only narrows this: every report from the computer restarts its time, so it switches 5V off only once the computer has been quiet too.
 
 ## Implementation plan (Ruby)
 One bead; steps 1-3 are host-tested, step 4 is build-only.
@@ -98,7 +98,7 @@ Nothing in the port but a meter, unless noted.
 1. **Expiry clears the boost.** 5V on, then hold BOOT and press RESET (download mode, nothing feeds). VBUS must fall to 0 V. Note the time; expect 25 to 40 s. **If it stays on, this layer does not work:** keep the README rule and reopen this ADR.
 2. **Feeding holds it.** 5V on with a YubiKey for 10 minutes without a drop.
 3. **A jammed bus.** 5V on, short SDA to ground (open-drain bus with 4.7k pull-ups; a series resistor would not pull it low enough): VBUS falls without the ESP32's help, and the screen says `5V MAY BE ON` until the short is removed.
-4. **Registers after an expiry.** Log REG03, REG04, REG07 and REG0C once the bus answers: confirms the reset list and the fault bit.
+4. **Registers after an expiry.** The firmware logs REG03, REG04, REG07 and REG0C (`PMU registers:`) before it sets the PMU up again, once the bus answers: confirms the reset list and the fault bit.
 5. **Heartbeats** stay fresh through plugging, unplugging and a long sign-in, with no false restart.
 
 A real hang of a USB task cannot be provoked on demand: test it with a debug build that parks each task in turn.
