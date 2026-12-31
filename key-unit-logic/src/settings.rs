@@ -21,6 +21,7 @@ pub struct Settings {
     auto_brightness: bool,
     screen_off_s: u16,
     approval: bool,
+    range_lock: bool,
 }
 
 impl Default for Settings {
@@ -30,6 +31,7 @@ impl Default for Settings {
             auto_brightness: true,
             screen_off_s: DEFAULT_SCREEN_OFF,
             approval: true,
+            range_lock: false,
         }
     }
 }
@@ -42,6 +44,7 @@ impl Settings {
         screen_off_s: Option<u16>,
         approval: Option<u8>,
         auto_brightness: Option<u8>,
+        range_lock: Option<u8>,
     ) -> Self {
         let default = Self::default();
         Self {
@@ -54,6 +57,8 @@ impl Settings {
             // Only a stored "off" switches it off.
             approval: approval != Some(0),
             auto_brightness: auto_brightness != Some(0),
+            // Only a stored "on" switches it on.
+            range_lock: range_lock == Some(1),
         }
     }
 
@@ -65,6 +70,19 @@ impl Settings {
     pub fn toggle_approval(self) -> Self {
         Self {
             approval: !self.approval,
+            ..self
+        }
+    }
+
+    /// Whether requests are refused while the dongle is out of
+    /// [range](crate::range).
+    pub fn range_lock(self) -> bool {
+        self.range_lock
+    }
+
+    pub fn toggle_range_lock(self) -> Self {
+        Self {
+            range_lock: !self.range_lock,
             ..self
         }
     }
@@ -170,17 +188,19 @@ mod tests {
     #[test]
     fn stored_values_that_are_not_choices_become_the_defaults() {
         assert_eq!(
-            Settings::from_stored(None, None, None, None),
+            Settings::from_stored(None, None, None, None, None),
             Settings::default()
         );
         assert_eq!(
-            Settings::from_stored(Some(0), Some(0), Some(7), Some(7)),
+            Settings::from_stored(Some(0), Some(0), Some(7), Some(7), Some(7)),
             Settings::default()
         );
         assert!(Settings::default().approval());
-        assert!(!Settings::from_stored(None, None, Some(0), None).approval());
+        assert!(!Settings::from_stored(None, None, Some(0), None, None).approval());
+        assert!(!Settings::default().range_lock());
+        assert!(Settings::from_stored(None, None, None, None, Some(1)).range_lock());
         assert!(Settings::default().auto_brightness());
-        let stored = Settings::from_stored(Some(30), Some(300), None, Some(0));
+        let stored = Settings::from_stored(Some(30), Some(300), None, Some(0), None);
         assert!(!stored.auto_brightness());
         assert_eq!(stored.brightness(), 30);
         assert_eq!(stored.screen_off(), Duration::from_secs(300));

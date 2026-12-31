@@ -170,6 +170,13 @@ pub fn set_approval(on: bool) {
     relay().set_approval(on);
 }
 
+/// Whether requests are refused because the dongle is out of range. For the
+/// control loop.
+pub fn set_out_of_range(away: bool) {
+    let replies = relay().set_out_of_range(away);
+    replies.into_iter().for_each(to_link);
+}
+
 /// What waits for the user. For the control loop.
 pub fn asking() -> Option<Ask> {
     relay().asking()

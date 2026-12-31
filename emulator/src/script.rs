@@ -1680,4 +1680,48 @@ mod tests {
              expect computer reply",
         );
     }
+
+    /// The range lock switched on in the menu, then 5V on for the computer.
+    const RANGE_LOCKED: &str = "tap 111 240; tap 111 81; drag 111 321 111 81; tap 111 387; \
+         tap 111 450; tap 111 450; expect menu closed; press power; wait 1000; expect 5v on; \
+         expect computer reply";
+
+    #[test]
+    fn the_range_lock_refuses_the_computer_until_the_dongle_is_back() {
+        let mut script = script();
+        run(&mut script, RANGE_LOCKED);
+        assert_eq!(lock(&script.sim.world).range_lock, Some(1));
+        run(
+            &mut script,
+            "computer signin webauthn.io; expect prompt signin webauthn.io; \
+             set signal -90; wait 2000; expect prompt signin webauthn.io; \
+             wait 2000; expect prompt none; expect computer denied; expect 5v on; \
+             computer signin webauthn.io; expect computer error; expect prompt none; \
+             set signal -75; wait 4000; computer signin webauthn.io; expect computer error; \
+             set signal -60; wait 100; computer signin webauthn.io; \
+             expect prompt signin webauthn.io; set signal none; wait 100; \
+             expect prompt none; expect computer denied; expect relayed 0; \
+             expect log OUT OF RANGE / LINK DOWN / IN RANGE / OUT OF RANGE",
+        );
+    }
+
+    #[test]
+    fn the_range_lock_is_off_unless_switched_on() {
+        let mut script = relaying();
+        run(
+            &mut script,
+            "set signal -100; wait 5000; computer signin webauthn.io; \
+             expect prompt signin webauthn.io",
+        );
+    }
+
+    #[test]
+    fn diagnostics_say_that_the_dongle_is_out_of_range() {
+        run(
+            &mut script(),
+            "tap 111 240; tap 111 81; drag 111 321 111 81; tap 111 387; tap 111 450; \
+             set signal -90; wait 4000; expect diag LINK UP -90 DBM OUT OF RANGE; \
+             set signal -60; wait 100; expect diag LINK UP -60 DBM BATTERY",
+        );
+    }
 }
