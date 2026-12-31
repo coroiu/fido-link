@@ -39,3 +39,21 @@ test('the inks are the device\u2019s', () => {
   assert.ok(used.length > 8);
   for (const [, name, value] of used) assert.equal(value, inks.get(name), name);
 });
+
+test('the WiFi password is not shown', () => {
+  assert.match(read('../index.html'), /<input id="password"[^>]*class="secret"/);
+  assert.match(read('../style.css'), /^\.secret \{[^}]*-webkit-text-security: disc;/m);
+});
+
+test('a ticked box shows in forced colours', () => {
+  const forced = read('../style.css').split('@media (forced-colors: active)')[1];
+  assert.match(forced, /input\[type="checkbox"\][^{]*\{ appearance: auto; \}/);
+});
+
+test('errors, success and what is off each have their own look', () => {
+  const css = read('../style.css');
+  assert.match(css, /#message\.error:not\(:empty\) \{ background: var\(--bad\);/);
+  assert.match(css, /#message\.ok:not\(:empty\) \{ color: var\(--ok\); \}/);
+  assert.match(css, /strong\.off \{ color: var\(--metal\); \}/);
+  assert.match(css, /\.note \{[^}]*background: var\(--gold\);/);
+});

@@ -34,6 +34,8 @@ label, .row { display: flex; flex-wrap: wrap; justify-content: space-between; al
 input, select, button { font: inherit; color: inherit; border: 0; border-radius: 0; }
 input, select { appearance: none; background: var(--screen); padding: 0.4rem 0.6rem; min-width: 0; }
 input:not([type="radio"], [type="checkbox"]) { font-family: var(--prose); border-bottom: 3px solid var(--metal); }
+/* Not `type=password`: browsers then offer to save it as a login. */
+.secret { -webkit-text-security: disc; }
 select { padding-right: 2rem; color: var(--request); cursor: pointer;
   /* A stepped arrow, in place of the system's. */
   background:
@@ -57,7 +59,8 @@ button:disabled, fieldset:disabled button { background: var(--ground); color: va
 ol { padding-left: 2rem; }
 code { color: var(--request); }
 strong { font-weight: normal; color: var(--ok); }
-.note { text-align: center; color: var(--gold); }
+strong.off { color: var(--metal); }
+.note { text-align: center; padding: 0.75rem; background: var(--gold); color: var(--bg); }
 dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.25rem 1rem; }
 dt { color: var(--metal); }
 dd { margin: 0; overflow-wrap: anywhere; text-align: right; }
@@ -65,3 +68,12 @@ dd { margin: 0; overflow-wrap: anywhere; text-align: right; }
 #message { position: sticky; top: 0; z-index: 1; min-height: 1.5em; margin: 0; padding: 0.5rem; text-align: center;
   color: var(--gold); }
 #message:not(:empty) { background: var(--ground); }
+#message.ok:not(:empty) { color: var(--ok); }
+#message.error:not(:empty) { background: var(--bad); color: var(--bg); }
+/* The system's colours drop backgrounds and shadows, which is all that marks a
+   ticked box or an edge here. */
+@media (forced-colors: active) {
+  input[type="radio"], input[type="checkbox"], select { appearance: auto; }
+  input:checked { box-shadow: none; }
+  button, a, .note, #message:not(:empty) { border: 1px solid; }
+}

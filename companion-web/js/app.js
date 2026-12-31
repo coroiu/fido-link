@@ -31,10 +31,14 @@ let timer = null;
 /** Whether the message on screen is about the connection, so a good refresh clears it. */
 let stale = false;
 
-function say(text, fromRefresh = false) {
+/** `kind` is how it looks: `info` for progress, `ok` or `error`. */
+function say(text, kind = 'info', fromRefresh = false) {
   $('message').textContent = text;
+  $('message').className = kind;
   stale = fromRefresh;
 }
+
+const fail = (text) => say(text, 'error');
 
 function fill(select, choices) {
   select.replaceChildren(...choices.map(([value, label]) => new Option(label, value)));
@@ -49,9 +53,11 @@ function show(info) {
   $('screen-off').value = String(info.screenOffS);
   for (const [name, on] of [['approval', info.approval], ['range-lock', info.rangeLock]]) {
     $(name).textContent = on ? 'On' : 'Off';
+    $(name).className = on ? '' : 'off';
     $(`${name}-on`).hidden = on;
   }
   $('wifi').textContent = info.wifiSet ? 'Set' : 'Not set';
+  $('wifi').className = info.wifiSet ? '' : 'off';
 }
 
 const failure = (error) => (error instanceof NoAnswer ? NO_ANSWER : LOST);
@@ -61,11 +67,11 @@ async function refresh() {
   try {
     const answer = await current.request({ op: Op.GetInfo });
     if (current !== client) return;
-    if (answer.status !== Status.Ok) return say(TEXT[answer.status], true);
+    if (answer.status !== Status.Ok) return say(TEXT[answer.status], 'error', true);
     show(answer.info);
     if (stale) say('');
   } catch (error) {
-    if (current === client) say(failure(error), true);
+    if (current === client) say(failure(error), 'error', true);
   }
 }
 
@@ -79,10 +85,10 @@ async function change(request) {
       onAsking: () => say('On the key unit, hold for 3 seconds to confirm.'),
     });
     if (current !== client) return null;
-    say(TEXT[answer.status]);
+    say(TEXT[answer.status], answer.status === Status.Ok ? 'ok' : 'error');
     return answer.status;
   } catch (error) {
-    if (current === client) say(failure(error));
+    if (current === client) fail(failure(error));
     return null;
   } finally {
     if (current === client) {
@@ -111,7 +117,7 @@ function stop(text) {
   $('device').hidden = true;
   $('start').hidden = false;
   $('password').value = '';
-  say(text);
+  fail(text);
 }
 
 async function open(chosen) {
@@ -121,7 +127,7 @@ async function open(chosen) {
     device = chosen;
     start(transport);
   } catch {
-    say('Could not open the dongle. Unplug it and try again.');
+    fail('Could not open the dongle. Unplug it and try again.');
   }
 }
 
@@ -142,7 +148,7 @@ function wire() {
     const ssid = $('ssid').value;
     const password = $('password').value;
     if (!validWifi(ssid, password)) {
-      say('Use plain characters (no accents or emoji). Password: 8 to 63, or empty.');
+      fail('Use plain characters (no accents or emoji). Password: 8 to 63, or empty.');
       return;
     }
     const status = await change({ op: Op.SetWifi, ssid, password });
@@ -155,7 +161,7 @@ async function main() {
   // Another site's frame could trick a click here.
   if (window.top !== window.self) {
     $('start').hidden = true;
-    say('Open this page in its own tab.');
+    fail('Open this page in its own tab.');
     return;
   }
   wire();
@@ -168,7 +174,7 @@ async function main() {
   }
 
   if (!navigator.hid) {
-    say('This browser can’t use USB devices. Use Chrome or Edge.');
+    fail('This browser can’t use USB devices. Use Chrome or Edge.');
     return;
   }
   $('connect').hidden = false;
@@ -176,7 +182,7 @@ async function main() {
     try {
       await open(await hid.choose(navigator.hid));
     } catch {
-      say('Could not connect.');
+      fail('Could not connect.');
     }
   });
   navigator.hid.addEventListener('disconnect', (e) => {

@@ -91,6 +91,7 @@ test('the key unit is not flashed before 5V off is confirmed', async (t) => {
   confirm(true);
   await $('flash').listeners.click();
   assert.match($('message').textContent, /^Failed/);
+  assert.equal($('message').className, 'error');
   assert.equal($('safe').checked, false);
   assert.equal($('flash').disabled, true);
 });

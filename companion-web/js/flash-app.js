@@ -6,7 +6,11 @@ import { BOARDS, loadImages, Refused } from './images.js';
 const PORT_FILTER = { usbVendorId: 0x303a, usbProductId: 0x1001 };
 
 const $ = (id) => document.getElementById(id);
-const say = (text) => { $('message').textContent = text; };
+/** `kind` is how it looks: `info` for progress, `ok` or `error`. */
+const say = (text, kind = 'info') => {
+  $('message').textContent = text;
+  $('message').className = kind;
+};
 
 let images = null;
 let busy = false;
@@ -42,7 +46,7 @@ async function load() {
     $('revision').textContent = `Version ${manifest.revision}`;
     say('');
   } catch (error) {
-    if (board() === chosen) say(error instanceof Refused ? error.message : 'Could not load the firmware.');
+    if (board() === chosen) say(error instanceof Refused ? error.message : 'Could not load the firmware.', 'error');
   }
   ready();
 }
@@ -66,12 +70,12 @@ async function flash() {
     await flashBoard(loader, chosen, parts, {
       onProgress: (done) => say(`Flashing… ${Math.floor(100 * done)}%. Don’t unplug.`),
     });
-    say('Done. Press RESET.');
+    say('Done. Press RESET.', 'ok');
   } catch (error) {
     console.error(error);
     say(error instanceof Refused
       ? `${error.message} Nothing was written.`
-      : 'Failed. Put the board in download mode again and retry.');
+      : 'Failed. Put the board in download mode again and retry.', 'error');
   } finally {
     await transport.disconnect().catch(() => {});
     busy = false;
@@ -86,12 +90,12 @@ function main() {
   // Another site's frame could trick a click here.
   if (window.top !== window.self) {
     $('flasher').hidden = true;
-    say('Open this page in its own tab.');
+    say('Open this page in its own tab.', 'error');
     return;
   }
   if (!navigator.serial) {
     $('flasher').hidden = true;
-    say('This browser can’t flash. Use Chrome or Edge.');
+    say('This browser can’t flash. Use Chrome or Edge.', 'error');
     return;
   }
   for (const radio of document.querySelectorAll('input[name="board"]')) {
