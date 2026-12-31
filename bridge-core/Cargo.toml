@@ -1,0 +1,11 @@
+[package]
+name = "bridge-core"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Shared by the key unit (ESP-IDF, `std`) and the dongle (esp-hal, `no_std`):
+# no ESP dependencies and no allocator.
+[dependencies]
+
+[workspace]
