@@ -507,6 +507,58 @@ mod tests {
         assert!(relay.close().is_empty());
     }
 
+    /// What the authenticator is handed, until there is nothing more.
+    fn handed_out(relay: &mut KeyRelay) -> Vec<Report> {
+        core::iter::from_fn(|| relay.next_to_usb(T0)).collect()
+    }
+
+    /// The first packets arrive while requests need no approval, the rest after.
+    #[test]
+    fn turning_approval_on_mid_request_keeps_the_rest_of_it_from_the_authenticator() {
+        for command in [Command::CBOR, Command::MSG, Command::PING] {
+            let request = message(5, command, &[1; 200]);
+            for before in 1..request.len() {
+                // With the first packets already handed out, or still queued.
+                for hand_out in [false, true] {
+                    let mut relay = open();
+                    for &report in &request[..before] {
+                        assert_eq!(relay.from_link(report, T0), None);
+                    }
+                    let mut got = Vec::new();
+                    if hand_out {
+                        got = handed_out(&mut relay);
+                    }
+                    assert!(relay.set_approval(true).is_empty());
+                    for &report in &request[before..] {
+                        assert_eq!(relay.from_link(report, T0), None);
+                    }
+                    got.extend(handed_out(&mut relay));
+                    assert_eq!(got, request[..before]);
+                    assert_eq!(relay.asking(), None);
+                    // The authenticator gives the part it has up, and the
+                    // computer hears of it.
+                    let timeout = error_packet(5, ErrorCode::MSG_TIMEOUT);
+                    assert!(relay.from_usb(&timeout, T0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_ping_passes_whole_with_approval_on() {
+        let mut relay = KeyRelay::new();
+        relay.open();
+        let request = message(5, Command::PING, &[1; 200]);
+        let (last, start) = request.split_last().unwrap();
+        for &report in start {
+            assert_eq!(relay.from_link(report, T0), None);
+        }
+        assert_eq!(relay.next_to_usb(T0), None);
+        assert_eq!(relay.from_link(*last, T0), None);
+        assert_eq!(handed_out(&mut relay), request);
+        assert_eq!(relay.asking(), None);
+    }
+
     #[test]
     fn only_owed_replies_are_passed_on() {
         let mut relay = open();
