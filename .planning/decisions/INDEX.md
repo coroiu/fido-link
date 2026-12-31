@@ -4,3 +4,4 @@ One ADR per file, `YYYY-MM-DD-short-title.md`. Add a line here per file.
 
 - [2026-12-30 Stack and architecture](2026-12-30-stack-and-architecture.md)
 - [2026-12-30 Key unit screen](2026-12-30-key-unit-screen.md)
+- [2026-12-31 PIN on key](2026-12-31-pin-on-key.md)

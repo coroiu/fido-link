@@ -21,3 +21,14 @@ Use a YubiKey wirelessly: a dongle in the computer, a battery-powered key unit h
 ## Open
 - Radio: ESP-NOW or BLE.
 - YubiKey model and connector.
+
+## After the MVP bridge (in order)
+Added 2026-12-31. Starts after milestone 4; hardening (7) still goes last.
+
+1. Menu on the key unit touchscreen: screen timeout, brightness, PIN mode, cache time, pairing, battery.
+2. YubiKey management in the menu: set or change PIN, retries left, list and delete passkeys, info, reset.
+3. PIN on key mode (optional, off by default), with a 5 minute cache. See `decisions/2026-12-31-pin-on-key.md`.
+
+## Open questions (menu and PIN)
+- Do browsers and operating systems use built-in user verification instead of their own PIN box? Test before building PIN mode.
+- Entering PINs that contain letters.

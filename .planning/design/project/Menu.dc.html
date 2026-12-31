@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Menu screens</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<style>
+body{margin:0}
+a{color:#9ad1ff}a:hover{color:#fff}
+canvas{image-rendering:pixelated;display:block}
+</style>
+</helmet>
+<div style="width: 640px; height: 760px; box-sizing: border-box; padding: 32px; background: #15161c; color: #e8e8f0; font-family: ui-monospace, Menlo, monospace; display: flex; gap: 32px">
+  <canvas ref="{{ setBig }}" onClick="{{ tap }}" width="74" height="160" role="img" aria-label="Pixel art menu on the key unit for device and YubiKey settings" style="width: 296px; height: 640px; border: 1px solid #3a3c4a; flex: none; cursor: pointer"></canvas>
+  <div style="display: flex; flex-direction: column; gap: 8px; flex: 1">
+    <h1 style="margin: 0 0 12px; font-size: 20px">Menu</h1>
+    <sc-for list="{{ states }}" as="s" hint-placeholder-count="5">
+      <button type="button" onClick="{{ s.pick }}" aria-pressed="{{ s.on }}" style="min-height: 44px; border: 2px solid {{ s.line }}; background: #222430; color: #e8e8f0; font: inherit; cursor: pointer">{{ s.label }}</button>
+    </sc-for>
+    <span style="font-size: 13px; color: #a9abbb; margin-top: 12px">The screen can be tapped.</span>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":640,"height":760}}'>
+const FONT = {J:'11152',Q:'25563',V:'55552',X:'55255',Z:'71247','0':'75557','1':'26227','2':'71747','3':'71717','4':'55711','5':'74717','6':'74757','7':'71111','8':'75757','9':'75717','-':'00700',A:'25755',B:'65656',C:'34443',D:'65556',E:'74647',F:'74644',G:'34553',H:'55755',I:'72227',K:'55655',L:'44447',M:'57755',N:'65555',O:'25552',P:'65644',R:'65655',S:'34216',T:'72222',U:'55557',W:'55775',Y:'55222','.':'00002',' ':'00000','<':'12421','>':'42124','?':'71202'};
+const C = {bg:'#0d0f1f',panel:'#1c2040',metal:'#8b93b8',dark:'#2a2f52',req:'#4de1ff',gold:'#ffd75e',ok:'#6dff9c',bad:'#ff6b7a',text:'#e8e8f0'};
+
+class Component extends DCLogic {
+  state = { mode: 'root', digits: 0 };
+  setBig = (el) => { this.cv = el; this.draw(); };
+  componentDidMount() { this.draw(); }
+  componentDidUpdate() { this.draw(); }
+  rect(x, y, w, h, c) { this.g.fillStyle = c; this.g.fillRect(x, y, w, h); }
+  text(s, x, y, c, z = 1) {
+    for (const ch of s) {
+      const rows = FONT[ch] || FONT[' '];
+      for (let r = 0; r < 5; r++) for (let b = 0; b < 3; b++)
+        if (Number(rows[r]) & (4 >> b)) this.rect(x + b * z, y + r * z, z, z, c);
+      x += 4 * z;
+    }
+  }
+  mid(s, y, c, z = 1, cx = 37) { this.text(s, Math.round(cx - (s.length * 4 - 1) * z / 2), y, c, z); }
+  go(mode) { this.setState({ mode, digits: 0 }); }
+  at(e) { const r = this.cv.getBoundingClientRect(); return [(e.clientX - r.left) * 74 / r.width, (e.clientY - r.top) * 160 / r.height]; }
+
+  menus() {
+    return {
+      root: ['MENU', [['DEVICE', '', 'device'], ['YUBIKEY', '', 'yubikey']], null],
+      device: ['DEVICE', [['SCREEN OFF', '30 SEC'], ['BRIGHTNESS', '70'], ['PIN ON KEY', 'OFF'], ['PIN CACHE', '5 MIN'], ['PAIRING', '1 DONGLE'], ['BATTERY', '82']], 'root'],
+      yubikey: ['YUBIKEY', [['CHANGE PIN', '8 TRIES'], ['PASSKEYS', '2 SAVED', 'passkeys'], ['INFO', ''], ['RESET', 'ERASES ALL', 'reset']], 'root'],
+      passkeys: ['PASSKEYS', [['WEBAUTHN.IO', 'TESTUSER'], ['GITHUB.COM', 'EXAMPLE']], 'yubikey'],
+    };
+  }
+  draw() {
+    if (!this.cv) return;
+    this.g = this.cv.getContext('2d');
+    this.rect(0, 0, 74, 160, C.bg);
+    if (this.state.mode === 'reset') {
+      this.mid('ERASE ALL', 24, C.bad, 2);
+      this.mid('PASSKEYS', 38, C.bad, 2);
+      this.mid('THIS CANNOT', 62, C.text); this.mid('BE UNDONE', 70, C.text);
+      this.rect(4, 96, 66, 24, C.bad); this.mid('HOLD 3 SEC', 105, C.bg);
+      this.rect(4, 128, 66, 22, C.dark); this.mid('CANCEL', 137, C.text);
+      return;
+    }
+    const [title, rows, back] = this.menus()[this.state.mode];
+    this.rect(0, 0, 74, 16, C.panel);
+    this.mid(title, 6, C.gold);
+    rows.forEach(([name, value], i) => {
+      const y = 18 + i * 20;
+      this.rect(2, y, 70, 18, C.dark);
+      this.text(name, 5, y + (value ? 3 : 7), name === 'RESET' ? C.bad : C.text);
+      if (value) this.text(value, 5, y + 11, C.metal);
+    });
+    this.rect(2, 142, 70, 16, C.panel);
+    this.mid(back ? '< BACK' : 'CLOSE', 148, C.req);
+  }
+  tapped(x, y) {
+    if (this.state.mode === 'reset') { if (y >= 128) this.go('yubikey'); return; }
+    const [, rows, back] = this.menus()[this.state.mode];
+    if (y >= 142) { if (back) this.go(back); return; }
+    const row = rows[Math.floor((y - 18) / 20)];
+    if (row && row[2]) this.go(row[2]);
+  }
+
+  renderVals() {
+    return {
+      setBig: this.setBig,
+      tap: (e) => this.tapped(...this.at(e)),
+      states: [["root", "Menu"], ["device", "Device"], ["yubikey", "YubiKey"], ["passkeys", "Passkeys"], ["reset", "Reset"]].map(([id, label]) => ({
+        label, on: this.state.mode === id,
+        line: this.state.mode === id ? C.req : '#3a3c4a',
+        pick: () => this.go(id),
+      })),
+    };
+  }
+}
+</script>
+</body>
+</html>
