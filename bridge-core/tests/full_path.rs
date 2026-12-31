@@ -559,12 +559,7 @@ impl Rig {
             Op::DongleNotices => self.dongle_notices(),
             Op::Connect => self.connect(),
             Op::Wait(ms) => self.wait(ms),
-            // Not while a request is half way across: see
-            // `a_half_read_request_is_answered_when_the_key_goes`.
-            Op::Replug if self.outbox.is_empty() && self.to_key.is_empty() => {
-                self.replug_yubikey();
-            }
-            Op::Replug => {}
+            Op::Replug => self.replug_yubikey(),
             Op::Repair => {
                 self.repair();
             }
@@ -833,11 +828,9 @@ fn a_late_reply_after_a_reconnect_is_dropped_and_the_next_request_answered() {
     rig.check();
 }
 
-/// With approval on, `KeyRelay` keeps a request's first packets in the gate
-/// without counting it as owed, so `close` and `hold` drop it without an error
-/// and the computer waits until it gives up.
+/// With approval on, `KeyRelay` keeps a request's first packets in the gate, and
+/// still answers it when they are dropped.
 #[test]
-#[ignore = "known gap in key-unit-logic, see fido-link-931.28"]
 fn a_half_read_request_is_answered_when_the_key_goes() {
     let mut rig = connected();
     rig.request(0, Kind::Info, 100);

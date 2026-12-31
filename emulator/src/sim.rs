@@ -779,7 +779,8 @@ impl Platform for Board {
     }
 
     fn relay_approval(&mut self, on: bool) {
-        self.relay.set_approval(on);
+        let replies = self.relay.set_approval(on);
+        self.computer_gets(replies);
     }
 
     fn link_drops(&mut self) -> u32 {

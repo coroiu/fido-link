@@ -34,7 +34,7 @@ use bridge_core::ctaphid::{
 };
 use bridge_core::relay::{refusal, Outstanding};
 
-use crate::activity::Event;
+use crate::activity::{Event, Outcome};
 use crate::approval::{Ask, Gate, Gated};
 
 /// Reports held for the authenticator. The longest CTAPHID message is 129.
@@ -166,11 +166,14 @@ impl KeyRelay {
     }
 
     /// Whether registrations and sign-ins have to be approved on the key unit.
-    pub fn set_approval(&mut self, on: bool) {
-        if self.unasked == on {
-            self.unasked = !on;
-            self.gate.clear();
+    /// A change ends what waits for the user or is only partly read. Returns
+    /// what to send to the dongle for it.
+    pub fn set_approval(&mut self, on: bool) -> Vec<Report> {
+        if self.unasked != on {
+            return Vec::new();
         }
+        self.unasked = !on;
+        self.refuse_unsent(Outcome::Cancelled)
     }
 
     /// How many links have been lost, to tell one from the next.
@@ -188,7 +191,12 @@ impl KeyRelay {
         if !self.away() {
             return Vec::new();
         }
-        let (partial, held) = self.gate.refuse_all();
+        self.refuse_unsent(Outcome::Refused)
+    }
+
+    /// Answers what waits for the user or is only partly read.
+    fn refuse_unsent(&mut self, outcome: Outcome) -> Vec<Report> {
+        let (partial, held) = self.gate.refuse_all(outcome);
         let held = self.answer(held);
         partial.into_iter().chain(held).collect()
     }
@@ -303,12 +311,14 @@ impl KeyRelay {
     /// Drops everything queued and owed. Returns an error for each request the
     /// computer is waiting for.
     fn forget(&mut self) -> Vec<Report> {
-        self.gate.clear();
+        // A partly read request is not owed yet. What waits for the user is.
+        let (partial, _) = self.gate.refuse_all(Outcome::Cancelled);
+        let partial = partial.filter(|r| !self.outstanding.owes(cid(r)));
         self.to_usb.clear();
         self.cancels.clear();
         self.cancelled = Outstanding::new();
         self.sent = Outstanding::new();
-        self.outstanding.abort().collect()
+        self.outstanding.abort().chain(partial).collect()
     }
 
     /// The dongle is gone: give up what it was waiting for.
@@ -332,7 +342,6 @@ impl KeyRelay {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::activity::Outcome;
     use bridge_core::ctap2::Status;
     use bridge_core::ctaphid::{error_packet, init_request, ErrorCode, Exchange};
     use bridge_core::relay::{DongleRelay, FromHost, CHANNELS};
@@ -394,6 +403,41 @@ mod tests {
         assert!(relay.from_link(request(), T0).is_some());
         assert_eq!(relay.next_to_usb(T0).map(|r| r[63]), Some(0));
         assert_eq!(relay.next_to_usb(T0).map(|r| r[63]), Some(1));
+    }
+
+    #[test]
+    fn a_half_read_request_is_answered_when_approval_is_turned_off_or_the_key_goes() {
+        let ends: [fn(&mut KeyRelay) -> Vec<Report>; 3] =
+            [|r| r.set_approval(false), KeyRelay::close, KeyRelay::hold];
+        for end in ends {
+            let mut relay = KeyRelay::new();
+            relay.open();
+            let request = message(5, Command::CBOR, &[2; 100]);
+            assert_eq!(relay.from_link(request[0], T0), None);
+            assert_eq!(end(&mut relay), [other(5)]);
+            // The gate is empty: nothing is left to answer or to time out.
+            assert!(relay.close().is_empty());
+            assert_eq!(relay.poll(T0 + DRAIN_TIMEOUT), None);
+        }
+    }
+
+    #[test]
+    fn turning_approval_off_answers_what_waits() {
+        let mut relay = KeyRelay::new();
+        relay.open();
+        // `authenticatorReset`, which asks.
+        assert_eq!(
+            relay.from_link(message(5, Command::CBOR, &[7])[0], T0),
+            None
+        );
+        assert!(relay.asking().is_some());
+        assert!(relay.set_approval(true).is_empty());
+        assert!(relay.asking().is_some());
+        let denied = message(5, Command::CBOR, &[Status::OPERATION_DENIED.0]);
+        assert_eq!(relay.set_approval(false), denied);
+        assert_eq!(relay.asking(), None);
+        assert_eq!(relay.next_to_usb(T0), None);
+        assert!(relay.close().is_empty());
     }
 
     #[test]
