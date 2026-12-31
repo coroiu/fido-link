@@ -198,6 +198,8 @@ pub struct World {
     pub touches: VecDeque<Touch>,
     /// Reports the computer has sent through the dongle, not yet relayed.
     pub from_computer: VecDeque<Report>,
+    /// The link is lost and made again before the next pass.
+    pub drop_link: bool,
     /// What the relay has sent back to it, but for keepalives.
     pub to_computer: VecDeque<Report>,
     /// `CTAPHID_KEEPALIVE`s it got.
@@ -255,6 +257,7 @@ impl Default for World {
             buttons: [false; 3],
             touches: VecDeque::new(),
             from_computer: VecDeque::new(),
+            drop_link: false,
             to_computer: VecDeque::new(),
             keepalives: 0,
             relayed: 0,
@@ -663,8 +666,12 @@ impl Platform for Board {
         self.relay.set_approval(on);
     }
 
-    fn relay_out_of_range(&mut self, away: bool) {
-        let replies = self.relay.set_out_of_range(away);
+    fn link_drops(&mut self) -> u32 {
+        self.relay.link_drops()
+    }
+
+    fn relay_range(&mut self, lock: bool, near_on: Option<u32>) {
+        let replies = self.relay.set_range(lock, near_on);
         self.computer_gets(replies);
     }
 
@@ -830,6 +837,9 @@ impl Board {
 
     /// What the BLE and USB client tasks do, apart from the control loop.
     fn relay_reports(&mut self) {
+        if std::mem::take(&mut lock(&self.world).drop_link) {
+            self.relay.link_down(self.now());
+        }
         loop {
             let Some(report) = lock(&self.world).from_computer.pop_front() else {
                 break;

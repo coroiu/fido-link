@@ -216,6 +216,8 @@ impl Script {
                     return Err(format!("5V switched off {count} times with touch live").into());
                 }
             }
+            // Lost and back before the control loop looks; no time passes.
+            ["drop-link"] => lock(&self.sim.world).drop_link = true,
             ["expect", "keepalives"] => {
                 if std::mem::take(&mut lock(&self.sim.world).keepalives) == 0 {
                     return Err("the computer got no keepalive".into());
@@ -1722,6 +1724,20 @@ mod tests {
             "tap 111 240; tap 111 81; drag 111 321 111 81; tap 111 387; tap 111 450; \
              set signal -90; wait 4000; expect diag LINK UP -90 DBM OUT OF RANGE; \
              set signal -60; wait 100; expect diag LINK UP -60 DBM BATTERY",
+        );
+    }
+
+    #[test]
+    fn a_link_that_came_back_unseen_needs_a_strong_signal_again() {
+        let mut script = script();
+        run(&mut script, RANGE_LOCKED);
+        run(
+            &mut script,
+            "set signal -75; wait 100; drop-link; computer signin webauthn.io; \
+             expect computer error; expect prompt none; wait 5000; \
+             computer signin webauthn.io; expect computer error; \
+             expect log OUT OF RANGE; set signal -60; wait 100; \
+             computer signin webauthn.io; expect prompt signin webauthn.io",
         );
     }
 }

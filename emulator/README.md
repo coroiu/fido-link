@@ -86,6 +86,7 @@ END
 | `expect relayed N` | relayed reports that reached the YubiKey |
 | `expect pin DIGITS\|none`, `expect passkeys N` | what is on the fake YubiKey |
 | `set signal DBM\|none`, `set link-fault on\|off` | the link, for the diagnostics screen and the range lock |
+| `drop-link` | the link is lost and back before the next pass |
 | `expect diag WORDS` | what the diagnostics screen says, showing or not |
 | `expect log LINE / LINE` | the diagnostics log contains these, newest first |
 | `set light COUNTS`, `set light-fault on\|off` | the light sensor (starts at 4000) |

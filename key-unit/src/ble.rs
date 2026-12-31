@@ -170,10 +170,15 @@ pub fn set_approval(on: bool) {
     relay().set_approval(on);
 }
 
-/// Whether requests are refused because the dongle is out of range. For the
+/// How many links have been lost. For the control loop.
+pub fn link_drops() -> u32 {
+    relay().link_drops()
+}
+
+/// Whether the range lock is on, and on which link the dongle is near. For the
 /// control loop.
-pub fn set_out_of_range(away: bool) {
-    let replies = relay().set_out_of_range(away);
+pub fn set_range(lock: bool, near_on: Option<u32>) {
+    let replies = relay().set_range(lock, near_on);
     replies.into_iter().for_each(to_link);
 }
 
