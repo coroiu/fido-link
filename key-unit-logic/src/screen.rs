@@ -1,5 +1,5 @@
 //! What is on the panel, portrait: either the status screen (text) or the pixel
-//! art. Both redraw only what has changed.
+//! grid (art and menus). Both redraw only what has changed.
 
 use alloc::borrow::ToOwned;
 use alloc::format;
@@ -107,11 +107,17 @@ where
     /// Draws a frame of pixel art in place of the status screen. Text set
     /// meanwhile is kept for [`Screen::show_status`].
     pub fn show_scene(&mut self, scene: Scene, tick: u32) {
+        self.show_frame(|frame| frame.render(scene, tick));
+    }
+
+    /// [`Screen::show_scene`] for anything drawn on the pixel grid. `draw` must
+    /// cover the whole frame.
+    pub fn show_frame(&mut self, draw: impl FnOnce(&mut Frame)) {
         if !self.art {
             self.art = true;
             self.drawn_valid = false;
         }
-        self.next.render(scene, tick);
+        draw(&mut self.next);
         if let Err(e) = self.draw_frame() {
             log::warn!("display: {e:?}");
             // The panel is in an unknown state: redraw it all next time.
