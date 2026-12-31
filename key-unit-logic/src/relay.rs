@@ -11,7 +11,9 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::time::Duration;
 
-use bridge_core::ctaphid::{Command, Fragmenter, Packet, Report, TRANSACTION_TIMEOUT_MS};
+use bridge_core::ctaphid::{
+    Command, Fragmenter, Packet, Report, BROADCAST_CID, TRANSACTION_TIMEOUT_MS,
+};
 use bridge_core::relay::{refusal, Outstanding};
 
 /// Reports held for the authenticator. The longest CTAPHID message is 129.
@@ -86,7 +88,10 @@ impl KeyRelay {
             self.cancelled.extend(cid, millis(now + DRAIN_TIMEOUT));
             return false;
         }
-        self.outstanding.response(report)
+        // As in `DongleRelay::from_key`: broadcast replies carry a nonce, and
+        // several may be on their way at once, this board's own among them.
+        let owed = self.outstanding.response(report);
+        owed || cid == BROADCAST_CID
     }
 
     pub fn open(&mut self) {
@@ -104,16 +109,18 @@ impl KeyRelay {
 
     /// The dongle is gone: give up what it was waiting for.
     pub fn link_down(&mut self, now: Duration) {
-        // A request whose first report is still queued never left.
+        // A request whose first report is still queued never left. `CANCEL` and
+        // `ERROR` are not requests: one in the queue says nothing about that.
         let queued = &self.to_usb;
         let cancels = &mut self.cancels;
         self.outstanding.give_up(
             &mut self.cancelled,
             millis(now + DRAIN_TIMEOUT),
             |id| {
-                !queued
-                    .iter()
-                    .any(|r| matches!(Packet::parse(r), Packet::Init { cid, .. } if cid == id))
+                !queued.iter().any(|r| {
+                    matches!(Packet::parse(r), Packet::Init { cid, command, .. }
+                            if cid == id && command != Command::CANCEL && command != Command::ERROR)
+                })
             },
             |id| {
                 // An empty message: always one report.
@@ -272,6 +279,34 @@ mod tests {
         assert!(!relay.from_usb(&ping(1), T0));
         assert!(relay.from_usb(&ping(2), T0));
         assert!(relay.from_usb(&ping(100), T0));
+    }
+
+    #[test]
+    fn every_broadcast_reply_is_passed_on() {
+        let mut relay = open();
+        for nonce in [1, 2] {
+            relay.from_link(init_request(BROADCAST_CID, &[nonce; 8]));
+        }
+        // This board's own INIT, then the two the computer asked for.
+        for nonce in [9, 1, 2] {
+            assert!(relay.from_usb(&init_request(BROADCAST_CID, &[nonce; 8]), T0));
+        }
+    }
+
+    #[test]
+    fn a_queued_cancel_or_error_does_not_make_a_sent_request_unsent() {
+        for queued in [cancel(), error_packet(5, ErrorCode::OTHER)] {
+            let mut relay = open();
+            relay.from_link(cbor(0xa));
+            assert_eq!(relay.next_to_usb(T0), Some(cbor(0xa)));
+            relay.from_link(queued);
+            relay.link_down(T0);
+            assert_eq!(relay.next_to_usb(T0), Some(cancel()));
+            relay.from_link(cbor(0xb));
+            assert_eq!(relay.next_to_usb(T0), None);
+            assert!(!relay.from_usb(&cbor(0xa), T0));
+            assert_eq!(relay.next_to_usb(T0), Some(cbor(0xb)));
+        }
     }
 
     /// The reviewer's sequence, through both boards.

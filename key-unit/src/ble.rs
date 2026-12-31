@@ -124,8 +124,11 @@ fn run(queue: Receiver<Report>) {
         if let Err(e) = device.set_preferred_mtu(256) {
             warn!("BLE MTU: {e:?}");
         }
+        // The last client, kept until the next one is done with: NimBLE's task
+        // may still be returning from its disconnect callback.
+        let mut retired = None;
         loop {
-            if let Err(e) = session(device, &queue).await {
+            if let Err(e) = session(device, &queue, &mut retired).await {
                 warn!("BLE link: {e:?}");
             }
             relay().link_down(crate::uptime());
@@ -141,7 +144,11 @@ fn uuid(value: u128) -> BleUuid {
 }
 
 /// Finds the dongle and relays until the connection ends.
-async fn session(device: &mut BLEDevice, queue: &Receiver<Report>) -> Result<(), Error> {
+async fn session(
+    device: &mut BLEDevice,
+    queue: &Receiver<Report>,
+    retired: &mut Option<BLEClient>,
+) -> Result<(), Error> {
     let service = uuid(wire::SERVICE_UUID);
     let found = BLEScan::new()
         .active_scan(true)
@@ -164,13 +171,22 @@ async fn session(device: &mut BLEDevice, queue: &Receiver<Report>) -> Result<(),
     client.on_disconnect(move |_| flag.set());
 
     // NimBLE's own timeouts bound this: 30 s to connect, 30 s for the MTU.
-    let result = match client.connect(&address).await {
+    let connected = client.connect(&address).await;
+    // A failed MTU exchange leaves a connection behind.
+    let established = connected.is_ok() || client.connected();
+    let result = match connected {
         Ok(()) => relay_over(&mut client, service, queue, &lost).await,
         Err(e) => Err(e.into()),
     };
     // Whatever happened: dropping a client does not close its connection, and
     // the dongle would stay taken.
-    hang_up(&mut client, &lost);
+    if hang_up(&mut client, established, &lost) {
+        *retired = Some(client);
+    } else {
+        // A callback may still come, and it points into the client.
+        warn!("BLE connection did not close: keeping its client");
+        std::mem::forget(client);
+    }
     result
 }
 
@@ -219,19 +235,22 @@ impl Lost {
     }
 }
 
-fn hang_up(client: &mut BLEClient, lost: &Lost) {
+/// Disconnects. False if the end of an established connection was not seen in
+/// time, so the client must never be freed. Only the disconnect callback says
+/// that: `connected` turns false before NimBLE has called it.
+fn hang_up(client: &mut BLEClient, established: bool, lost: &Lost) -> bool {
     if let Err(e) = client.disconnect() {
         // Already being closed, by the setup limit or the other end.
         info!("BLE disconnect: {e:?}");
     }
     let deadline = crate::uptime() + HANG_UP_LIMIT;
-    while client.connected() && !lost.get() {
+    while established && !lost.get() {
         if crate::uptime() >= deadline {
-            warn!("BLE connection did not close");
-            return;
+            return false;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    true
 }
 
 /// Ends a connection that is not [`done`](Self::done) in time, which fails
