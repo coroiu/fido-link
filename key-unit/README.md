@@ -160,10 +160,15 @@ Limits:
   cancels. Delete and reset need a 3 s hold; reset also a touch on the YubiKey.
   PINs are not cached. A lost answer is reported as unknown, never resent.
 - Device: screen off time (15 s to
-  5 min, default 30 s), brightness (10 to 100, default 70), pairing (whether
+  5 min, default 30 s), brightness (automatic by default, or 10 to 100), pairing (whether
   one is stored), battery (percent, estimated from the voltage) and developer mode
   (with a confirmation), approval. Screen off time, brightness and approval are
   kept in NVS.
+- Automatic brightness follows the light sensor (LTR-553ALS-01, 0x23, on the
+  PMU's bus), 20 to 100 % in steps. The sensor is only read while 5V is
+  confirmed off; while 5V is on the level stays as it was. An approval prompt is
+  never below 30 %. The sensor stays measuring while the screen is dark (about
+  0.25 mA); put it in standby once the board sleeps.
 - The screen goes dark after that time without input, **only while 5V is
   confirmed off**. A touch then only wakes it; a button also does its job.
 - The touch controller (CST226SE, 0x5A, reset GPIO13) shares the PMU's I2C bus.
@@ -231,6 +236,9 @@ Battery connected. Note what you see at each step.
     previous one comes back.
 14. Backlight: brightness changes through its five steps and the screen goes
     dark on time. A V1.0 board only switches on and off.
+14a. Automatic brightness, 5V off: cover the sensor, then shine a lamp on it.
+    The screen dims and brightens in steps without visible blinking, and does
+    not hunt in steady light. The thresholds are uncalibrated.
 15a. Approval, with 5V on and the dongle linked: sign in on a test site. The
     question shows, `ALLOW` by tap works and 5V stays on. Deny by tap, by
     GPIO16 and by waiting 30 s. Press GPIO12 during a question: 5V goes off and

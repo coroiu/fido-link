@@ -5,6 +5,7 @@ extern crate alloc;
 
 pub mod app;
 pub mod approval;
+pub mod auto_brightness;
 pub mod battery;
 pub mod cst226se;
 pub mod demo;
@@ -14,6 +15,7 @@ pub mod diagnostics;
 pub mod fido;
 pub mod input;
 mod key_menu;
+pub mod ltr553;
 pub mod menu;
 pub mod pairing;
 pub mod prompt;

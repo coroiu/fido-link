@@ -29,6 +29,7 @@ use key_unit_logic::app::{self, App, Net, Platform, UsbEvent};
 use key_unit_logic::approval::Ask;
 use key_unit_logic::diagnostics::{self, Link};
 use key_unit_logic::input::Touch;
+use key_unit_logic::ltr553::{self, Ltr553};
 use key_unit_logic::relay::KeyRelay;
 use key_unit_logic::scene::Scene;
 use key_unit_logic::screen::{Line, Screen, PANEL_HEIGHT, PANEL_WIDTH};
@@ -168,12 +169,20 @@ pub struct World {
     /// The stored menu settings: brightness, seconds until the screen is dark
     /// and whether requests need approval.
     pub settings: (Option<u8>, Option<u16>, Option<u8>),
+    /// The stored automatic brightness setting.
+    pub auto_brightness: Option<u8>,
     /// The settings cannot be stored.
     pub store_fault: bool,
     /// What the backlight is set to, in percent.
     pub backlight: u8,
     /// What it was when 5V was last enabled.
     pub backlight_at_5v: Option<u8>,
+    /// What the light sensor measures, in counts.
+    pub light: u16,
+    /// The light sensor does not answer.
+    pub light_dead: bool,
+    /// Transfers to the light sensor while 5V was enabled.
+    pub light_with_5v: usize,
     pub image: Image,
     /// The network task stops making progress.
     pub net_stuck: bool,
@@ -225,9 +234,14 @@ impl Default for World {
             wifi: Wifi::Up,
             dev_mode: false,
             settings: (None, None, None),
+            auto_brightness: None,
             store_fault: false,
             backlight: 100,
             backlight_at_5v: None,
+            // A room, where automatic brightness gives 70 %.
+            light: 4000,
+            light_dead: false,
+            light_with_5v: 0,
             image: Image::Confirmed,
             net_stuck: false,
             boots: 0,
@@ -385,6 +399,44 @@ impl I2c for FakePmu {
     }
 }
 
+/// The LTR-553 as far as the driver uses it.
+pub struct FakeLight(Arc<Mutex<World>>);
+
+impl ErrorType for FakeLight {
+    type Error = ErrorKind;
+}
+
+impl I2c for FakeLight {
+    fn transaction(
+        &mut self,
+        address: u8,
+        operations: &mut [Operation<'_>],
+    ) -> Result<(), ErrorKind> {
+        let mut world = lock(&self.0);
+        if world.five_volts() {
+            world.light_with_5v += 1;
+        }
+        if world.light_dead || address != ltr553::ADDRESS {
+            return Err(ErrorKind::Other);
+        }
+        match operations {
+            [Operation::Write([register]), Operation::Read(out)] => {
+                let [low, high] = world.light.to_le_bytes();
+                // From 0x86: part, manufacturer, channel 1, channel 0, status.
+                let registers = [0x92, 0x05, 0, 0, low, high, 0];
+                let from = usize::from(register.wrapping_sub(0x86));
+                let values = registers
+                    .get(from..from + out.len())
+                    .ok_or(ErrorKind::Other)?;
+                out.copy_from_slice(values);
+            }
+            [Operation::Write([_, _])] => {}
+            _ => return Err(ErrorKind::Other),
+        }
+        Ok(())
+    }
+}
+
 /// A panel pixel as seen with the backlight at `percent`.
 pub fn lit(color: u32, percent: u8) -> u32 {
     let percent = u32::from(percent.min(100));
@@ -462,6 +514,7 @@ struct Board {
     /// What the fake YubiKey is receiving.
     requests: Reassembler<1024>,
     /// Clock time of this boot.
+    light: Ltr553<FakeLight>,
     booted: Duration,
     /// The network task runs.
     net: bool,
@@ -704,11 +757,17 @@ impl Platform for Board {
             Some(settings.screen_off_seconds()),
             Some(settings.approval().into()),
         );
+        world.auto_brightness = Some(settings.auto_brightness().into());
         Ok(())
     }
 
     fn set_backlight(&mut self, percent: u8) {
         lock(&self.world).backlight = percent;
+    }
+
+    fn ambient_light(&mut self) -> Option<u16> {
+        let now = self.now().saturating_sub(self.booted);
+        self.light.read(now)
     }
 
     fn keep_image(&mut self) -> Result<(), String> {
@@ -886,6 +945,7 @@ impl Sim {
                     world.settings.0,
                     world.settings.1,
                     world.settings.2,
+                    world.auto_brightness,
                 ),
             };
             (boot, world.dev_mode && world.wifi != Wifi::Off)
@@ -908,6 +968,7 @@ impl Sim {
             channels: 0,
             requests: Reassembler::new(),
             booted,
+            light: Ltr553::new(FakeLight(world.clone())),
             net,
             job: None,
             last_beat: Duration::ZERO,

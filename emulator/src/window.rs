@@ -31,6 +31,7 @@ I         PMU not answering
 S         5V stuck on
 W         WiFi off / down / up
 Up, Down  battery voltage
+Left, Right  less, more light on the sensor
 R         reset
 G         the computer asks for a sign-in
 H         the computer asks for a registration
@@ -103,6 +104,8 @@ pub fn run(double: bool) -> Result<(), Box<dyn Error>> {
                             Wifi::Up => Wifi::Off,
                         }
                     }
+                    Key::Left => world.light /= 4,
+                    Key::Right => world.light = world.light.max(16).saturating_mul(4),
                     Key::Up => world.battery_mv = (world.battery_mv + 100).min(4400),
                     Key::Down => {
                         world.battery_mv = world.battery_mv.saturating_sub(100).max(2400);
@@ -148,7 +151,7 @@ fn send<E>(world: &mut World, data: Result<Vec<u8>, E>) {
 /// The fake states, for the title bar.
 fn describe(world: &World) -> String {
     let mut title = format!(
-        "5V {} | cable {} | key {} | WiFi {:?} | dev {} | {:?} | {} mV",
+        "5V {} | cable {} | key {} | WiFi {:?} | dev {} | {:?} | {} mV | light {}",
         if world.five_volts() { "ON" } else { "off" },
         if world.cable { "in" } else { "out" },
         if world.yubikey { "in" } else { "out" },
@@ -156,6 +159,7 @@ fn describe(world: &World) -> String {
         if world.dev_mode { "on" } else { "off" },
         world.image,
         world.battery_mv,
+        world.light,
     );
     for (set, name) in [
         (world.boost_fault, "boost fault"),
