@@ -4,8 +4,10 @@
 //! never logged. How each request ended is handed to the control loop for the
 //! [activity log](crate::activity).
 //!
-//! `CTAPHID_CBOR` and `CTAPHID_MSG` messages are reassembled here first, so the
-//! authenticator sees nothing of one until all of it has been read.
+//! `CTAPHID_CBOR`, `CTAPHID_MSG` and `CTAPHID_PING` messages are reassembled
+//! here first, so the authenticator sees nothing of one until all of it has been
+//! read. Any other continuation packet is dropped: it could belong to a request
+//! whose start was passed on while approval was off.
 //!
 //! Only `PING`, `MSG`, `CBOR`, `LOCK`, `WINK`, `INIT` and `CANCEL` reach the
 //! authenticator; vendor and other commands are refused. After a denial or a
@@ -38,7 +40,7 @@ use crate::activity::{Event, Outcome};
 /// How long the user has.
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(30);
 pub const KEEPALIVE_PERIOD: Duration = Duration::from_millis(100);
-/// Longest `CBOR` or `MSG` request taken. More than a YubiKey accepts.
+/// Longest `CBOR`, `MSG` or `PING` request taken. More than a YubiKey accepts.
 pub const MAX_REQUEST: usize = 4096;
 /// Longest wait for the next packet of a request.
 const FRAGMENT_TIMEOUT: Duration = Duration::from_millis(TRANSACTION_TIMEOUT_MS as u64);
@@ -265,10 +267,7 @@ impl Gate {
             Packet::Continuation { cid, .. } if self.partial.pending_cid() == Some(cid) => {
                 self.collect(report, now)
             }
-            Packet::Continuation { cid, .. } if self.held_channel() == Some(cid) => {
-                Gated::Reply(None)
-            }
-            Packet::Continuation { .. } => Gated::Pass,
+            Packet::Continuation { .. } => Gated::Reply(None),
         }
     }
 
@@ -298,10 +297,10 @@ impl Gate {
         if self.held_channel().is_some() {
             return Gated::Reply(Some(error_packet(cid, ErrorCode::CHANNEL_BUSY)));
         }
-        if command == Command::CBOR || command == Command::MSG {
+        if [Command::CBOR, Command::MSG, Command::PING].contains(&command) {
             return self.collect(report, now);
         }
-        if ![Command::PING, Command::LOCK, Command::WINK].contains(&command) {
+        if ![Command::LOCK, Command::WINK].contains(&command) {
             if self.partial.pending_cid() == Some(cid) {
                 self.partial.reset();
             }
@@ -326,7 +325,9 @@ impl Gate {
             Err(e) => return Gated::Reply(Some(error_packet(e.cid, e.code))),
         };
         let (cid, command) = (message.cid, message.command);
-        let class = if command == Command::MSG {
+        let class = if command == Command::PING {
+            Class::Forward
+        } else if command == Command::MSG {
             approval::u2f(message.data)
         } else {
             approval::ctap2(message.data)
