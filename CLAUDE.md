@@ -298,7 +298,9 @@ This protocol applies when ending a Beads implementation workflow. It is subordi
 
 ## Build & Test
 
-CI (`.github/workflows/ci.yml`, Rust 1.98.0) runs these in `bridge-core`, `key-unit-logic`, `emulator` and `dev-push`:
+CI (`.github/workflows/ci.yml`) runs on every push that changes more than notes (`**.md`, `.beads/`, `.claude/`, `.planning/`, `.research/`). Nothing in it runs on a board.
+
+Host crates (`bridge-core`, `key-unit-logic`, `emulator`, `dev-push`, `ble-peer`; Rust 1.98.0), in each:
 
 ```bash
 cargo fmt --check
@@ -306,12 +308,17 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 ```
 
-Not in CI:
+`dongle` (toolchain `esp-1.100`, see `dongle/README.md`):
 
-- `ble-peer`: `cargo test` (macOS).
-- `dongle`: `cargo +stable test --lib --features dev --target aarch64-apple-darwin`. Firmware: `tools/flash.sh` also flashes; toolchain `esp-1.100`, see `dongle/README.md`.
-- `key-unit`: `. ~/export-esp.sh && cargo build --release` (toolchain `esp`, ESP-IDF v5.5.5), see `key-unit/README.md`.
-- UI without a board: `emulator/README.md`.
+- Library on the host: `cargo +stable clippy --lib --tests --locked --features dev --target aarch64-apple-darwin -- -D warnings`, then the same with `test --lib` instead of `clippy --lib --tests` and no `-- -D warnings`.
+- Firmware: `cargo fmt --check`; `cargo clippy --release --locked -- -D warnings`, also with `--features dev` and `--features plaintext-link`; `cargo build --release --locked`, also with `--features dev`.
+- `dongle/tools/flash.sh` also flashes.
+
+`key-unit` (toolchain `esp`, `. ~/export-esp.sh`, see `key-unit/README.md`):
+
+- `cargo fmt --check`; `cargo build --release --locked`; `cargo clippy --release --locked -- -D warnings`, also with `--features plaintext-link`.
+
+UI without a board: `emulator/README.md`.
 
 ## Architecture Overview
 
