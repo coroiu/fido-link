@@ -98,7 +98,14 @@ impl Item {
                 };
                 Row::new("SCREEN OFF", value)
             }
-            Item::Brightness => Row::new("BRIGHTNESS", format!("{}", info.settings.brightness())),
+            Item::Brightness => Row::new(
+                "BRIGHTNESS",
+                if info.settings.auto_brightness() {
+                    String::from("AUTO")
+                } else {
+                    format!("{}", info.settings.brightness())
+                },
+            ),
             Item::Pairing => Row::new(
                 "PAIRING",
                 if info.paired { "1 DONGLE" } else { "NO DONGLE" },
@@ -573,10 +580,10 @@ mod tests {
         let mut menu = open();
         assert_eq!(
             values(&menu),
-            ["30 SEC", "70", "NO DONGLE", "?", "OFF", "ON"]
+            ["30 SEC", "AUTO", "NO DONGLE", "?", "OFF", "ON"]
         );
         menu.set_info(Info {
-            settings: Settings::from_stored(Some(100), Some(300), Some(0)),
+            settings: Settings::from_stored(Some(100), Some(300), Some(0), Some(0)),
             dev_mode: true,
             battery: Some(82),
             paired: true,

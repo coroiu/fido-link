@@ -30,6 +30,7 @@ cargo run --release              # add `-- --double` for twice the size
 | `S` | 5V stuck on |
 | `W` | WiFi off / down / up |
 | Up, Down | battery voltage |
+| Left, Right | less, more light on the sensor |
 | `R` | reset (the PMU keeps its registers) |
 | `G`, `H` | the computer asks for a sign-in, a registration (answer on screen) |
 | `P` | save `target/screenshot-N.png` |
@@ -85,6 +86,8 @@ END
 | `expect pin DIGITS\|none`, `expect passkeys N` | what is on the fake YubiKey |
 | `set signal DBM\|none`, `set link-fault on\|off` | the link, for the diagnostics screen |
 | `expect diag WORDS` | what the diagnostics screen says, showing or not |
+| `set light COUNTS`, `set light-fault on\|off` | the light sensor (starts at 4000) |
+| `expect light quiet` | the light sensor was never touched with 5V on |
 | `set battery MV`, `set wifi off\|down\|up` | `off` is a build without WiFi credentials; `up` at start |
 | `reset` | restart the firmware |
 | `shot PATH` | write the panel as PNG |

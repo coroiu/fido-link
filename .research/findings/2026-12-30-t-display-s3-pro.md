@@ -8,6 +8,7 @@ Sources: https://github.com/Xinyuan-LilyGO/T-Display-S3-Pro (README, examples/US
 - ESP32-S3R8, 16 MB flash, 8 MB OPI PSRAM. Listed battery: 470 mAh, ACHL 1.2 mm connector.
 - PMU SY6970, I2C 0x6A, SDA GPIO5, SCL GPIO6 (bus shared with touch and light sensor).
 - Schematic: PMU bus pin = USB-C VBUS, no switch or diode. D-/D+ = GPIO19/20 via 22R. CC1 and CC2 have 5.1K to ground (device-side resistors).
+- Light sensor LTR-553ALS-01, I2C 0x23, interrupt GPIO21 (LilyGO `examples/LTR553ALS_Sensor`; registers from Lite-On DS86-2014-0007, shipped as `datasheet/C492375.PDF.pdf`). Added 2026-12-31.
 - Buttons: GPIO0 (BOOT), GPIO12, GPIO16. 12 and 16 are candidates for deep-sleep wake.
 - Display ST7796U 480x222: CS 39, RST 47, DC 9, backlight 48, MISO 8, MOSI 17, SCK 18. Touch CST226SE, reset GPIO13.
 - UART on a QWIIC connector: GPIO43/44.

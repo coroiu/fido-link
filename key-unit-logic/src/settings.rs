@@ -3,8 +3,10 @@
 
 use core::time::Duration;
 
-/// Brightness choices, in percent. A tap goes to the next one.
+/// Manual brightness choices, in percent. A tap goes to the next one; after the
+/// last comes automatic.
 const BRIGHTNESS: [u8; 5] = [10, 30, 50, 70, 100];
+/// Also what automatic brightness shows while the sensor gives nothing.
 const DEFAULT_BRIGHTNESS: u8 = 70;
 /// Idle time choices before the screen goes dark, in seconds.
 const SCREEN_OFF: [u16; 4] = [15, 30, 60, 300];
@@ -16,6 +18,7 @@ pub const BACKLIGHT_LEVELS: u8 = 16;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
     brightness: u8,
+    auto_brightness: bool,
     screen_off_s: u16,
     approval: bool,
 }
@@ -24,6 +27,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             brightness: DEFAULT_BRIGHTNESS,
+            auto_brightness: true,
             screen_off_s: DEFAULT_SCREEN_OFF,
             approval: true,
         }
@@ -37,6 +41,7 @@ impl Settings {
         brightness: Option<u8>,
         screen_off_s: Option<u16>,
         approval: Option<u8>,
+        auto_brightness: Option<u8>,
     ) -> Self {
         let default = Self::default();
         Self {
@@ -48,6 +53,7 @@ impl Settings {
                 .unwrap_or(default.screen_off_s),
             // Only a stored "off" switches it off.
             approval: approval != Some(0),
+            auto_brightness: auto_brightness != Some(0),
         }
     }
 
@@ -63,7 +69,12 @@ impl Settings {
         }
     }
 
-    /// In percent, never zero.
+    /// Whether the brightness follows the light sensor.
+    pub fn auto_brightness(self) -> bool {
+        self.auto_brightness
+    }
+
+    /// The manual brightness, in percent, never zero.
     pub fn brightness(self) -> u8 {
         self.brightness
     }
@@ -79,8 +90,17 @@ impl Settings {
     }
 
     pub fn next_brightness(self) -> Self {
+        let [darkest, .., brightest] = BRIGHTNESS;
+        let (auto_brightness, brightness) = if self.auto_brightness {
+            (false, darkest)
+        } else if self.brightness == brightest {
+            (true, DEFAULT_BRIGHTNESS)
+        } else {
+            (false, after(&BRIGHTNESS, self.brightness))
+        };
         Self {
-            brightness: after(&BRIGHTNESS, self.brightness),
+            auto_brightness,
+            brightness,
             ..self
         }
     }
@@ -149,14 +169,19 @@ mod tests {
 
     #[test]
     fn stored_values_that_are_not_choices_become_the_defaults() {
-        assert_eq!(Settings::from_stored(None, None, None), Settings::default());
         assert_eq!(
-            Settings::from_stored(Some(0), Some(0), Some(7)),
+            Settings::from_stored(None, None, None, None),
+            Settings::default()
+        );
+        assert_eq!(
+            Settings::from_stored(Some(0), Some(0), Some(7), Some(7)),
             Settings::default()
         );
         assert!(Settings::default().approval());
-        assert!(!Settings::from_stored(None, None, Some(0)).approval());
-        let stored = Settings::from_stored(Some(30), Some(300), None);
+        assert!(!Settings::from_stored(None, None, Some(0), None).approval());
+        assert!(Settings::default().auto_brightness());
+        let stored = Settings::from_stored(Some(30), Some(300), None, Some(0));
+        assert!(!stored.auto_brightness());
         assert_eq!(stored.brightness(), 30);
         assert_eq!(stored.screen_off(), Duration::from_secs(300));
     }
@@ -164,12 +189,15 @@ mod tests {
     #[test]
     fn choices_cycle() {
         let mut settings = Settings::default();
-        let mut seen = [0; 5];
+        let mut seen = [None; 6];
         for slot in &mut seen {
             settings = settings.next_brightness();
-            *slot = settings.brightness();
+            *slot = (!settings.auto_brightness()).then(|| settings.brightness());
         }
-        assert_eq!(seen, [100, 10, 30, 50, 70]);
+        assert_eq!(
+            seen,
+            [Some(10), Some(30), Some(50), Some(70), Some(100), None]
+        );
         for wanted in [60, 300, 15, 30] {
             settings = settings.next_screen_off();
             assert_eq!(settings.screen_off_seconds(), wanted);

@@ -36,6 +36,7 @@ use key_unit_logic::cst226se::{self, Cst226se};
 use key_unit_logic::devmode;
 use key_unit_logic::diagnostics::Link;
 use key_unit_logic::fido::Report;
+use key_unit_logic::ltr553::Ltr553;
 use key_unit_logic::screen::Line;
 use key_unit_logic::settings::Settings;
 use key_unit_logic::sy6970::Sy6970;
@@ -66,9 +67,12 @@ const SETTING: &str = "on";
 const BRIGHTNESS: &str = "bright";
 const SCREEN_OFF: &str = "screen_off";
 const APPROVAL: &str = "approve";
+const AUTO_BRIGHTNESS: &str = "autobright";
 const PMU_TIMEOUT: Duration = Duration::from_millis(100);
 /// Short, so that a stuck touch controller does not hold up the loop.
 const TOUCH_TIMEOUT: Duration = Duration::from_millis(30);
+/// Short, as for touch: the light sensor is read from the loop.
+const LIGHT_TIMEOUT: Duration = Duration::from_millis(30);
 /// A hung image on trial is reset after the control loop's own deadline.
 const TRIAL_BACKSTOP: Duration = Duration::from_secs(60);
 
@@ -142,6 +146,8 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
         bus.with_timeout(TOUCH_TIMEOUT),
         PinDriver::output(AnyIOPin::from(pins.gpio13))?,
     )));
+    // Nothing is sent to it until the control loop finds 5V off.
+    let light = Ltr553::new(bus.with_timeout(LIGHT_TIMEOUT));
     let mut guard = OffOnDrop(Sy6970::new(bus, FreeRtos));
     // It runs with 5V on while a request waits for approval, and must not be
     // able to jam the switching off.
@@ -178,7 +184,11 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
     // Developer mode carries only logs and updates, so its failure is not
     // fatal. A new image that cannot start it is rolled back.
     // What is left of forgetting a pairing, before anything has NVS open.
-    pairing_store::finish_forget(SETTINGS, &[SETTING, BRIGHTNESS, APPROVAL], &[SCREEN_OFF]);
+    pairing_store::finish_forget(
+        SETTINGS,
+        &[SETTING, BRIGHTNESS, APPROVAL, AUTO_BRIGHTNESS],
+        &[SCREEN_OFF],
+    );
     let nvs = EspDefaultNvsPartition::take()
         .map_err(|e| warn!("NVS: {e}"))
         .ok();
@@ -228,6 +238,12 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
                 .ok()
                 .flatten()
         }),
+        stored.and_then(|s| {
+            s.get_u8(AUTO_BRIGHTNESS)
+                .map_err(|e| warn!("settings: {e}"))
+                .ok()
+                .flatten()
+        }),
     );
     let boot = app::Boot {
         dev_mode: on,
@@ -256,6 +272,7 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
         usb_rx,
         settings,
         backlight,
+        light,
         net,
         job: None,
     };
@@ -292,6 +309,7 @@ struct Board {
     usb_rx: Receiver<usb_host::Event>,
     settings: Option<EspDefaultNvs>,
     backlight: Backlight,
+    light: Ltr553<Bus>,
     /// The network thread is running.
     net: bool,
     /// The YubiKey menu job running.
@@ -417,6 +435,7 @@ impl Platform for Board {
             .set_u8(BRIGHTNESS, settings.brightness())
             .and_then(|()| store.set_u16(SCREEN_OFF, settings.screen_off_seconds()))
             .and_then(|()| store.set_u8(APPROVAL, settings.approval().into()))
+            .and_then(|()| store.set_u8(AUTO_BRIGHTNESS, settings.auto_brightness().into()))
             .map_err(|e| e.to_string())
     }
 
@@ -424,6 +443,10 @@ impl Platform for Board {
         if let Err(e) = self.backlight.set(percent) {
             warn!("backlight: {e}");
         }
+    }
+
+    fn ambient_light(&mut self) -> Option<u16> {
+        self.light.read(uptime())
     }
 
     fn keep_image(&mut self) -> Result<(), String> {

@@ -197,6 +197,12 @@ impl Script {
                     return Err(format!("backlight is {percent}").into());
                 }
             }
+            ["expect", "light", "quiet"] => {
+                let count = lock(&self.sim.world).light_with_5v;
+                if count != 0 {
+                    return Err(format!("{count} light sensor transfers with 5V on").into());
+                }
+            }
             ["expect", "pin", value] => {
                 let pin = lock(&self.sim.world).key.pin.clone();
                 let wanted = (*value != "none").then(|| sha(value.as_bytes())[..16].to_vec());
@@ -335,6 +341,8 @@ impl Script {
                 "stuck-on" => world.stuck_on = switch(value)?,
                 "net-stuck" => world.net_stuck = switch(value)?,
                 "battery" => world.battery_mv = value.parse()?,
+                "light" => world.light = value.parse()?,
+                "light-fault" => world.light_dead = switch(value)?,
                 "store-fault" => world.store_fault = switch(value)?,
                 "signal" if value == "none" => world.signal = None,
                 "signal" => world.signal = Some(value.parse()?),
@@ -637,8 +645,67 @@ mod tests {
     fn brightness_is_applied_and_survives_a_reset() {
         run(
             &mut script(),
-            "expect backlight 70; tap 111 240; tap 111 81; tap 111 141; expect backlight 100; \
-             tap 111 141; expect backlight 10; reset; expect backlight 10",
+            "expect backlight 70; tap 111 240; tap 111 81; tap 111 141; expect backlight 10; \
+             tap 111 141; expect backlight 30; reset; expect backlight 30",
+        );
+    }
+
+    #[test]
+    fn brightness_follows_the_light_until_set_by_hand() {
+        let mut script = script();
+        run(
+            &mut script,
+            "wait 1000; expect backlight 70; set light 0; wait 15000; expect backlight 20; \
+             set light 60000; wait 9000; press boot; expect backlight 100",
+        );
+        // A short press of BOOT does nothing but keep the screen lit.
+        // A sensor that stops answering leaves the last level.
+        run(
+            &mut script,
+            "set light-fault on; set light 0; wait 12000; press boot; expect backlight 100; \
+             set light-fault off; wait 20000; press boot; expect backlight 20",
+        );
+        // By hand, the light no longer matters; after 100 it is automatic again.
+        run(
+            &mut script,
+            "tap 111 240; tap 111 81; tap 111 141; expect backlight 10; set light 60000; \
+             wait 9000; expect backlight 10; tap 111 141; tap 111 141; tap 111 141; tap 111 141; \
+             expect backlight 100; set light 0; tap 111 141; wait 15000; expect backlight 20",
+        );
+    }
+
+    #[test]
+    fn waking_shows_the_level_for_the_light_now() {
+        run(
+            &mut script(),
+            "wait 31000; expect backlight 0; set light 0; wait 15000; expect backlight 0; \
+             press demo; expect backlight 20",
+        );
+    }
+
+    #[test]
+    fn the_light_sensor_is_left_alone_while_5v_is_on() {
+        run(
+            &mut script(),
+            "wait 1000; press power; expect 5v on; set light 0; wait 20000; \
+             expect backlight 70; expect light quiet; press demo; expect 5v off; wait 15000; \
+             expect backlight 20; press power; expect 5v on; expect light quiet",
+        );
+    }
+
+    #[test]
+    fn a_question_in_a_dark_room_stays_readable() {
+        run(
+            &mut script(),
+            "set light 0; wait 15000; press power; wait 200; expect backlight 20; \
+             computer signin webauthn.io; expect prompt signin webauthn.io; expect backlight 30; \
+             expect light quiet",
+        );
+        // The same with a manual brightness below the minimum.
+        run(
+            &mut script(),
+            "tap 111 240; tap 111 81; tap 111 141; press power; wait 200; expect backlight 10; \
+             computer signin webauthn.io; expect prompt signin webauthn.io; expect backlight 30",
         );
     }
 
@@ -646,7 +713,7 @@ mod tests {
     fn a_failed_store_is_reported_and_not_kept() {
         run(
             &mut script(),
-            "set store-fault on; tap 111 240; tap 111 81; tap 111 141; expect backlight 100; \
+            "set store-fault on; tap 111 240; tap 111 81; tap 111 141; expect backlight 10; \
              expect text Settings not saved; reset; expect backlight 70",
         );
     }

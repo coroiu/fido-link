@@ -17,6 +17,7 @@ use embedded_hal::i2c::I2c;
 use log::{error, info, warn};
 
 use crate::approval::Ask;
+use crate::auto_brightness::{AutoBrightness, READ_PERIOD};
 use crate::battery::LowBattery;
 use crate::demo::{self, Action, Demo, Supply};
 use crate::devmode::{self, LongPress, Trial, Verdict};
@@ -50,6 +51,8 @@ const WARNINGS: [&str; 3] = [REFUSED, FAILED, FAULT];
 const DEV_OFF: &str = "Dev mode off. Hold BOOT 3 s";
 /// How long the reason for a reboot stays readable.
 const REBOOT_NOTICE: Duration = Duration::from_millis(500);
+/// An approval prompt is never dimmer than this, whatever is set or measured.
+const PROMPT_MIN_PERCENT: u8 = 30;
 /// From 5V on to the YubiKey answering `INIT`, for a menu job.
 const KEY_TIMEOUT: Duration = Duration::from_secs(10);
 /// For a whole job, which is longer than the YubiKey waits for a touch.
@@ -169,6 +172,10 @@ pub trait Platform {
     fn store_settings(&mut self, settings: Settings) -> Result<(), String>;
     /// In percent; 0 switches the backlight off.
     fn set_backlight(&mut self, percent: u8);
+    /// The light sensor's counts, without waiting; `None` if there is no new
+    /// reading. It shares the PMU's bus, so this is only called with 5V
+    /// confirmed off.
+    fn ambient_light(&mut self) -> Option<u16>;
     /// Keeps the running image, which was on trial.
     fn keep_image(&mut self) -> Result<(), String>;
     /// Restarts the board. Only called with 5V confirmed off.
@@ -306,6 +313,9 @@ pub struct App {
     last_input: Duration,
     /// What the backlight was last set to.
     backlight: Option<u8>,
+    /// Holds its level while 5V is on: the sensor is not read then.
+    auto: AutoBrightness,
+    next_light: Duration,
     next_health: Duration,
     next_retry: Duration,
     warned: bool,
@@ -358,6 +368,8 @@ impl App {
             touched: false,
             last_input: Duration::ZERO,
             backlight: None,
+            auto: AutoBrightness::default(),
+            next_light: Duration::ZERO,
             next_health: Duration::ZERO,
             next_retry: Duration::ZERO,
             warned: false,
@@ -719,6 +731,18 @@ impl App {
         if !self.menu_allowed {
             self.menu.close();
         }
+        // With 5V confirmed off and the PMU answering, nothing on its bus can
+        // be in the way of a switch-off.
+        if self.state == State::Off
+            && pmu.is_ready()
+            && self.run.is_none()
+            && now >= self.next_light
+        {
+            self.next_light = now + READ_PERIOD;
+            if let Some(counts) = board.ambient_light() {
+                self.auto.reading(counts);
+            }
+        }
         let keep_lit = input || warning || self.run.is_some() || self.prompt.is_some();
         self.light(board, supply, keep_lit, now);
         if self.asleep {
@@ -955,13 +979,20 @@ impl App {
             self.last_input = now;
         }
         self.asleep = now.saturating_sub(self.last_input) >= self.settings.screen_off();
-        let percent = if self.asleep {
-            0
-        } else {
-            self.settings.brightness()
-        };
+        // Also while dark, so that waking shows the level for the light now.
+        let auto = self.auto.percent(now);
+        let mut percent = auto
+            .filter(|_| self.settings.auto_brightness())
+            .unwrap_or(self.settings.brightness());
+        if self.prompt.is_some() {
+            percent = percent.max(PROMPT_MIN_PERCENT);
+        }
+        if self.asleep {
+            percent = 0;
+        }
         if self.backlight != Some(percent) {
             self.backlight = Some(percent);
+            info!("backlight {percent} %, light {:?}", self.auto.counts());
             board.set_backlight(percent);
         }
     }
