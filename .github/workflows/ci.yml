@@ -1,7 +1,7 @@
 name: CI
 
-# The repository is private, so runner minutes cost: pushes that only touch
-# notes are skipped, and a newer push to a branch cancels the run before it.
+# Pushes that only touch notes are skipped, and a newer push to a branch
+# cancels the run before it.
 on:
   push:
     paths-ignore: ["**.md", ".beads/**", ".claude/**", ".planning/**", ".research/**"]

@@ -684,3 +684,110 @@ fn prf_is_offered_and_seen_only_when_asked_for() {
     });
     assert_eq!(key.handle(&get).name, "getAssertion with hmac-secret (PRF)");
 }
+
+/// `ble-peer serve --no-token` (profile A), or with `--with-pin` (profile B).
+fn no_token_key(verification: Verification) -> Authenticator {
+    let mut key = key(verification);
+    key.withdraw_token();
+    key
+}
+
+#[test]
+fn no_token_profiles_offer_uv_alone() {
+    for (verification, pin) in [
+        (Verification::Uv, None),
+        (Verification::UvAndPin, Some(true)),
+    ] {
+        let response = no_token_key(verification).handle(&[0x04]).response;
+        for absent in ["FIDO_2_1", "pinUvAuthToken"] {
+            assert!(
+                !response
+                    .windows(absent.len())
+                    .any(|w| w == absent.as_bytes()),
+                "{absent}"
+            );
+        }
+        let mut client = Client::new(Direct(no_token_key(verification)), Counter(0));
+        let info = client.get_info().expect("a getInfo the client can read");
+        assert!(info.versions.fido_2_0 && !info.versions.fido_2_1);
+        assert_eq!(info.uv, Some(true));
+        assert_eq!(info.client_pin, pin);
+        assert!(!info.pin_uv_auth_token);
+    }
+}
+
+#[test]
+fn no_token_profiles_verify_on_the_uv_option() {
+    for verification in [Verification::Uv, Verification::UvAndPin] {
+        let mut key = no_token_key(verification);
+        let m = Make {
+            uv: true,
+            ..account("one")
+        };
+        let handled = key.handle(&make_request(&m, &[1; 32]));
+        assert!(handled.asked_uv);
+        assert_eq!(handled.response[0], status::OK);
+        let registered = register(&mut key, &m, &[1; 32]);
+        assert_eq!(registered.flags, UP | UV | AT);
+
+        let with_uv = request(0x02, |e| {
+            e.map(3).unwrap();
+            e.u8(1).unwrap().str(TEST_RP).unwrap();
+            e.u8(2).unwrap().bytes(&[2; 32]).unwrap();
+            e.u8(5).unwrap().map(1).unwrap();
+            e.str("uv").unwrap().bool(true).unwrap();
+        });
+        assert!(key.handle(&with_uv).asked_uv);
+        let assertion = Assertion::parse(&ok(&mut key, &with_uv));
+        assertion.verify(TEST_RP, &registered, &[2; 32]);
+        assert_eq!(assertion.flags(), UP | UV);
+
+        // Without it a sign-in is not verified.
+        let without = get(TEST_RP, &Get::default(), &[2; 32]);
+        assert!(!key.handle(&without).asked_uv);
+        let assertion = Assertion::parse(&ok(&mut key, &without));
+        assert_eq!(assertion.flags(), UP);
+    }
+}
+
+#[test]
+fn no_token_profiles_verify_what_the_key_behind_would_refuse() {
+    let mut key = no_token_key(Verification::Uv);
+    // Discoverable, no `uv`: the bridge verifies unasked.
+    let registered = register(&mut key, &account("one"), &[1; 32]);
+    assert_eq!(registered.flags, UP | UV | AT);
+    let m = Make {
+        rk: false,
+        ..account("two")
+    };
+    assert_eq!(register(&mut key, &m, &[1; 32]).flags, UP | AT);
+}
+
+#[test]
+fn no_token_profiles_hand_out_no_token() {
+    for verification in [Verification::Uv, Verification::UvAndPin] {
+        let mut key = no_token_key(verification);
+        let pin = |sub_command| {
+            request(0x06, |e| {
+                e.map(2).unwrap();
+                e.u8(1).unwrap().u8(2).unwrap();
+                e.u8(2).unwrap().u8(sub_command).unwrap();
+            })
+        };
+        assert_eq!(refused(&mut key, &pin(6)), status::INVALID_COMMAND);
+        assert_eq!(refused(&mut key, &pin(7)), status::INVALID_COMMAND);
+        // What passes through to the key behind, which has a PIN.
+        ok(&mut key, &pin(1));
+        ok(&mut key, &pin(2));
+        assert_eq!(refused(&mut key, &pin(5)), status::PIN_INVALID);
+        assert_eq!(refused(&mut key, &pin(9)), status::PIN_INVALID);
+        let m = Make {
+            auth: Some((Vec::new(), 2)),
+            ..account("one")
+        };
+        assert_eq!(
+            refused(&mut key, &make_request(&m, &[1; 32])),
+            status::PIN_INVALID
+        );
+    }
+}

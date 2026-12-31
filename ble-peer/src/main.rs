@@ -15,7 +15,8 @@ use crate::serve::{Link, Options};
 
 const USAGE: &str = "usage:
   ble-peer pair [--no-press]            pair over USB; BOOT on the dongle
-  ble-peer serve [--uv [--with-pin] [--uv-blocked]] [--prf] [--rp ID]...
+  ble-peer serve [--uv [--with-pin] [--uv-blocked] | --no-token [--with-pin]]
+                 [--prf] [--rp ID]...
                  [--companion allow|deny|timeout|silent]
                  [--silent | --drop | --late | --stranger | --plaintext]
                                         be the key unit (BLE), with a TEST key
@@ -30,6 +31,7 @@ fn serve_options(args: &[&str]) -> Option<Options> {
         companion: Confirm::Allow,
         uv_blocked: false,
         prf: false,
+        no_token: false,
         rp_ids: Vec::new(),
     };
     let (mut uv, mut pin, mut modes) = (false, false, 0);
@@ -40,6 +42,7 @@ fn serve_options(args: &[&str]) -> Option<Options> {
             "--with-pin" => pin = true,
             "--uv-blocked" => options.uv_blocked = true,
             "--prf" => options.prf = true,
+            "--no-token" => options.no_token = true,
             "--companion" => {
                 options.companion = match *args.next()? {
                     "allow" => Confirm::Allow,
@@ -62,6 +65,12 @@ fn serve_options(args: &[&str]) -> Option<Options> {
                 modes += 1;
             }
         }
+    }
+    // `--no-token` is `uv` by itself.
+    uv |= options.no_token;
+    // The bridge never answers `UV_BLOCKED`.
+    if options.no_token && options.uv_blocked {
+        return None;
     }
     options.verification = match (uv, pin) {
         (false, false) => Verification::None,
@@ -112,5 +121,17 @@ mod tests {
         assert!(serve_options(&["--uv-blocked"]).is_none());
         assert!(serve_options(&["--companion"]).is_none());
         assert!(serve_options(&["--companion", "maybe"]).is_none());
+    }
+
+    #[test]
+    fn serve_takes_the_no_token_profiles() {
+        let a = serve_options(&["--no-token"]).expect("profile A");
+        assert!(a.no_token);
+        assert_eq!(a.verification, Verification::Uv);
+        let b = serve_options(&["--no-token", "--with-pin", "--prf"]).expect("profile B");
+        assert!(b.no_token && b.prf);
+        assert_eq!(b.verification, Verification::UvAndPin);
+        assert!(!serve_options(&["--uv"]).expect("profile C").no_token);
+        assert!(serve_options(&["--no-token", "--uv-blocked"]).is_none());
     }
 }

@@ -73,11 +73,13 @@ pub struct Options {
     pub uv_blocked: bool,
     /// Offer `hmac-secret`, to see PRF requests.
     pub prf: bool,
+    /// `uv` without `pinUvAuthToken` and `FIDO_2_1`.
+    pub no_token: bool,
     /// Test sites besides `webauthn.io`.
     pub rp_ids: Vec<String>,
 }
 
-fn banner(authenticator: &Authenticator, verification: Verification) {
+fn banner(authenticator: &Authenticator, verification: Verification, no_token: bool) {
     println!("************************************************************");
     println!("  TEST KEY: software in this process, NOT a YubiKey.");
     println!("  It approves every request without any touch or PIN, and");
@@ -87,6 +89,10 @@ fn banner(authenticator: &Authenticator, verification: Verification) {
     println!(
         "  getInfo offers: {}",
         match verification {
+            Verification::UvAndPin if no_token => {
+                "uv and clientPin, no pinUvAuthToken, no FIDO_2_1 (profile B; every PIN is refused)"
+            }
+            _ if no_token => "uv, no pinUvAuthToken, no FIDO_2_1 (profile A)",
             Verification::None => "user presence only (no uv, no clientPin)",
             Verification::Uv => "built-in user verification (uv)",
             Verification::UvAndPin => "uv and clientPin (every PIN is refused)",
@@ -103,6 +109,7 @@ pub async fn run(options: Options) -> Result<()> {
         companion,
         uv_blocked,
         prf,
+        no_token,
         rp_ids,
     } = options;
     let mut authenticator = Authenticator::new(Box::new(Urandom), verification);
@@ -112,10 +119,13 @@ pub async fn run(options: Options) -> Result<()> {
     if prf {
         authenticator.offer_prf();
     }
+    if no_token {
+        authenticator.withdraw_token();
+    }
     for rp_id in &rp_ids {
         authenticator.allow_rp(rp_id);
     }
-    banner(&authenticator, verification);
+    banner(&authenticator, verification, no_token);
     if uv_blocked {
         println!("built-in verification answers UV_BLOCKED");
     }
