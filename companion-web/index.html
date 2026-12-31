@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <!-- GitHub Pages sends no headers of ours, so the policy is here. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>fido-link settings</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./js/app.js"></script>
+</head>
+<body>
+  <main>
+    <h1>fido-link settings</h1>
+    <p id="demo" class="note" hidden>Demo. No device is used.</p>
+    <p id="message" role="status" aria-live="polite"></p>
+
+    <section id="start">
+      <p>Plug in the dongle and turn on the key unit.</p>
+      <button type="button" id="connect" hidden>Connect</button>
+    </section>
+
+    <div id="device" hidden>
+      <section>
+        <h2>Key unit</h2>
+        <dl>
+          <dt>Firmware</dt><dd id="version"></dd>
+          <dt>Battery</dt><dd id="battery"></dd>
+          <dt>Signal</dt><dd id="signal"></dd>
+        </dl>
+      </section>
+
+      <fieldset id="controls">
+        <section>
+          <h2>Screen</h2>
+          <label>Brightness <select id="brightness"></select></label>
+          <label>Turn off after <select id="screen-off"></select></label>
+        </section>
+
+        <section>
+          <h2>Security</h2>
+          <div class="row">
+            <span>Approval: <strong id="approval"></strong></span>
+            <button type="button" id="approval-on">Turn on</button>
+          </div>
+          <p class="hint">Approve each sign-in and registration on the key unit.</p>
+          <div class="row">
+            <span>Range lock: <strong id="range-lock"></strong></span>
+            <button type="button" id="range-lock-on">Turn on</button>
+          </div>
+          <p class="hint">Refuse requests when the dongle is far away.</p>
+          <p class="hint">To turn these off, use the key unit: Menu, Device.</p>
+        </section>
+
+        <section>
+          <h2>WiFi</h2>
+          <p class="hint">Only used in developer mode.</p>
+          <p>Network: <strong id="wifi"></strong></p>
+          <form id="wifi-form" autocomplete="off">
+            <label>Name <input id="ssid" required maxlength="32" spellcheck="false" autocapitalize="off"></label>
+            <label>Password <input id="password" type="password" maxlength="63" autocomplete="new-password"></label>
+            <p class="hint">Leave empty for an open network.</p>
+            <div class="row">
+              <button type="submit">Save</button>
+              <button type="button" id="wifi-clear">Clear</button>
+            </div>
+          </form>
+        </section>
+      </fieldset>
+
+      <p class="hint">Developer mode and forgetting the dongle: only in the key unit menu.</p>
+    </div>
+    <noscript>This page needs JavaScript.</noscript>
+  </main>
+</body>
+</html>
