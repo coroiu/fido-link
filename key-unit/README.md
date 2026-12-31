@@ -98,7 +98,13 @@ Limits:
 ## Behaviour
 
 - Hold BOOT (GPIO0) for 3 s: toggle developer mode.
-- While 5V is off, a tap opens the device settings: screen off time (15 s to
+- While 5V is off, a tap opens the menu: **Device** and **YubiKey**.
+- YubiKey: set or change the PIN (digits only on the pad), list and delete
+  passkeys, info, reset. Each operation switches 5V on, does its job and
+  switches it off, so a reset always follows a fresh power-up. Either button
+  cancels. Delete and reset need a 3 s hold; reset also a touch on the YubiKey.
+  PINs are not cached. A lost answer is reported as unknown, never resent.
+- Device: screen off time (15 s to
   5 min, default 30 s), brightness (10 to 100, default 70), pairing (there is
   none yet), battery (percent, estimated from the voltage) and developer mode
   (with a confirmation). Screen off time and brightness are kept in NVS.
@@ -127,6 +133,8 @@ Limits:
 
 ## Known gaps
 
+- The YubiKey menu job runs on its own thread, not watched by the watchdog; the
+  control loop gives up on it after 60 s. Its stack use is unmeasured.
 - The task watchdog only watches the main task. A hang of the USB client or
   daemon task does not reboot, so removing the device may then go unnoticed and
   5V stays on. Press a button to switch it off.
@@ -170,6 +178,10 @@ Battery connected. Note what you see at each step.
 15. Touch: a tap opens the menu where you touch (rows are hit under the finger,
     not mirrored), lifting is seen, and a dark screen wakes. Press GPIO12 while
     a finger is on the screen: 5V still comes on and goes off.
+16. **Spare or empty YubiKey only.** Menu, YubiKey: `INFO` matches the key. Set
+    a PIN, change it, enter a wrong one once. List passkeys, delete one. Reset
+    (hold, then touch) and check that the list is empty. Measure VBUS at 0 V
+    after each.
 
 ## Screens without a board
 

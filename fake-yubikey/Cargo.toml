@@ -1,0 +1,19 @@
+[package]
+name = "fake-yubikey"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# `bridge-core`'s test authenticator as a crate, for the emulator and the
+# `key-unit-logic` tests. Never part of firmware.
+[dependencies]
+aes = "0.8"
+bridge-core = { path = "../bridge-core" }
+cbc = { version = "0.1", features = ["alloc"] }
+hkdf = "0.12"
+hmac = "0.12"
+minicbor = { version = "2", features = ["alloc"] }
+p256 = { version = "0.13", features = ["ecdh"] }
+sha2 = "0.10"
+
+[workspace]

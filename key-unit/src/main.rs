@@ -7,6 +7,7 @@ mod ble;
 mod dev_net;
 mod display;
 mod i2c_bus;
+mod manage;
 mod ota;
 mod usb_host;
 mod usb_link;
@@ -31,6 +32,7 @@ use key_unit_logic::fido::Report;
 use key_unit_logic::screen::Line;
 use key_unit_logic::settings::Settings;
 use key_unit_logic::sy6970::Sy6970;
+use key_unit_logic::yubikey::{Job, Progress};
 use log::{error, info, warn};
 
 use crate::display::Backlight;
@@ -230,6 +232,7 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
         settings,
         backlight,
         net,
+        job: None,
     };
     let mut app = App::new(pmu, &mut screen, boot);
 
@@ -239,6 +242,9 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
         touch.set_enabled(app.wants_touch(pmu), now);
         if let Some(event) = touch.poll(now) {
             app.touch(event);
+        }
+        if !touch.contact() {
+            app.touch_lost();
         }
         let mut wait = app.step(&mut hardware, pmu, &mut screen);
         if touch.is_enabled() {
@@ -257,6 +263,8 @@ struct Board {
     backlight: Backlight,
     /// The network thread is running.
     net: bool,
+    /// The YubiKey menu job running.
+    job: Option<manage::Worker>,
 }
 
 impl Platform for Board {
@@ -284,6 +292,27 @@ impl Platform for Board {
 
     fn fido_send(&mut self, report: &Report) -> Result<(), usb_host::Error> {
         self.usb.send_report(report)
+    }
+
+    fn manage_start(&mut self, channel: u32, job: Job) -> Result<(), String> {
+        let port = self.usb.port().ok_or("USB host not running")?;
+        let worker = manage::Worker::start(port, channel, job, self.net);
+        self.job = Some(worker.map_err(|e| e.to_string())?);
+        Ok(())
+    }
+
+    fn manage_report(&mut self, report: &Report) {
+        if let Some(job) = &self.job {
+            job.report(report);
+        }
+    }
+
+    fn manage_poll(&mut self) -> Option<Progress> {
+        self.job.as_ref()?.poll()
+    }
+
+    fn manage_stop(&mut self) {
+        self.job = None;
     }
 
     fn nonce(&mut self) -> [u8; 8] {

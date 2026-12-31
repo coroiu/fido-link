@@ -12,14 +12,17 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use bridge_core::ctap2::{Client, HidTransport};
 use bridge_core::ctaphid::{
     error_packet, Capabilities, Command, ErrorCode, Fragmenter, InitResponse, Reassembler, Report,
     BROADCAST_CID, INIT_DATA_LEN,
 };
+use bridge_core::link::{Entropy, EntropyUnavailable};
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::*;
 use embedded_hal::delay::DelayNs;
 use embedded_hal::i2c::{ErrorKind, ErrorType, I2c, Operation};
+use fake_yubikey::{cred, Fake, Pipe};
 use key_unit_logic::app::{self, App, Net, Platform, UsbEvent};
 use key_unit_logic::input::Touch;
 use key_unit_logic::screen::{Line, Screen, PANEL_HEIGHT, PANEL_WIDTH};
@@ -27,6 +30,7 @@ use key_unit_logic::session::State;
 use key_unit_logic::settings::Settings;
 use key_unit_logic::sy6970::{Sy6970, ADDRESS};
 use key_unit_logic::usb_desc;
+use key_unit_logic::yubikey::{self, Failure, Job, Outcome, Progress};
 
 pub const WIDTH: usize = PANEL_WIDTH as usize;
 pub const HEIGHT: usize = PANEL_HEIGHT as usize;
@@ -41,6 +45,15 @@ const REG_VBAT: u8 = 0x0E;
 const REG_VBUS: u8 = 0x11;
 const REGISTERS: usize = 0x15;
 const OTG: u8 = 1 << 5;
+
+/// The PIN of the fake YubiKey at start.
+pub const PIN: &str = "1234";
+/// How long a job takes, so that its busy screen can be seen.
+const JOB_TIME: Duration = Duration::from_millis(500);
+/// How long a silent YubiKey takes to be given up on.
+const SILENCE: Duration = Duration::from_secs(3);
+/// How long it waits to be touched.
+const TOUCH_TIME: Duration = Duration::from_secs(30);
 
 pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -111,6 +124,12 @@ pub struct World {
     pub yubikey: bool,
     /// The YubiKey does not answer.
     pub mute: bool,
+    /// What is on the YubiKey.
+    pub key: Fake,
+    /// It takes `INIT` but no CTAP2 request.
+    pub cbor_mute: bool,
+    /// The YubiKey has been touched; used up by the next job that waits.
+    pub key_touched: bool,
     /// The 5V boost does not come up.
     pub boost_fault: bool,
     /// The PMU does not answer.
@@ -152,6 +171,9 @@ impl Default for World {
             cable: false,
             yubikey: true,
             mute: false,
+            key: fake_key(),
+            cbor_mute: false,
+            key_touched: false,
             boost_fault: false,
             i2c_dead: false,
             stuck_on: false,
@@ -217,6 +239,34 @@ impl World {
             *slot = value;
         }
     }
+}
+
+fn fake_key() -> Fake {
+    let mut key = Fake::with_pin(PIN);
+    key.credentials = vec![
+        cred("webauthn.io", "testuser", 64),
+        cred("github.com", "example", 64),
+    ];
+    key
+}
+
+/// The emulator's keys protect nothing.
+struct Counter(u8);
+
+impl Entropy for Counter {
+    fn fill(&mut self, out: &mut [u8]) -> Result<(), EntropyUnavailable> {
+        self.0 = self.0.wrapping_add(1);
+        out.fill(self.0);
+        Ok(())
+    }
+}
+
+/// A menu job waiting for its time.
+struct Running {
+    job: Job,
+    channel: u32,
+    since: Duration,
+    asked_for_touch: bool,
 }
 
 pub struct FakePmu(Arc<Mutex<World>>);
@@ -314,6 +364,7 @@ struct Board {
     booted: Duration,
     /// The network task runs.
     net: bool,
+    job: Option<Running>,
     last_beat: Duration,
 }
 
@@ -345,6 +396,9 @@ impl Platform for Board {
         };
         if present != self.attached {
             self.attached = present;
+            if !present {
+                lock(&self.world).key.power_cycle();
+            }
             if present {
                 self.events.push_back(UsbEvent::Attached(yubikey_lines()));
                 self.events.push_back(UsbEvent::FidoReady);
@@ -363,6 +417,54 @@ impl Platform for Board {
             }
         }
         Ok(())
+    }
+
+    fn manage_start(&mut self, channel: u32, job: Job) -> Result<(), String> {
+        self.job = Some(Running {
+            job,
+            channel,
+            since: self.now(),
+            asked_for_touch: false,
+        });
+        Ok(())
+    }
+
+    /// The job talks to the fake YubiKey directly.
+    fn manage_report(&mut self, _report: &Report) {}
+
+    fn manage_poll(&mut self) -> Option<Progress> {
+        let now = self.now();
+        let running = self.job.as_mut()?;
+        let elapsed = now.saturating_sub(running.since);
+        let mut world = lock(&self.world);
+        if elapsed < JOB_TIME || (world.cbor_mute && elapsed < SILENCE) {
+            return None;
+        }
+        if matches!(running.job, Job::Reset) && !world.cbor_mute && !world.key_touched {
+            if !running.asked_for_touch {
+                running.asked_for_touch = true;
+                return Some(Progress::Touch);
+            }
+            if elapsed < TOUCH_TIME {
+                return None;
+            }
+            self.job = None;
+            return Some(Progress::Done(Outcome::Failed(Failure::NotTouched)));
+        }
+        world.key_touched = false;
+        let Running { job, channel, .. } = self.job.take()?;
+        let mut pipe = Pipe::new(std::mem::replace(&mut world.key, Fake::new()));
+        pipe.cid = channel;
+        pipe.silent = world.cbor_mute;
+        let transport = HidTransport::<Pipe, 2048>::new(pipe, channel);
+        let mut client = Client::new(transport, Counter(0));
+        let outcome = yubikey::run(job, &mut client);
+        world.key = std::mem::replace(&mut client.transport().pipe().fake, Fake::new());
+        Some(Progress::Done(outcome))
+    }
+
+    fn manage_stop(&mut self) {
+        self.job = None;
     }
 
     fn nonce(&mut self) -> [u8; 8] {
@@ -518,6 +620,7 @@ impl Sim {
             channels: 0,
             booted,
             net,
+            job: None,
             last_beat: Duration::ZERO,
         };
         Self {

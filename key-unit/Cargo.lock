@@ -1297,6 +1297,7 @@ dependencies = [
  "libm",
  "log",
  "sha2 0.11.3",
+ "zeroize",
 ]
 
 [[package]]

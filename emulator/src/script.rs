@@ -7,9 +7,11 @@ use std::time::Duration;
 
 use embedded_graphics::geometry::Point;
 use key_unit_logic::input::{Button, Touch};
+use key_unit_logic::menu::SETTLE_TIME;
 
 use crate::png_file;
 use crate::sim::{lock, Image, Sim, Wifi, HEIGHT, WIDTH};
+use fake_yubikey::sha;
 
 /// How long a touch or a step of a drag lasts.
 const TOUCH_STEP: Duration = Duration::from_millis(20);
@@ -42,6 +44,8 @@ impl Script {
                 self.down(point(x, y)?)?;
                 self.sim.advance(Duration::from_millis(50));
                 self.up(None)?;
+                // A new screen ignores a finger at first.
+                self.sim.advance(SETTLE_TIME);
             }
             ["down", x, y] => self.down(point(x, y)?)?,
             ["move", x, y] => self.moved(point(x, y)?)?,
@@ -98,6 +102,19 @@ impl Script {
                 let percent = lock(&self.sim.world).backlight;
                 if percent != value.parse()? {
                     return Err(format!("backlight is {percent}").into());
+                }
+            }
+            ["expect", "pin", value] => {
+                let pin = lock(&self.sim.world).key.pin.clone();
+                let wanted = (*value != "none").then(|| sha(value.as_bytes())[..16].to_vec());
+                if pin != wanted {
+                    return Err(format!("the PIN is not {value}").into());
+                }
+            }
+            ["expect", "passkeys", value] => {
+                let count = lock(&self.sim.world).key.credentials.len();
+                if count != value.parse()? {
+                    return Err(format!("{count} passkeys").into());
                 }
             }
             ["expect", "menu", ..] => {
@@ -175,6 +192,11 @@ impl Script {
                 "cable" => world.cable = switch(value)?,
                 "yubikey" => world.yubikey = switch(value)?,
                 "yubikey-mute" => world.mute = switch(value)?,
+                "cbor-mute" => world.cbor_mute = switch(value)?,
+                "touch" => world.key_touched = switch(value)?,
+                "pin" if value == "none" => world.key.pin = None,
+                "pin" => world.key.pin = Some(sha(value.as_bytes())[..16].to_vec()),
+                "retries" => world.key.retries = value.parse()?,
                 "boost-fault" => world.boost_fault = switch(value)?,
                 "i2c-dead" => world.i2c_dead = switch(value)?,
                 "stuck-on" => world.stuck_on = switch(value)?,
@@ -364,14 +386,14 @@ mod tests {
         assert!(script.sim.showing_art());
     }
 
-    const OPEN_MENU: &str = "tap 111 240; expect menu DEVICE";
+    const OPEN_MENU: &str = "tap 111 240; tap 111 81; expect menu DEVICE";
 
     #[test]
     fn taps_navigate_the_menu() {
         run(
             &mut script(),
-            "tap 111 240; tap 111 321; expect menu DEV MODE; tap 111 450; \
-             expect menu DEVICE; tap 111 450; expect menu closed",
+            "tap 111 240; tap 111 81; tap 111 321; expect menu DEV MODE; tap 111 450; \
+             expect menu DEVICE; tap 111 450; expect menu MENU; tap 111 450; expect menu closed",
         );
     }
 
@@ -393,7 +415,7 @@ mod tests {
     fn brightness_is_applied_and_survives_a_reset() {
         run(
             &mut script(),
-            "expect backlight 70; tap 111 240; tap 111 141; expect backlight 100; \
+            "expect backlight 70; tap 111 240; tap 111 81; tap 111 141; expect backlight 100; \
              tap 111 141; expect backlight 10; reset; expect backlight 10",
         );
     }
@@ -402,7 +424,7 @@ mod tests {
     fn a_failed_store_is_reported_and_not_kept() {
         run(
             &mut script(),
-            "set store-fault on; tap 111 240; tap 111 141; expect backlight 100; \
+            "set store-fault on; tap 111 240; tap 111 81; tap 111 141; expect backlight 100; \
              expect text Settings not saved; reset; expect backlight 70",
         );
     }
@@ -411,9 +433,9 @@ mod tests {
     fn the_screen_goes_dark_and_a_touch_only_wakes_it() {
         run(
             &mut script(),
-            "tap 111 240; wait 29000; expect backlight 70; wait 2000; expect backlight 0; \
-             tap 111 141; expect backlight 70; tap 111 450; expect menu closed; \
-             wait 31000; tap 111 240; expect menu closed; tap 111 240; expect menu DEVICE",
+            "tap 111 240; tap 111 81; wait 29000; expect backlight 70; wait 2000; expect backlight 0; \
+             tap 111 141; expect backlight 70; tap 111 450; tap 111 450; expect menu closed; \
+             wait 31000; tap 111 240; expect menu closed; tap 111 240; expect menu MENU",
         );
     }
 
@@ -421,7 +443,7 @@ mod tests {
     fn the_chosen_idle_time_counts() {
         run(
             &mut script(),
-            "tap 111 240; tap 111 81; wait 59000; expect backlight 70; wait 2000; \
+            "tap 111 240; tap 111 81; tap 111 81; wait 59000; expect backlight 70; wait 2000; \
              expect backlight 0; press demo; expect backlight 70",
         );
     }
@@ -476,9 +498,9 @@ mod tests {
     fn dev_mode_is_toggled_from_the_menu_after_a_confirmation() {
         run(
             &mut script(),
-            "tap 111 240; tap 111 321; expect menu DEV MODE; expect dev off; \
+            "tap 111 240; tap 111 81; tap 111 321; expect menu DEV MODE; expect dev off; \
              tap 111 387; wait 1500; expect dev on; expect boots 2; \
-             tap 111 240; tap 111 321; tap 111 387; wait 1500; expect dev off; expect boots 3",
+             tap 111 240; tap 111 81; tap 111 321; tap 111 387; wait 1500; expect dev off; expect boots 3",
         );
     }
 
@@ -488,7 +510,7 @@ mod tests {
             &mut script(),
             "tap 111 240; press power; expect 5v on; expect menu closed; \
              tap 111 240; expect menu closed; press demo; expect 5v off; expect menu closed; \
-             tap 111 240; expect menu DEVICE",
+             tap 111 240; expect menu MENU",
         );
     }
 
@@ -520,7 +542,7 @@ mod tests {
         // Gone with the message.
         run(
             &mut refused,
-            "press power; expect 5v on; press demo; tap 111 240; expect menu DEVICE",
+            "press power; expect 5v on; press demo; tap 111 240; expect menu MENU",
         );
 
         run(
@@ -535,7 +557,281 @@ mod tests {
         let mut script = script();
         run(&mut script, "tap 111 240; press demo; expect menu closed");
         assert!(script.sim.showing_art());
-        run(&mut script, "tap 111 240; expect menu DEVICE");
+        run(&mut script, "tap 111 240; expect menu MENU");
+    }
+
+    /// From a closed menu: the YubiKey screen, its status read.
+    const OPEN_YUBIKEY: &str = "tap 111 240; tap 111 141; wait 1500; expect menu YUBIKEY; \
+                                expect 5v off";
+    // Rows of the YubiKey screen.
+    const PIN_ROW: &str = "tap 111 81";
+    const PASSKEYS_ROW: &str = "tap 111 141";
+    const RESET_ROW: &str = "tap 111 261";
+    /// Holds the confirmation button down long enough.
+    const CONFIRM: &str = "down 111 333; wait 3400; up";
+
+    /// Taps `digits` and `OK` on the PIN pad.
+    fn enter(script: &mut Script, digits: &str) {
+        for key in digits.chars().map(Some).chain([None]) {
+            let index = match key {
+                Some('0') => 10,
+                Some(digit) => digit.to_digit(10).unwrap() as i32 - 1,
+                None => 11,
+            };
+            let (x, y) = (2 + index % 3 * 24 + 11, 46 + index / 3 * 24 + 11);
+            run(script, &format!("tap {} {}", x * 3, y * 3));
+        }
+    }
+
+    fn yubikey() -> Script {
+        let mut script = script();
+        run(&mut script, OPEN_YUBIKEY);
+        script
+    }
+
+    #[test]
+    fn the_yubikey_screen_powers_the_key_only_while_reading_it() {
+        let mut script = script();
+        run(
+            &mut script,
+            "tap 111 240; tap 111 141; expect menu BUSY; wait 100; expect 5v on; \
+             wait 1500; expect menu YUBIKEY; expect 5v off",
+        );
+        run(&mut script, "tap 111 450; expect menu MENU");
+    }
+
+    #[test]
+    fn a_first_pin_is_set() {
+        let mut script = script();
+        run(&mut script, "set pin none");
+        run(&mut script, OPEN_YUBIKEY);
+        run(&mut script, PIN_ROW);
+        enter(&mut script, "2580");
+        // A mistyped repeat starts the new PIN over.
+        enter(&mut script, "2581");
+        run(&mut script, "expect menu PIN; expect 5v off");
+        enter(&mut script, "2580");
+        enter(&mut script, "2580");
+        run(
+            &mut script,
+            "wait 1500; expect menu RESULT; expect pin 2580; expect 5v off; \
+             tap 111 450; expect menu YUBIKEY",
+        );
+    }
+
+    #[test]
+    fn a_wrong_current_pin_asks_again_then_the_pin_is_changed() {
+        let mut script = yubikey();
+        run(&mut script, PIN_ROW);
+        for pin in ["0000", "778899", "778899"] {
+            enter(&mut script, pin);
+        }
+        run(
+            &mut script,
+            "wait 1500; expect menu PIN; expect pin 1234; expect 5v off",
+        );
+        for pin in ["1234", "778899", "778899"] {
+            enter(&mut script, pin);
+        }
+        run(
+            &mut script,
+            "wait 1500; expect menu RESULT; expect pin 778899",
+        );
+    }
+
+    #[test]
+    fn a_double_tap_does_not_type_a_digit() {
+        let mut script = yubikey();
+        // The second tap lands where the pad then has its `2`.
+        run(
+            &mut script,
+            "down 111 141; up; down 111 141; up; wait 500; expect menu PIN",
+        );
+        enter(&mut script, "1234");
+        run(&mut script, "wait 1500; expect menu PASSKEYS");
+    }
+
+    #[test]
+    fn a_pin_shorter_than_the_new_minimum_can_still_be_changed() {
+        let mut script = script();
+        lock(&script.sim.world).key.min_pin_length = 8;
+        run(&mut script, OPEN_YUBIKEY);
+        run(&mut script, PIN_ROW);
+        enter(&mut script, "1234");
+        // Too short for a new one: `OK` does nothing.
+        enter(&mut script, "5678");
+        run(&mut script, "wait 1500; expect menu PIN; expect pin 1234");
+        enter(&mut script, "5678");
+        enter(&mut script, "56785678");
+        run(
+            &mut script,
+            "wait 1500; expect menu RESULT; expect pin 56785678",
+        );
+    }
+
+    #[test]
+    fn a_short_pin_cannot_be_sent() {
+        let mut script = yubikey();
+        run(&mut script, PASSKEYS_ROW);
+        enter(&mut script, "123");
+        run(&mut script, "wait 1000; expect menu PIN; expect 5v off");
+    }
+
+    #[test]
+    fn the_last_wrong_pin_blocks() {
+        let mut script = script();
+        run(&mut script, "set retries 2");
+        run(&mut script, OPEN_YUBIKEY);
+        run(&mut script, PASSKEYS_ROW);
+        enter(&mut script, "0000");
+        run(&mut script, "wait 1500; expect menu PIN");
+        enter(&mut script, "0000");
+        run(
+            &mut script,
+            "wait 1500; expect menu RESULT; tap 111 450; expect menu YUBIKEY",
+        );
+        // Blocked: the PIN is not asked for any more.
+        run(&mut script, PASSKEYS_ROW);
+        run(&mut script, "expect menu RESULT; tap 111 450");
+        run(&mut script, PIN_ROW);
+        run(&mut script, "expect menu RESULT");
+    }
+
+    #[test]
+    fn a_passkey_is_deleted_after_a_held_confirmation_and_the_pin() {
+        let mut script = yubikey();
+        run(&mut script, PASSKEYS_ROW);
+        enter(&mut script, "1234");
+        run(
+            &mut script,
+            "wait 1500; expect menu PASSKEYS; tap 111 81; expect menu DELETE",
+        );
+        // A tap is not enough, and cancel goes back.
+        run(
+            &mut script,
+            "tap 111 333; expect menu DELETE; tap 111 417; expect menu PASSKEYS",
+        );
+        run(
+            &mut script,
+            "tap 111 81; down 111 333; wait 2500; up; expect menu DELETE",
+        );
+        run(&mut script, CONFIRM);
+        run(
+            &mut script,
+            "expect menu PIN; expect passkeys 2; expect 5v off",
+        );
+        enter(&mut script, "1234");
+        run(
+            &mut script,
+            "wait 1500; expect menu RESULT; expect passkeys 1; expect 5v off; \
+             tap 111 450; expect menu PASSKEYS",
+        );
+    }
+
+    #[test]
+    fn a_reset_is_held_and_touched() {
+        let mut script = yubikey();
+        run(&mut script, RESET_ROW);
+        run(
+            &mut script,
+            "expect menu RESET; wait 5000; expect passkeys 2",
+        );
+        run(&mut script, CONFIRM);
+        run(
+            &mut script,
+            "wait 1500; expect menu TOUCH; expect 5v on; expect passkeys 2",
+        );
+        run(
+            &mut script,
+            "set touch on; wait 500; expect menu RESULT; expect passkeys 0; expect pin none; \
+             expect 5v off; tap 111 450; expect menu YUBIKEY",
+        );
+    }
+
+    #[test]
+    fn a_reset_that_is_not_touched_does_nothing() {
+        let mut script = yubikey();
+        run(&mut script, RESET_ROW);
+        run(&mut script, CONFIRM);
+        run(
+            &mut script,
+            "wait 33000; expect menu RESULT; expect passkeys 2; expect 5v off",
+        );
+    }
+
+    #[test]
+    fn a_button_cancels_a_job_and_switches_5v_off() {
+        for button in ["power", "demo"] {
+            let mut script = yubikey();
+            run(&mut script, RESET_ROW);
+            run(&mut script, CONFIRM);
+            run(
+                &mut script,
+                &format!(
+                    "wait 1500; expect menu TOUCH; press {button}; expect menu RESULT; \
+                     expect 5v off; wait 40000; expect 5v off; expect passkeys 2"
+                ),
+            );
+        }
+    }
+
+    #[test]
+    fn a_job_that_gets_no_answer_times_out() {
+        let mut script = yubikey();
+        run(&mut script, RESET_ROW);
+        run(&mut script, "set cbor-mute on");
+        run(&mut script, CONFIRM);
+        run(
+            &mut script,
+            "wait 2000; expect menu BUSY; wait 3000; expect menu RESULT; expect 5v off; \
+             tap 111 450; expect menu MENU",
+        );
+    }
+
+    #[test]
+    fn jobs_without_a_usable_key_fail_with_5v_off() {
+        for setup in [
+            "set yubikey off",
+            "set yubikey-mute on",
+            "set boost-fault on",
+        ] {
+            let mut script = script();
+            run(&mut script, setup);
+            run(
+                &mut script,
+                "tap 111 240; tap 111 141; wait 15000; expect menu RESULT; expect 5v off; \
+                 tap 111 450; expect menu MENU",
+            );
+        }
+        let mut script = script();
+        run(
+            &mut script,
+            "set cable on; tap 111 240; tap 111 141; wait 3000; expect menu RESULT; \
+             expect 5v off",
+        );
+    }
+
+    #[test]
+    fn pulling_the_key_during_a_job_ends_it() {
+        let mut script = yubikey();
+        run(&mut script, RESET_ROW);
+        run(&mut script, CONFIRM);
+        run(
+            &mut script,
+            "wait 1500; set yubikey off; wait 500; expect menu RESULT; expect 5v off; \
+             expect passkeys 2",
+        );
+    }
+
+    #[test]
+    fn a_dark_screen_forgets_the_yubikey() {
+        let mut script = yubikey();
+        run(&mut script, PASSKEYS_ROW);
+        enter(&mut script, "1234");
+        run(
+            &mut script,
+            "wait 1500; expect menu PASSKEYS; wait 31000; expect backlight 0; expect menu MENU",
+        );
     }
 
     #[test]

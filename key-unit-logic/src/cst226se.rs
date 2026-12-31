@@ -101,6 +101,12 @@ impl<I: I2c, R: OutputPin> Cst226se<I, R> {
         !matches!(self.state, State::Held { .. })
     }
 
+    /// Whether the last read succeeded and showed a finger. A contact can end
+    /// without an `Up`, when the controller stops answering or is held.
+    pub fn contact(&self) -> bool {
+        self.finger.is_some() && self.errors == 0
+    }
+
     /// Releases the controller from reset, or holds it there. Call on every
     /// pass: releasing waits for the reset to have lasted long enough.
     pub fn set_enabled(&mut self, enabled: bool, now: Duration) {
@@ -285,7 +291,9 @@ mod tests {
         let mut touch = started();
         touch.i2c.report = report(10, 10);
         assert!(touch.poll(ms(200)).is_some());
+        assert!(touch.contact());
         touch.set_enabled(false, ms(220));
+        assert!(!touch.contact());
         assert!(!touch.reset.high);
         assert_eq!(touch.poll(ms(240)), None);
         touch.set_enabled(true, ms(400));

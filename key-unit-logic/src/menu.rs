@@ -1,5 +1,5 @@
-//! The device settings menu, as the `device` screen of `Menu.dc.html` in
-//! `.planning/design/project/` draws it, built on [`crate::ui`].
+//! The menu, as `Menu.dc.html` in `.planning/design/project/` draws it, built
+//! on [`crate::ui`]. The YubiKey screens are in [`crate::key_menu`].
 //!
 //! The menu shows [`Info`] and asks for changes with [`Command`]; it changes
 //! nothing itself.
@@ -7,17 +7,26 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::time::Duration;
 
 use crate::input::Touch;
+use crate::key_menu::{Intent, KeyData, KeyPage, Nav, HOLD};
 use crate::scene::{Frame, Ink};
 use crate::settings::Settings;
 use crate::ui::{Gesture, Gestures, List, Row, Stack, TouchButton};
+use crate::yubikey::{Job, Outcome};
+
+/// How long a destructive confirmation has to be held.
+pub const HOLD_TIME: Duration = Duration::from_secs(3);
+/// A finger that lands this soon after another screen appeared was aimed at the
+/// one before, as the second tap of a double tap is.
+pub const SETTLE_TIME: Duration = Duration::from_millis(300);
 
 /// Closes the root screen, goes back from the others.
-const BACK: TouchButton = TouchButton::new(2, 142, 70, 16, Ink::Ground, Ink::Request);
+pub(crate) const BACK: TouchButton = TouchButton::new(2, 142, 70, 16, Ink::Ground, Ink::Request);
 const CONFIRM: TouchButton = TouchButton::new(2, 120, 70, 18, Ink::Dark, Ink::Gold);
-const LIST_TOP: i32 = 18;
-const LIST_HEIGHT: i32 = 122;
+pub(crate) const LIST_TOP: i32 = 18;
+pub(crate) const LIST_HEIGHT: i32 = 122;
 
 /// What the rows show.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -28,12 +37,14 @@ pub struct Info {
     pub battery: Option<u8>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum Command {
     /// Use and store these.
     Set(Settings),
     /// Confirmed by the user. Restarts the board.
     ToggleDevMode,
+    /// Do this with the YubiKey; [`Menu::finish`] takes the result.
+    Yubikey(Job),
 }
 
 /// The rows of the device screen, in order.
@@ -94,6 +105,8 @@ fn rows(info: &Info) -> Vec<Row> {
 
 #[derive(Debug)]
 enum Page {
+    Root(List),
+    Key(KeyPage),
     Device(List),
     /// Developer mode opens a network listener, so one tap is not enough.
     ConfirmDevMode,
@@ -107,21 +120,49 @@ pub struct Menu {
     info: Info,
     /// Shown in place of the title until the menu is closed.
     notice: Option<&'static str>,
+    key: KeyData,
+    /// Since when the hold button has been held, and how far that is, in
+    /// percent.
+    held_since: Option<Duration>,
+    progress: u8,
+    /// The screen change that `tick` has seen, and until when it settles.
+    seen: u32,
+    quiet_until: Option<Duration>,
 }
 
 impl Menu {
     /// The showing screen's title, or `None` while closed.
     pub fn title(&self) -> Option<&'static str> {
         self.pages.top().map(|page| match page {
+            Page::Root(_) => "MENU",
+            Page::Key(key) => key.title(),
             Page::Device(_) => "DEVICE",
             Page::ConfirmDevMode => "DEV MODE",
         })
     }
 
+    /// Closes the menu and forgets everything about the YubiKey, PINs included.
     pub fn close(&mut self) {
         self.pages.clear();
-        self.gestures.cancel();
+        self.cancel_contact();
         self.notice = None;
+        self.key = KeyData::default();
+    }
+
+    /// The screen went dark: nobody is at the menu any more, so the YubiKey
+    /// screens and what was typed there are dropped.
+    pub fn lock(&mut self) {
+        if matches!(self.pages.top(), Some(Page::Key(_))) {
+            self.home();
+            self.key = KeyData::default();
+        }
+    }
+
+    /// The finger is gone without having been lifted.
+    pub fn cancel_contact(&mut self) {
+        self.gestures.cancel();
+        self.held_since = None;
+        self.progress = 0;
     }
 
     pub fn set_notice(&mut self, notice: &'static str) {
@@ -134,24 +175,46 @@ impl Menu {
             return;
         }
         self.info = info;
-        // Only the root has rows, so it is the top whenever they can be seen.
+        // Coming back to the device screen rebuilds its rows.
         if let Some(Page::Device(list)) = self.pages.top_mut() {
             list.rows = rows(&info);
         }
     }
 
     pub fn touch(&mut self, touch: Touch) -> Option<Command> {
+        if let Touch::Down(_) = touch {
+            self.held_since = None;
+            self.progress = 0;
+            // A closed menu has nothing to hit by mistake.
+            let settling = self.pages.changes() != self.seen || self.quiet_until.is_some();
+            if settling && self.pages.depth() > 0 {
+                // The whole contact does nothing.
+                self.gestures.cancel();
+                return None;
+            }
+        }
         let gesture = self.gestures.feed(touch)?;
         let info = self.info;
+        let data = &self.key;
         match (self.pages.top_mut(), gesture) {
             (None, Gesture::Tap(_)) => {
                 self.open();
                 None
             }
             (None, Gesture::Drag { .. }) => None,
-            (Some(Page::Device(list)), Gesture::Drag { from, dy }) => {
+            (Some(Page::Root(list) | Page::Device(list)), Gesture::Drag { from, dy }) => {
                 list.drag(from, dy);
                 None
+            }
+            (Some(Page::Key(page)), Gesture::Drag { from, dy }) => {
+                if let Some(list) = page.list_mut() {
+                    list.drag(from, dy);
+                }
+                None
+            }
+            (Some(Page::Key(page)), Gesture::Tap(at)) => {
+                let nav = page.tap(at, data);
+                self.go(nav)
             }
             (Some(Page::ConfirmDevMode), Gesture::Drag { .. }) => None,
             (Some(_), Gesture::Tap(at)) if BACK.hit(at) => {
@@ -161,6 +224,15 @@ impl Menu {
             (Some(Page::ConfirmDevMode), Gesture::Tap(at)) => {
                 CONFIRM.hit(at).then_some(Command::ToggleDevMode)
             }
+            (Some(Page::Root(list)), Gesture::Tap(at)) => match list.hit(at)? {
+                0 => {
+                    let list = List::new(LIST_TOP, LIST_HEIGHT, rows(&info));
+                    self.pages.push(Page::Device(list));
+                    None
+                }
+                // The YubiKey screen needs the key read first.
+                _ => self.go(Nav::Run(Intent::Status, Job::Status)),
+            },
             (Some(Page::Device(list)), Gesture::Tap(at)) => match ITEMS.get(list.hit(at)?)? {
                 Item::ScreenOff => Some(Command::Set(info.settings.next_screen_off())),
                 Item::Brightness => Some(Command::Set(info.settings.next_brightness())),
@@ -173,17 +245,116 @@ impl Menu {
         }
     }
 
+    /// Times a held confirmation, and how long a new screen ignores fingers.
+    /// Call on every pass.
+    pub fn tick(&mut self, now: Duration) -> Option<Command> {
+        if self.pages.changes() != self.seen {
+            self.seen = self.pages.changes();
+            self.quiet_until = Some(now + SETTLE_TIME);
+        } else if self.quiet_until.is_some_and(|until| now >= until) {
+            self.quiet_until = None;
+        }
+        let on_button = self.gestures.pressed().is_some_and(|at| HOLD.hit(at));
+        let page = match self.pages.top() {
+            Some(Page::Key(page @ (KeyPage::Delete(_) | KeyPage::Reset))) if on_button => page,
+            _ => {
+                self.held_since = None;
+                self.progress = 0;
+                return None;
+            }
+        };
+        let held = now.saturating_sub(*self.held_since.get_or_insert(now));
+        if held < HOLD_TIME {
+            self.progress = (held.as_millis() * 100 / HOLD_TIME.as_millis()) as u8;
+            return None;
+        }
+        let nav = page.held(&self.key);
+        // The rest of this contact does nothing.
+        self.cancel_contact();
+        self.go(nav)
+    }
+
+    /// The YubiKey waits for a touch.
+    pub fn touch_wanted(&mut self) {
+        if let Some(Page::Key(KeyPage::Busy { touch, .. })) = self.pages.top_mut() {
+            *touch = true;
+        }
+    }
+
+    /// The job asked for with [`Command::Yubikey`] is over.
+    pub fn finish(&mut self, outcome: Outcome) {
+        if !matches!(self.pages.top(), Some(Page::Key(KeyPage::Busy { .. }))) {
+            return;
+        }
+        let Some(Page::Key(KeyPage::Busy { intent, .. })) = self.pages.pop() else {
+            return;
+        };
+        self.cancel_contact();
+        let (stale, under, over) = self.key.finish(intent, outcome);
+        if stale {
+            self.home();
+            self.key = KeyData::default();
+        }
+        if let Some(Page::Key(page)) = self.pages.top_mut() {
+            self.key.refresh(page);
+        }
+        for page in [under, over].into_iter().flatten() {
+            self.pages.push(Page::Key(page));
+        }
+    }
+
+    fn go(&mut self, nav: Nav) -> Option<Command> {
+        match nav {
+            Nav::Stay => {}
+            Nav::Push(page) => self.pages.push(Page::Key(page)),
+            Nav::Replace(page) => {
+                self.pages.pop();
+                self.pages.push(Page::Key(page));
+            }
+            Nav::Back => self.back(),
+            Nav::Run(intent, job) => {
+                // A PIN pad or a confirmation makes way for the busy screen.
+                if matches!(
+                    self.pages.top(),
+                    Some(Page::Key(KeyPage::Pin(_) | KeyPage::Reset))
+                ) {
+                    self.pages.pop();
+                }
+                self.pages.push(Page::Key(KeyPage::Busy {
+                    intent,
+                    touch: false,
+                }));
+                return Some(Command::Yubikey(job));
+            }
+        }
+        None
+    }
+
     fn open(&mut self) {
-        let list = List::new(LIST_TOP, LIST_HEIGHT, rows(&self.info));
-        self.pages.push(Page::Device(list));
+        let items = Vec::from([Row::new("DEVICE", ""), Row::new("YUBIKEY", "")]);
+        let list = List::new(LIST_TOP, LIST_HEIGHT, items);
+        self.pages.push(Page::Root(list));
+    }
+
+    /// Back to the root screen.
+    fn home(&mut self) {
+        while self.pages.depth() > 1 {
+            self.pages.pop();
+        }
     }
 
     fn back(&mut self) {
         self.pages.pop();
-        if self.pages.depth() == 0 {
-            self.notice = None;
-        } else if let Some(Page::Device(list)) = self.pages.top_mut() {
-            list.rows = rows(&self.info);
+        match self.pages.top_mut() {
+            None => {
+                self.notice = None;
+                self.key = KeyData::default();
+            }
+            Some(Page::Device(list)) => list.rows = rows(&self.info),
+            // Leaving the YubiKey screen forgets what was read from it.
+            Some(Page::Root(_)) => self.key = KeyData::default(),
+            Some(Page::Key(page)) => self.key.refresh(page),
+            Some(Page::ConfirmDevMode) => {}
         }
     }
 
@@ -195,7 +366,9 @@ impl Menu {
         };
         let pressed = self.gestures.pressed();
         match page {
-            Page::Device(list) => list.draw(frame, pressed),
+            // Its own bars.
+            Page::Key(key) => return key.draw(frame, &self.key, pressed, self.progress),
+            Page::Root(list) | Page::Device(list) => list.draw(frame, pressed),
             Page::ConfirmDevMode => {
                 let turn = format!("TURN {}", on_off(!self.info.dev_mode));
                 centred(frame, &turn, 32, Ink::Gold, 2);
@@ -226,7 +399,7 @@ impl Menu {
 }
 
 /// One line of text, centred across the screen.
-fn centred(frame: &mut Frame, text: &str, y: i32, ink: Ink, size: i32) {
+pub(crate) fn centred(frame: &mut Frame, text: &str, y: i32, ink: Ink, size: i32) {
     let width = (text.len() as i32 * 4 - 1) * size;
     frame.text_at(text, 37 - width / 2, y, ink, size);
 }
@@ -238,6 +411,8 @@ mod tests {
     use super::*;
 
     /// Panel y of the middle of each row, and of the two buttons.
+    const DEVICE: i32 = 81;
+    const YUBIKEY: i32 = 141;
     const SCREEN_OFF: i32 = 81;
     const BRIGHTNESS: i32 = 141;
     const PAIRING: i32 = 201;
@@ -248,12 +423,22 @@ mod tests {
 
     fn tap(menu: &mut Menu, y: i32) -> Option<Command> {
         menu.touch(Touch::Down(Point::new(111, y)));
-        menu.touch(Touch::Up(Point::new(111, y)))
+        let command = menu.touch(Touch::Up(Point::new(111, y)));
+        settle(menu);
+        command
     }
 
+    /// Lets a new screen start listening.
+    fn settle(menu: &mut Menu) {
+        menu.tick(Duration::ZERO);
+        menu.tick(SETTLE_TIME);
+    }
+
+    /// The device screen.
     fn open() -> Menu {
         let mut menu = Menu::default();
         tap(&mut menu, 240);
+        tap(&mut menu, DEVICE);
         menu
     }
 
@@ -269,7 +454,11 @@ mod tests {
         let mut menu = Menu::default();
         assert_eq!(menu.title(), None);
         tap(&mut menu, 240);
+        assert_eq!(menu.title(), Some("MENU"));
+        tap(&mut menu, DEVICE);
         assert_eq!(menu.title(), Some("DEVICE"));
+        tap(&mut menu, BACK_Y);
+        assert_eq!(menu.title(), Some("MENU"));
         tap(&mut menu, BACK_Y);
         assert_eq!(menu.title(), None);
     }
@@ -290,30 +479,33 @@ mod tests {
     fn taps_ask_for_changes() {
         let mut menu = open();
         let settings = Settings::default();
-        assert_eq!(
+        assert!(matches!(
             tap(&mut menu, SCREEN_OFF),
-            Some(Command::Set(settings.next_screen_off()))
-        );
-        assert_eq!(
+            Some(Command::Set(s)) if s == settings.next_screen_off()
+        ));
+        assert!(matches!(
             tap(&mut menu, BRIGHTNESS),
-            Some(Command::Set(settings.next_brightness()))
-        );
-        assert_eq!(tap(&mut menu, PAIRING), None);
-        assert_eq!(tap(&mut menu, BATTERY), None);
+            Some(Command::Set(s)) if s == settings.next_brightness()
+        ));
+        assert!(tap(&mut menu, PAIRING).is_none());
+        assert!(tap(&mut menu, BATTERY).is_none());
         assert_eq!(menu.title(), Some("DEVICE"));
     }
 
     #[test]
     fn dev_mode_needs_a_confirmation() {
         let mut menu = open();
-        assert_eq!(tap(&mut menu, DEV_MODE), None);
+        assert!(tap(&mut menu, DEV_MODE).is_none());
         assert_eq!(menu.title(), Some("DEV MODE"));
         // A second tap on the same spot does nothing.
-        assert_eq!(tap(&mut menu, DEV_MODE), None);
-        assert_eq!(tap(&mut menu, BACK_Y), None);
+        assert!(tap(&mut menu, DEV_MODE).is_none());
+        assert!(tap(&mut menu, BACK_Y).is_none());
         assert_eq!(menu.title(), Some("DEVICE"));
         tap(&mut menu, DEV_MODE);
-        assert_eq!(tap(&mut menu, CONFIRM_Y), Some(Command::ToggleDevMode));
+        assert!(matches!(
+            tap(&mut menu, CONFIRM_Y),
+            Some(Command::ToggleDevMode)
+        ));
     }
 
     #[test]
@@ -321,9 +513,89 @@ mod tests {
         let mut menu = open();
         menu.touch(Touch::Down(Point::new(111, BRIGHTNESS)));
         menu.touch(Touch::Move(Point::new(111, BRIGHTNESS - 40)));
-        assert_eq!(
-            menu.touch(Touch::Up(Point::new(111, BRIGHTNESS - 40))),
-            None
+        assert!(menu
+            .touch(Touch::Up(Point::new(111, BRIGHTNESS - 40)))
+            .is_none());
+    }
+
+    /// Reset's row and the middle of its hold button.
+    const RESET_ROW: i32 = 261;
+    const HOLD_Y: i32 = 333;
+
+    /// The reset confirmation of a YubiKey without a PIN.
+    fn reset_screen() -> Menu {
+        let mut menu = Menu::default();
+        tap(&mut menu, 240);
+        assert!(matches!(
+            tap(&mut menu, YUBIKEY),
+            Some(Command::Yubikey(Job::Status))
+        ));
+        assert_eq!(menu.title(), Some("BUSY"));
+        let mut client = bridge_core::ctap2::Client::new(
+            fake_yubikey::Fake::new(),
+            crate::yubikey::tests::Count(0),
         );
+        menu.finish(crate::yubikey::run(Job::Status, &mut client));
+        settle(&mut menu);
+        assert_eq!(menu.title(), Some("YUBIKEY"));
+        tap(&mut menu, RESET_ROW);
+        assert_eq!(menu.title(), Some("RESET"));
+        menu
+    }
+
+    #[test]
+    fn a_reset_must_be_held_for_three_seconds() {
+        let ms = Duration::from_millis;
+        let mut menu = reset_screen();
+        // A tap does nothing.
+        assert!(tap(&mut menu, HOLD_Y).is_none());
+        assert!(menu.tick(ms(5000)).is_none());
+        // Nor does letting go early, twice.
+        for start in [10_000, 20_000] {
+            menu.touch(Touch::Down(Point::new(111, HOLD_Y)));
+            assert!(menu.tick(ms(start)).is_none());
+            assert!(menu.tick(ms(start + 2999)).is_none());
+            menu.touch(Touch::Up(Point::new(111, HOLD_Y)));
+        }
+        // Nor does a contact that was lost.
+        menu.touch(Touch::Down(Point::new(111, HOLD_Y)));
+        assert!(menu.tick(ms(30_000)).is_none());
+        menu.cancel_contact();
+        assert!(menu.tick(ms(40_000)).is_none());
+        menu.touch(Touch::Down(Point::new(111, HOLD_Y)));
+        assert!(menu.tick(ms(50_000)).is_none());
+        assert!(matches!(
+            menu.tick(ms(53_000)),
+            Some(Command::Yubikey(Job::Reset))
+        ));
+        assert_eq!(menu.title(), Some("BUSY"));
+        assert!(menu.tick(ms(60_000)).is_none());
+    }
+
+    #[test]
+    fn a_new_screen_ignores_a_finger_that_lands_at_once() {
+        let ms = Duration::from_millis;
+        let mut menu = Menu::default();
+        let press = |menu: &mut Menu, y| {
+            menu.touch(Touch::Down(Point::new(111, y)));
+            menu.touch(Touch::Up(Point::new(111, y)))
+        };
+        press(&mut menu, 240);
+        // Before the first pass, and just short of the settle time.
+        press(&mut menu, DEVICE);
+        menu.tick(ms(1000));
+        menu.tick(ms(1299));
+        press(&mut menu, DEVICE);
+        assert_eq!(menu.title(), Some("MENU"));
+        menu.tick(ms(1300));
+        press(&mut menu, DEVICE);
+        assert_eq!(menu.title(), Some("DEVICE"));
+    }
+
+    #[test]
+    fn a_dark_screen_drops_the_yubikey_screens() {
+        let mut menu = reset_screen();
+        menu.lock();
+        assert_eq!(menu.title(), Some("MENU"));
     }
 }

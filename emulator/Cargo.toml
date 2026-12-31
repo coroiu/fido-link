@@ -9,6 +9,7 @@ publish = false
 bridge-core = { path = "../bridge-core" }
 embedded-graphics = "0.8.2"
 embedded-hal = "1.0"
+fake-yubikey = { path = "../fake-yubikey" }
 key-unit-logic = { path = "../key-unit-logic" }
 log = "0.4"
 minifb = "0.29"

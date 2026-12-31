@@ -7,7 +7,7 @@
 use core::ffi::c_void;
 #[cfg(feature = "plaintext-link")]
 use std::sync::atomic::{AtomicPtr, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::time::Duration;
 
 use esp_idf_svc::hal::delay::{TickType, BLOCK};
@@ -24,6 +24,9 @@ const MAX_CONFIG_LEN: usize = 1024;
 const START_TIMEOUT: Duration = Duration::from_secs(2);
 /// OUT reports waiting for the endpoint.
 const OUT_QUEUE: usize = 8;
+/// A [`Port`] gives up on a full queue after this long.
+const PORT_TRIES: u32 = 100;
+const PORT_WAIT: Duration = Duration::from_millis(5);
 
 #[derive(Debug, Clone, Copy)]
 #[allow(dead_code)] // the fields are only read through `Debug`
@@ -78,6 +81,30 @@ struct Client(sys::usb_host_client_handle_t);
 // the library guards with a critical section.
 unsafe impl Send for Client {}
 
+/// The way to the FIDO interface's OUT endpoint from another task.
+pub struct Port {
+    client: Client,
+    out: SyncSender<Report>,
+}
+
+impl Port {
+    /// Queues one report, waiting a short while for room.
+    pub fn send(&self, report: &Report) -> Result<(), Error> {
+        for _ in 0..PORT_TRIES {
+            match self.out.try_send(*report) {
+                Ok(()) => {
+                    // SAFETY: the client is registered and never deregistered.
+                    esp!(unsafe { sys::usb_host_client_unblock(self.client.0) })?;
+                    return Ok(());
+                }
+                Err(TrySendError::Full(_)) => std::thread::sleep(PORT_WAIT),
+                Err(TrySendError::Disconnected(_)) => return Err(Error::Thread),
+            }
+        }
+        Err(Error::Busy)
+    }
+}
+
 /// Remembers how far starting got, so that a retry continues from there.
 #[derive(Default)]
 pub struct UsbHost {
@@ -93,6 +120,14 @@ pub struct UsbHost {
 impl UsbHost {
     pub fn is_started(&self) -> bool {
         self.running.is_some()
+    }
+
+    /// `None` until the host has started.
+    pub fn port(&self) -> Option<Port> {
+        self.running.as_ref().map(|(client, out)| Port {
+            client: Client(client.0),
+            out: out.clone(),
+        })
     }
 
     /// Queues one OUT report for the FIDO interface, without blocking.

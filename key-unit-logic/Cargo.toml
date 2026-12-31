@@ -16,8 +16,10 @@ libm = "0.2"
 ed25519-dalek = { version = "3.0.0", default-features = false }
 sha2 = { version = "0.11", default-features = false }
 log = "0.4"
+zeroize = { version = "1", default-features = false }
 
 [dev-dependencies]
 png = "0.18"
+fake-yubikey = { path = "../fake-yubikey" }
 
 [workspace]
