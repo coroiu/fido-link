@@ -31,6 +31,7 @@ use key_unit_logic::app::{self, App, Net, Platform, UsbEvent};
 use key_unit_logic::approval::Ask;
 use key_unit_logic::ccid::{BulkPipe, Ccid};
 use key_unit_logic::diagnostics::{self, Link};
+use key_unit_logic::health::{Radio, Turn};
 use key_unit_logic::input::{Button, Touch};
 use key_unit_logic::ltr553::{self, Ltr553};
 use key_unit_logic::oath::{self, WallClock};
@@ -201,6 +202,10 @@ pub struct World {
     pub image: Image,
     /// The network task stops making progress.
     pub net_stuck: bool,
+    /// The USB host's tasks hang: no news, and nothing from the port.
+    pub usb_stuck: bool,
+    /// Shutting the Bluetooth stack down fails.
+    pub deinit_fault: bool,
     /// Times the firmware has started.
     pub boots: u32,
     /// Buttons held down, indexed by `Button`.
@@ -273,6 +278,8 @@ impl Default for World {
             light_with_5v: 0,
             image: Image::Confirmed,
             net_stuck: false,
+            usb_stuck: false,
+            deinit_fault: false,
             boots: 0,
             buttons: [false; 3],
             touches: VecDeque::new(),
@@ -609,6 +616,11 @@ struct Board {
     last_beat: Duration,
     /// Since when the link has been asked to shut down.
     parked_since: Option<Duration>,
+    /// When the USB host's tasks last ran.
+    usb_beat: Duration,
+    radio: Radio,
+    /// [`Platform::link_stuck`].
+    link_stuck: bool,
 }
 
 impl Platform for Board {
@@ -628,11 +640,19 @@ impl Platform for Board {
 
     fn usb_start(&mut self) -> Result<(), Infallible> {
         self.started = true;
+        self.usb_beat = self.now();
         Ok(())
+    }
+
+    fn usb_beat(&self) -> Option<Duration> {
+        self.started.then_some(self.usb_beat)
     }
 
     /// What is in the port enumerates while it is powered.
     fn usb_poll(&mut self) -> Option<UsbEvent<Infallible>> {
+        if lock(&self.world).usb_stuck {
+            return None;
+        }
         let (present, dongle) = {
             let world = lock(&self.world);
             let powered = self.started && world.boosting();
@@ -906,11 +926,13 @@ impl Platform for Board {
         }
     }
 
+    /// Also after a shutdown that failed.
     fn link_parked(&mut self) -> bool {
-        let done = self
-            .parked_since
-            .is_some_and(|since| self.now().saturating_sub(since) >= PARK_TIME);
-        done && !lock(&self.world).park_hang
+        self.parked_since.is_some() && self.radio != Radio::Up
+    }
+
+    fn link_stuck(&self) -> bool {
+        self.link_stuck
     }
 
     fn deep_sleep(&mut self, _wake: &[Button]) {
@@ -932,7 +954,35 @@ impl Platform for Board {
 impl Board {
     fn link_down(&self) -> bool {
         let world = lock(&self.world);
-        world.forgotten || world.link_paused || world.parking
+        world.forgotten || world.link_paused || world.parking || self.radio != Radio::Up
+    }
+
+    /// The USB host's tasks, which run while the control loop sleeps.
+    fn usb_tasks(&mut self) {
+        if !lock(&self.world).usb_stuck {
+            self.usb_beat = self.now();
+        }
+    }
+
+    /// The link task's handling of the Bluetooth stack.
+    fn radio_task(&mut self) {
+        let (park, fault) = {
+            let world = lock(&self.world);
+            (world.parking, world.deinit_fault)
+        };
+        match self.radio.turn(park) {
+            Turn::Run | Turn::Wait => {}
+            Turn::ShutDown => {
+                let due = self
+                    .parked_since
+                    .is_some_and(|since| self.now().saturating_sub(since) >= PARK_TIME);
+                if due && !lock(&self.world).park_hang {
+                    self.radio.shut_down(!fault);
+                }
+            }
+            Turn::Start => self.radio.started(),
+            Turn::Stuck => self.link_stuck = true,
+        }
     }
 
     fn computer_gets(&mut self, reports: impl IntoIterator<Item = Report>) {
@@ -1138,6 +1188,9 @@ impl Sim {
             job: None,
             last_beat: Duration::ZERO,
             parked_since: None,
+            usb_beat: Duration::ZERO,
+            radio: Radio::default(),
+            link_stuck: false,
         };
         Self {
             world,
@@ -1169,10 +1222,20 @@ impl Sim {
         }
         let wanted = self.wants_touch();
         lock(&self.world).touch_live = wanted;
+        self.board.radio_task();
         self.board.relay_reports();
         self.board.dongle_tick();
-        self.app
-            .step(&mut self.board, &mut self.pmu, &mut self.screen)
+        let wait = self
+            .app
+            .step(&mut self.board, &mut self.pmu, &mut self.screen);
+        self.board.usb_tasks();
+        wait
+    }
+
+    /// Time passes with the control loop, and so the USB client task waiting on
+    /// it, held up.
+    pub fn stall(&mut self, duration: Duration) {
+        self.clock.sleep(duration);
     }
 
     /// The board in deep sleep: the dongle, with no link, refuses what the

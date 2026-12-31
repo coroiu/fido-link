@@ -245,6 +245,7 @@ impl Script {
                     return Err(format!("5V switched off {count} times with touch live").into());
                 }
             }
+            ["stall", ms] => self.sim.stall(Duration::from_millis(ms.parse()?)),
             // Lost and back before the control loop looks; no time passes.
             ["drop-link"] => lock(&self.sim.world).drop_link = true,
             ["expect", "keepalives"] => {
@@ -420,6 +421,8 @@ impl Script {
                 "stuck-on" => world.stuck_on = switch(value)?,
                 "park-hang" => world.park_hang = switch(value)?,
                 "net-stuck" => world.net_stuck = switch(value)?,
+                "usb-stuck" => world.usb_stuck = switch(value)?,
+                "deinit-fault" => world.deinit_fault = switch(value)?,
                 "battery" => world.battery_mv = value.parse()?,
                 "light" => world.light = value.parse()?,
                 "light-fault" => world.light_dead = switch(value)?,
@@ -1409,6 +1412,63 @@ mod tests {
             &mut script(),
             "press boot 3100; wait 1500; set net-stuck on; wait 118000; expect boots 2; \
              wait 4000; expect boots 3",
+        );
+    }
+
+    #[test]
+    fn stuck_usb_tasks_switch_5v_off_and_restart() {
+        run(
+            &mut script(),
+            "press power; wait 500; expect 5v on; set usb-stuck on; set yubikey off; \
+             wait 14000; expect 5v on; expect boots 1; wait 3000; expect 5v off; \
+             expect boots 2",
+        );
+    }
+
+    #[test]
+    fn stuck_usb_tasks_count_also_with_5v_off() {
+        run(
+            &mut script(),
+            "press power; wait 500; press demo; expect 5v off; set usb-stuck on; \
+             wait 17000; expect boots 2; wait 60000; expect boots 2",
+        );
+    }
+
+    #[test]
+    fn no_restart_for_usb_while_5v_is_stuck_on() {
+        run(
+            &mut script(),
+            "press power; wait 500; set stuck-on on; set usb-stuck on; wait 60000; \
+             expect 5v on; expect boots 1; expect text MAY BE ON; \
+             set stuck-on off; wait 3000; expect 5v off; expect boots 2",
+        );
+    }
+
+    #[test]
+    fn a_stalled_control_loop_is_not_stuck_usb() {
+        run(
+            &mut script(),
+            "press power; wait 500; stall 9000; wait 2000; expect 5v on; expect boots 1",
+        );
+    }
+
+    #[test]
+    fn a_failed_bluetooth_shutdown_restarts_if_the_board_stays_awake() {
+        // The button that stops the parking arrives as the shutdown fails.
+        run(
+            &mut script(),
+            "set deinit-fault on; set park-hang on; wait 151000; expect sleep parking; \
+             expect boots 1; set park-hang off; press demo; wait 1000; expect boots 2; \
+             computer signin webauthn.io; wait 100; expect boots 2",
+        );
+    }
+
+    #[test]
+    fn a_failed_bluetooth_shutdown_does_not_keep_the_board_up() {
+        run(
+            &mut script(),
+            "set deinit-fault on; wait 152000; expect sleep asleep; expect boots 1; \
+             press demo; wait 500; expect sleep awake; expect boots 2",
         );
     }
 
