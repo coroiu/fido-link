@@ -16,6 +16,7 @@ use key_unit_logic::fido::Report;
 use key_unit_logic::usb_desc::{self, HidPair};
 use log::{info, warn};
 
+use crate::stack::Watch;
 use crate::usb_link::Link;
 
 /// Longest configuration descriptor read.
@@ -154,7 +155,7 @@ impl UsbHost {
         }
         if !self.daemon {
             std::thread::Builder::new()
-                .stack_size(4096)
+                .stack_size(DAEMON_STACK)
                 .spawn(daemon)
                 .map_err(|_| Error::Thread)?;
             self.daemon = true;
@@ -166,7 +167,7 @@ impl UsbHost {
                 let events = events.clone();
                 let (out_tx, out_rx) = mpsc::sync_channel(OUT_QUEUE);
                 std::thread::Builder::new()
-                    .stack_size(8192)
+                    .stack_size(CLIENT_STACK)
                     .spawn(move || client(events, out_rx, ready_tx))
                     .map_err(|_| Error::Thread)?;
                 self.out = Some(out_tx);
@@ -191,6 +192,11 @@ impl UsbHost {
     }
 }
 
+const DAEMON_STACK: usize = 4096;
+static DAEMON_STACK_WATCH: Watch = Watch::new("usb-daemon", DAEMON_STACK);
+const CLIENT_STACK: usize = 8192;
+static CLIENT_STACK_WATCH: Watch = Watch::new("usb-client", CLIENT_STACK);
+
 fn daemon() {
     loop {
         let mut flags = 0;
@@ -201,6 +207,7 @@ fn daemon() {
             warn!("usb_host_lib_handle_events: {e}");
             std::thread::sleep(Duration::from_millis(100));
         }
+        DAEMON_STACK_WATCH.check();
     }
 }
 
@@ -314,6 +321,7 @@ fn client(
         if device.as_ref().is_none_or(|d| d.link.is_none()) {
             while out.try_recv().is_ok() {}
         }
+        CLIENT_STACK_WATCH.check();
     }
 }
 

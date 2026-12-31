@@ -30,6 +30,7 @@ use key_unit_logic::relay::{KeyRelay, QUEUE};
 use log::{info, warn};
 
 use crate::session::Session;
+use crate::stack::Watch;
 use crate::usb_host;
 
 const SCAN_MS: i32 = 5000;
@@ -86,6 +87,11 @@ fn to_link(report: Report) {
     }
 }
 
+const STACK: usize = 16 * 1024;
+static STACK_WATCH: Watch = Watch::new("ble", STACK);
+const SETUP_STACK: usize = 4096;
+static SETUP_STACK_WATCH: Watch = Watch::new("ble-setup", SETUP_STACK);
+
 /// Starts the task that finds the dongle and stays connected to it.
 pub fn start() -> std::io::Result<()> {
     // Both directions' longest message.
@@ -95,7 +101,7 @@ pub fn start() -> std::io::Result<()> {
     }
     std::thread::Builder::new()
         // X25519 and the handshake.
-        .stack_size(16 * 1024)
+        .stack_size(STACK)
         .spawn(move || run(rx))
         .map(|_| ())
 }
@@ -277,6 +283,7 @@ fn run(queue: Receiver<Message>) {
             }
             UP.store(false, Ordering::Release);
             relay().link_down(crate::uptime());
+            STACK_WATCH.check();
             // For the `CANCEL`s.
             usb_host::wake();
             std::thread::sleep(RETRY);
@@ -410,7 +417,7 @@ impl SetupLimit {
     fn start(connection: u16) -> std::io::Result<Self> {
         let (done, finished) = mpsc::channel();
         let watcher = std::thread::Builder::new()
-            .stack_size(4096)
+            .stack_size(SETUP_STACK)
             .spawn(move || {
                 if finished.recv_timeout(SETUP_LIMIT) == Err(RecvTimeoutError::Timeout) {
                     warn!("BLE setup took too long: disconnecting");
@@ -425,6 +432,7 @@ impl SetupLimit {
                         warn!("ble_gap_terminate: {e}");
                     }
                 }
+                SETUP_STACK_WATCH.check();
             })?;
         Ok(Self {
             done: Some(done),
@@ -478,6 +486,7 @@ async fn relay_over(
     let deadline = crate::uptime() + Duration::from_millis(KEY_HANDSHAKE_TIMEOUT_MS);
     let mut measure_at = crate::uptime();
     while !lost.get() && !PAUSED.load(Ordering::Acquire) {
+        STACK_WATCH.check();
         let up = tunnel.is_up();
         if up && crate::uptime() >= measure_at {
             measure_at = crate::uptime() + RSSI_PERIOD;

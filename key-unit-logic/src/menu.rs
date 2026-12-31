@@ -17,6 +17,7 @@ use crate::diagnostics::{self, Link};
 use crate::input::Touch;
 use crate::key_menu::{draw_confirm, Intent, KeyData, KeyPage, Nav, CANCEL, HOLD};
 use crate::prompt::shown_char;
+use crate::recent::Recent;
 use crate::scene::{Frame, Ink};
 use crate::settings::Settings;
 use crate::ui::{Gesture, Gestures, List, Row, Stack, TouchButton};
@@ -30,6 +31,8 @@ pub const SETTLE_TIME: Duration = Duration::from_millis(300);
 
 /// Closes the root screen, goes back from the others.
 pub(crate) const BACK: TouchButton = TouchButton::new(2, 142, 70, 16, Ink::Ground, Ink::Request);
+/// On the diagnostics screen, below what it says.
+const LOG: TouchButton = TouchButton::new(2, 123, 70, 16, Ink::Ground, Ink::Request);
 const CONFIRM: TouchButton = TouchButton::new(2, 120, 70, 18, Ink::Dark, Ink::Gold);
 pub(crate) const LIST_TOP: i32 = 18;
 pub(crate) const LIST_HEIGHT: i32 = 122;
@@ -203,6 +206,9 @@ enum Page {
     Device(List),
     /// Read only.
     Diagnostics,
+    /// Read only; [`Menu::set_recent`] fills it, newest first, with how long
+    /// ago each line was.
+    Log(Vec<(&'static str, String)>),
     /// Read only; [`Menu::set_activity`] fills it.
     Activity(List),
     /// Developer mode opens a network listener, so one tap is not enough.
@@ -238,6 +244,7 @@ impl Menu {
             Page::Device(_) => "DEVICE",
             Page::Diagnostics => "DIAGNOSTICS",
             Page::Activity(_) => "ACTIVITY",
+            Page::Log(_) => "LOG",
             Page::ConfirmDevMode => "DEV MODE",
             Page::ConfirmForget => "FORGET",
         })
@@ -285,6 +292,15 @@ impl Menu {
 
     /// Updates the activity screen, if it is showing: call on every pass, as
     /// the ages change. Sites are only copied out of `log` while it shows.
+    pub fn set_recent(&mut self, recent: &Recent, now: Duration) {
+        if let Some(Page::Log(lines)) = self.pages.top_mut() {
+            *lines = recent
+                .lines()
+                .map(|(line, at)| (line, age(now.saturating_sub(at))))
+                .collect();
+        }
+    }
+
     pub fn set_activity(&mut self, log: &Log, now: Duration) {
         let recording = self.info.settings.approval();
         if let Some(Page::Activity(list)) = self.pages.top_mut() {
@@ -331,7 +347,7 @@ impl Menu {
                 self.go(nav)
             }
             (
-                Some(Page::Diagnostics | Page::ConfirmDevMode | Page::ConfirmForget),
+                Some(Page::Diagnostics | Page::Log(_) | Page::ConfirmDevMode | Page::ConfirmForget),
                 Gesture::Drag { .. },
             ) => None,
             (Some(Page::ConfirmForget), Gesture::Tap(at)) => {
@@ -345,7 +361,13 @@ impl Menu {
                 self.back();
                 None
             }
-            (Some(Page::Diagnostics | Page::Activity(_)), Gesture::Tap(_)) => None,
+            (Some(Page::Diagnostics), Gesture::Tap(at)) => {
+                if LOG.hit(at) {
+                    self.pages.push(Page::Log(Vec::new()));
+                }
+                None
+            }
+            (Some(Page::Log(_) | Page::Activity(_)), Gesture::Tap(_)) => None,
             (Some(Page::ConfirmDevMode), Gesture::Tap(at)) => {
                 CONFIRM.hit(at).then_some(Command::ToggleDevMode)
             }
@@ -508,7 +530,11 @@ impl Menu {
             Some(Page::Root(_)) => self.key = KeyData::default(),
             Some(Page::Key(page)) => self.key.refresh(page),
             Some(
-                Page::Diagnostics | Page::Activity(_) | Page::ConfirmDevMode | Page::ConfirmForget,
+                Page::Diagnostics
+                | Page::Log(_)
+                | Page::Activity(_)
+                | Page::ConfirmDevMode
+                | Page::ConfirmForget,
             ) => {}
         }
     }
@@ -547,6 +573,15 @@ impl Menu {
                         y += 7;
                     }
                     y += 4;
+                }
+                LOG.draw(frame, "LOG", pressed);
+            }
+            Page::Log(lines) => {
+                let mut y = 20;
+                for (line, when) in lines {
+                    frame.text_at(line, 2, y, Ink::Text, 1);
+                    frame.text_at(when, 2, y + 7, Ink::Metal, 1);
+                    y += 16;
                 }
             }
             // Its own buttons, no bars.

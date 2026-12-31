@@ -11,6 +11,7 @@ mod manage;
 mod ota;
 mod pairing_store;
 mod session;
+mod stack;
 mod usb_host;
 mod usb_link;
 mod wifi_log;
@@ -69,6 +70,8 @@ const BRIGHTNESS: &str = "bright";
 const SCREEN_OFF: &str = "screen_off";
 const APPROVAL: &str = "approve";
 const AUTO_BRIGHTNESS: &str = "autobright";
+/// As `CONFIG_ESP_MAIN_TASK_STACK_SIZE`.
+static MAIN_STACK: stack::Watch = stack::Watch::new("main", 16 * 1024);
 const PMU_TIMEOUT: Duration = Duration::from_millis(100);
 /// Short, so that a stuck touch controller does not hold up the loop.
 const TOUCH_TIMEOUT: Duration = Duration::from_millis(30);
@@ -296,6 +299,7 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
             app.touch_lost();
         }
         let mut wait = app.step(&mut hardware, pmu, &mut screen);
+        MAIN_STACK.check();
         if touch.borrow().is_enabled() {
             wait = wait.min(cst226se::POLL);
         }

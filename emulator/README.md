@@ -66,7 +66,7 @@ END
 | `press power\|demo\|boot [MS]` | press a button (`gpio12`, `gpio16`, `gpio0`) |
 | `update` | an update has been installed over WiFi |
 | `hold B`, `release B` | keep a button down |
-| `set cable\|yubikey\|yubikey-mute\|boost-fault\|i2c-dead\|stuck-on\|net-stuck on\|off` | fake states |
+| `set cable\|yubikey\|yubikey-mute\|boost-fault\|adc-fault\|i2c-dead\|stuck-on\|net-stuck on\|off` | fake states |
 | `set store-fault on\|off` | settings cannot be stored |
 | `set pin DIGITS\|none`, `set retries N` | the fake YubiKey's PIN |
 | `set touch on` | touch the YubiKey |
@@ -87,6 +87,7 @@ END
 | `expect pin DIGITS\|none`, `expect passkeys N` | what is on the fake YubiKey |
 | `set signal DBM\|none`, `set link-fault on\|off` | the link, for the diagnostics screen |
 | `expect diag WORDS` | what the diagnostics screen says, showing or not |
+| `expect log LINE / LINE` | the diagnostics log contains these, newest first |
 | `set light COUNTS`, `set light-fault on\|off` | the light sensor (starts at 4000) |
 | `expect light quiet` | the light sensor was never touched with 5V on |
 | `set battery MV`, `set wifi off\|down\|up` | `off` is a build without WiFi credentials; `up` at start |

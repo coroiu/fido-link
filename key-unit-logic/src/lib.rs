@@ -20,6 +20,7 @@ pub mod ltr553;
 pub mod menu;
 pub mod pairing;
 pub mod prompt;
+pub mod recent;
 pub mod relay;
 pub mod scene;
 pub mod screen;
