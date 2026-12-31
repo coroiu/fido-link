@@ -27,7 +27,7 @@ use key_unit_logic::approval::{Ask, KEEPALIVE_PERIOD};
 use key_unit_logic::diagnostics::Link;
 use key_unit_logic::fido::Report;
 use key_unit_logic::health::{Radio, Turn};
-use key_unit_logic::relay::{KeyRelay, QUEUE};
+use key_unit_logic::relay::{KeyRelay, Usage, QUEUE};
 use log::{info, warn};
 
 use crate::session::Session;
@@ -214,6 +214,10 @@ pub fn set_range(lock: bool, near_on: Option<u32>) {
 }
 
 /// What waits for the user. For the control loop.
+pub fn usage() -> Usage {
+    relay().usage(crate::uptime())
+}
+
 pub fn asking() -> Option<Ask> {
     relay().asking()
 }

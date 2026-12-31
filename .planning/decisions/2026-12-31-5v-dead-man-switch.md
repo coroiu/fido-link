@@ -1,6 +1,6 @@
 # 5V dead-man switch: feed the PMU watchdog while 5V is on
 
-Status: Proposed (Ada, 2026-12-31, fido-link-931.23). Only the USB heartbeats are built (fido-link-931.27); the PMU watchdog is not approved and not built. Nothing here has run on hardware.
+Status: Accepted (Andreas, 2026-12-31). Proposed by Ada (fido-link-931.23); USB heartbeats built in fido-link-931.27, the PMU watchdog in fido-link-931.24. Nothing here has run on hardware.
 
 ## Context
 5V on the port must not outlive the firmware's control of it: the PMU's bus pin is USB-C VBUS, with no switch between them. Today the SY6970 watchdog is disabled, which leaves three gaps:
@@ -64,7 +64,7 @@ Heartbeats: each USB task stores the uptime on every pass, as `dev_net` does. Th
 - 5V can stay on for up to about 40 s after the ESP32 stops (no specified maximum), so **the rule stays: connect a computer only at `5V off` or a measured 0 V.**
 - After an expiry with the ESP32 still stopped, a cable charges at the PMU's defaults until the firmware runs again.
 - One more read and write per second on the bus while 5V is on.
-- **Not covered:** a USB library that keeps running but misses a removal. The heartbeats stay fresh and 5V stays on until a button is pressed. The PMU cannot help: it does not measure boost current. An idle limit on 5V would bound it, but changes how the product behaves: Andreas's call, separate bead.
+- **Not covered:** a USB library that keeps running but misses a removal. The heartbeats stay fresh and 5V stays on until a button is pressed. The PMU cannot help: it does not measure boost current. An idle limit on 5V bounds it: added in fido-link-931.31 (2 minutes).
 
 ## Implementation plan (Ruby)
 One bead; steps 1-3 are host-tested, step 4 is build-only.

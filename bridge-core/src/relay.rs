@@ -83,6 +83,11 @@ impl Outstanding {
         evicted
     }
 
+    /// Whether no response is owed at all.
+    pub fn is_empty(&self) -> bool {
+        self.requests.iter().all(Option::is_none)
+    }
+
     /// Whether a response is owed on `cid`.
     pub fn owes(&self, cid: u32) -> bool {
         self.requests.iter().flatten().any(|r| r.cid == cid)

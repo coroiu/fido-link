@@ -51,6 +51,17 @@ fn cid(report: &Report) -> u32 {
     Packet::parse(report).cid()
 }
 
+/// How much the computer is using the authenticator, for the
+/// [idle limit](crate::session::IDLE_LIMIT) of 5V.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    /// A request is being read, waits for the user or is owed an answer by
+    /// the authenticator.
+    pub busy: bool,
+    /// Reports taken from the computer or passed back to it so far, wrapping.
+    pub reports: u32,
+}
+
 #[derive(Default)]
 pub struct KeyRelay {
     /// Requests need no approval. Negated so that the default asks.
@@ -67,6 +78,8 @@ pub struct KeyRelay {
     near_on: Option<u32>,
     /// Links lost so far.
     link_drops: u32,
+    /// [`Usage::reports`].
+    reports: u32,
     to_usb: VecDeque<Report>,
     /// `CANCEL` reports, which go ahead of everything.
     cancels: VecDeque<Report>,
@@ -90,6 +103,7 @@ impl KeyRelay {
             range_lock: false,
             near_on: None,
             link_drops: 0,
+            reports: 0,
             to_usb: VecDeque::new(),
             cancels: VecDeque::new(),
             outstanding: Outstanding::new(),
@@ -121,6 +135,7 @@ impl KeyRelay {
                 return refusal(&report);
             }
         }
+        self.reports = self.reports.wrapping_add(1);
         let gated = if self.unasked {
             Gated::Pass
         } else {
@@ -274,10 +289,28 @@ impl KeyRelay {
         }
         // As in `DongleRelay::from_key`: broadcast replies carry a nonce, and
         // several may be on their way at once, this board's own among them.
-        self.sent.response(report);
+        let sent = self.sent.response(report);
         self.gate.answered(report);
         let owed = self.outstanding.response(report);
+        if sent || owed {
+            self.reports = self.reports.wrapping_add(1);
+        }
         owed || cid == BROADCAST_CID
+    }
+
+    /// Whether a request is under way, and how many reports have passed.
+    pub fn usage(&mut self, now: Duration) -> Usage {
+        self.cancelled.expire(millis(now));
+        let busy = self.gate.busy()
+            || !self.to_usb.is_empty()
+            || !self.cancels.is_empty()
+            || !self.outstanding.is_empty()
+            || !self.sent.is_empty()
+            || !self.cancelled.is_empty();
+        Usage {
+            busy,
+            reports: self.reports,
+        }
     }
 
     pub fn open(&mut self) {
@@ -343,7 +376,9 @@ impl KeyRelay {
 mod tests {
     use super::*;
     use bridge_core::ctap2::Status;
-    use bridge_core::ctaphid::{error_packet, init_request, ErrorCode, Exchange};
+    use bridge_core::ctaphid::{
+        error_packet, init_request, keepalive_packet, ErrorCode, Exchange, KeepaliveStatus,
+    };
     use bridge_core::relay::{DongleRelay, FromHost, CHANNELS};
 
     fn request() -> Report {
@@ -383,6 +418,66 @@ mod tests {
         assert_eq!(relay.next_to_usb(T0), Some(report));
         relay.link_down(T0);
         relay
+    }
+
+    #[test]
+    fn busy_from_the_request_to_its_answer() {
+        let mut relay = open();
+        assert_eq!(relay.usage(T0), Usage::default());
+        // Broadcast replies to the key unit's own requests are not use.
+        relay.from_usb(&other(BROADCAST_CID), T0);
+        assert_eq!(relay.usage(T0), Usage::default());
+        relay.from_link(cbor(1), T0);
+        assert_eq!(
+            relay.usage(T0),
+            Usage {
+                busy: true,
+                reports: 1
+            }
+        );
+        relay.next_to_usb(T0);
+        assert!(relay.usage(T0).busy);
+        relay.from_usb(&keepalive_packet(5, KeepaliveStatus::UP_NEEDED), T0);
+        assert_eq!(
+            relay.usage(T0),
+            Usage {
+                busy: true,
+                reports: 2
+            }
+        );
+        relay.from_usb(&message(5, Command::CBOR, &[0])[0], T0);
+        assert_eq!(
+            relay.usage(T0),
+            Usage {
+                busy: false,
+                reports: 3
+            }
+        );
+    }
+
+    #[test]
+    fn busy_while_the_user_is_asked() {
+        let mut relay = KeyRelay::new();
+        relay.open();
+        // `makeCredential`, only partly read.
+        let data = [1; 100];
+        let first = message(5, Command::CBOR, &data)[0];
+        relay.from_link(first, T0);
+        assert!(relay.usage(T0).busy);
+        // `reset` waits for the user.
+        let mut relay = KeyRelay::new();
+        relay.open();
+        relay.from_link(message(5, Command::CBOR, &[7])[0], T0);
+        assert!(relay.asking().is_some());
+        assert!(relay.usage(T0).busy);
+    }
+
+    #[test]
+    fn a_given_up_request_is_busy_until_drained() {
+        let mut relay = lost(cbor(1));
+        assert!(relay.usage(T0).busy);
+        relay.next_to_usb(T0);
+        assert!(!relay.usage(T0 + DRAIN_TIMEOUT).busy);
     }
 
     #[test]
