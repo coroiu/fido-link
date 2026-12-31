@@ -27,6 +27,7 @@ pub mod scene;
 pub mod screen;
 pub mod session;
 pub mod settings;
+pub mod sleep;
 pub mod status;
 pub mod sy6970;
 pub mod ui;

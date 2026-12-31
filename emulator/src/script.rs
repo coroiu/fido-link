@@ -102,6 +102,27 @@ impl Script {
                     return Err(format!("image is {image}").into());
                 }
             }
+            ["expect", "sleep", value] => {
+                let stage = self.sim.sleep_stage();
+                if stage != *value {
+                    return Err(format!("the board is {stage}").into());
+                }
+            }
+            ["expect", "adc", value] => {
+                if lock(&self.sim.world).adc_on() != switch(value)? {
+                    return Err(format!("the PMU's ADC is not {value}").into());
+                }
+            }
+            ["expect", "light", "standby"] => {
+                if lock(&self.sim.world).light_active {
+                    return Err("the light sensor is measuring".into());
+                }
+            }
+            ["expect", "light", "active"] => {
+                if !lock(&self.sim.world).light_active {
+                    return Err("the light sensor is in standby".into());
+                }
+            }
             ["expect", "boots", value] => {
                 let boots = lock(&self.sim.world).boots;
                 if boots != value.parse()? {
@@ -385,6 +406,7 @@ impl Script {
                 "i2c-dead" => world.i2c_dead = switch(value)?,
                 "adc-fault" => world.adc_fault = switch(value)?,
                 "stuck-on" => world.stuck_on = switch(value)?,
+                "park-hang" => world.park_hang = switch(value)?,
                 "net-stuck" => world.net_stuck = switch(value)?,
                 "battery" => world.battery_mv = value.parse()?,
                 "light" => world.light = value.parse()?,
@@ -1738,6 +1760,149 @@ mod tests {
              computer signin webauthn.io; expect computer error; \
              expect log OUT OF RANGE; set signal -60; wait 100; \
              computer signin webauthn.io; expect prompt signin webauthn.io",
+        );
+    }
+
+    const ASLEEP: &str = "wait 152000; expect sleep asleep";
+
+    #[test]
+    fn sleeps_two_minutes_after_the_screen_goes_dark() {
+        run(
+            &mut script(),
+            "wait 1000; expect light active; wait 148000; expect backlight 0; \
+             expect sleep awake; expect adc on; wait 3000; expect sleep asleep; \
+             expect 5v off; expect adc off; expect light standby; expect touch off; \
+             expect boots 1",
+        );
+    }
+
+    #[test]
+    fn use_puts_sleep_off() {
+        run(
+            &mut script(),
+            "wait 100000; press boot; wait 140000; expect sleep awake; wait 15000; \
+             expect sleep asleep",
+        );
+    }
+
+    #[test]
+    fn gpio16_only_wakes() {
+        let mut script = script();
+        run(&mut script, ASLEEP);
+        run(
+            &mut script,
+            "tap 111 240; expect sleep asleep; press boot; expect sleep asleep; \
+             press demo; expect sleep awake; expect boots 2; expect backlight 70; \
+             expect 5v off; expect adc on; wait 1000; expect 5v off; expect light active",
+        );
+        assert!(!script.sim.showing_art());
+        // And it sleeps again.
+        run(&mut script, ASLEEP);
+    }
+
+    #[test]
+    fn gpio12_wakes_and_switches_5v_on_and_holding_it_is_not_a_second_click() {
+        let mut script = script();
+        run(&mut script, ASLEEP);
+        run(
+            &mut script,
+            "hold power; wait 3000; expect sleep awake; expect boots 2; expect 5v on; \
+             release power; wait 500; expect 5v on; press power; expect 5v off",
+        );
+    }
+
+    #[test]
+    fn a_wake_by_gpio12_with_the_port_powered_is_refused() {
+        let mut script = script();
+        run(&mut script, ASLEEP);
+        run(
+            &mut script,
+            "set cable on; expect sleep asleep; press power; wait 2000; expect boots 2; \
+             expect 5v off; expect text REFUSED",
+        );
+    }
+
+    #[test]
+    fn a_button_held_through_boot_is_not_a_click() {
+        run(
+            &mut script(),
+            "hold power; reset; wait 1000; expect 5v off; release power; press power; expect 5v on",
+        );
+    }
+
+    #[test]
+    fn the_dongle_refuses_while_the_board_sleeps() {
+        let mut script = script();
+        run(&mut script, ASLEEP);
+        run(
+            &mut script,
+            "computer; expect computer error; expect sleep asleep; expect relayed 0",
+        );
+    }
+
+    #[test]
+    fn a_touch_or_a_button_stops_the_parking() {
+        let mut script = script();
+        run(
+            &mut script,
+            "set park-hang on; wait 151000; expect sleep parking; computer; \
+             expect computer error; tap 111 240; expect sleep awake; expect menu closed; \
+             expect backlight 70; wait 151000; expect sleep parking; press demo; \
+             expect sleep awake; computer; expect computer error; expect boots 1",
+        );
+    }
+
+    #[test]
+    fn a_link_that_does_not_park_is_slept_through() {
+        run(
+            &mut script(),
+            "set park-hang on; wait 151000; expect sleep parking; wait 55000; \
+             expect sleep parking; wait 10000; expect sleep asleep",
+        );
+    }
+
+    #[test]
+    fn a_powered_port_keeps_the_board_awake() {
+        let mut script = script();
+        run(
+            &mut script,
+            "set cable on; wait 200000; expect sleep awake; set cable off; wait 3000; \
+             expect sleep asleep",
+        );
+    }
+
+    #[test]
+    fn a_cable_or_a_silent_pmu_while_parking_stops_it() {
+        for fault in ["cable", "i2c-dead"] {
+            let mut script = script();
+            run(
+                &mut script,
+                "set park-hang on; wait 151000; expect sleep parking",
+            );
+            run(&mut script, &format!("set {fault} on; expect sleep awake"));
+            run(&mut script, "wait 200000; expect sleep awake");
+        }
+    }
+
+    #[test]
+    fn unconfirmed_5v_never_sleeps() {
+        run(
+            &mut script(),
+            "press power; set stuck-on on; press power; wait 400000; expect 5v on; \
+             expect sleep awake; set stuck-on off; wait 200000; expect 5v off; \
+             expect sleep asleep",
+        );
+    }
+
+    #[test]
+    fn neither_5v_nor_developer_mode_sleeps() {
+        run(
+            &mut script(),
+            "press power; wait 400000; expect 5v on; expect sleep awake",
+        );
+        run(
+            &mut script(),
+            "hold boot; wait 4000; release boot; expect dev on; wait 400000; expect sleep awake",
         );
     }
 }

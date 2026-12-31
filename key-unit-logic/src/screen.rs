@@ -72,6 +72,12 @@ where
         })
     }
 
+    /// For shutting the panel down before sleep. Nothing is drawn after that:
+    /// what is on it is no longer tracked.
+    pub fn panel_mut(&mut self) -> &mut D {
+        &mut self.panel
+    }
+
     /// The status texts, whether or not they are on the panel right now.
     pub fn status(&self) -> &Status {
         &self.status

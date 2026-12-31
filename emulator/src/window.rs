@@ -166,6 +166,7 @@ fn describe(world: &World) -> String {
         (world.i2c_dead, "PMU dead"),
         (world.stuck_on, "stuck on"),
         (world.net_stuck, "net stuck"),
+        (world.asleep, "asleep"),
     ] {
         if set {
             title.push_str(" | ");

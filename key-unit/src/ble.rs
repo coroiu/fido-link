@@ -40,6 +40,8 @@ const SETUP_LIMIT: Duration = Duration::from_secs(10);
 /// supervision timeout, 2 s, ends one the peer no longer answers on.
 const HANG_UP_LIMIT: Duration = Duration::from_secs(5);
 const RETRY: Duration = Duration::from_secs(1);
+/// How often a parked link task looks for work again.
+const PARK_POLL: Duration = Duration::from_millis(100);
 /// How often, and how far apart, a write is tried while NimBLE is out of
 /// buffers.
 const SEND_ATTEMPTS: u8 = 100;
@@ -57,6 +59,12 @@ static RELAY: Mutex<KeyRelay> = Mutex::new(KeyRelay::new());
 static TO_LINK: OnceLock<SyncSender<Message>> = OnceLock::new();
 /// The link stays down: a dongle is in the port.
 static PAUSED: AtomicBool = AtomicBool::new(false);
+/// The link and NimBLE are to shut down, for sleep.
+static PARK: AtomicBool = AtomicBool::new(false);
+/// They have. Only written by the link task.
+static PARKED: AtomicBool = AtomicBool::new(false);
+/// The link task was started.
+static RUNNING: AtomicBool = AtomicBool::new(false);
 /// The tunnel is up.
 static UP: AtomicBool = AtomicBool::new(false);
 /// In dBm, from the last measurement.
@@ -103,7 +111,19 @@ pub fn start() -> std::io::Result<()> {
         // X25519 and the handshake.
         .stack_size(STACK)
         .spawn(move || run(rx))
-        .map(|_| ())
+        .map(|_| RUNNING.store(true, Ordering::Release))
+}
+
+/// Drops the link and shuts NimBLE down, or brings both back. For the control
+/// loop, which does not wait here: see [`parked`].
+pub fn park(park: bool) {
+    PARK.store(park, Ordering::Release);
+}
+
+/// Whether [`park`] is done.
+pub fn parked() -> bool {
+    !RUNNING.load(Ordering::Acquire)
+        || (PARK.load(Ordering::Acquire) && PARKED.load(Ordering::Acquire))
 }
 
 /// Drops the link and keeps it down, or lets it come back. For the control
@@ -278,13 +298,31 @@ impl Error {
 fn run(queue: Receiver<Message>) {
     block_on(async {
         let device = BLEDevice::take();
-        if let Err(e) = device.set_preferred_mtu(256) {
-            warn!("BLE MTU: {e:?}");
-        }
+        set_mtu(device);
+        let mut stack_up = true;
         // The last client, kept until the next one is done with: NimBLE's task
         // may still be returning from its disconnect callback.
         let mut retired = None;
         loop {
+            if PARK.load(Ordering::Acquire) {
+                if stack_up {
+                    // It must go before NimBLE does.
+                    drop(retired.take());
+                    if let Err(e) = BLEDevice::deinit() {
+                        warn!("BLE deinit: {e}");
+                    }
+                    stack_up = false;
+                    PARKED.store(true, Ordering::Release);
+                }
+                std::thread::sleep(PARK_POLL);
+                continue;
+            }
+            if !stack_up {
+                PARKED.store(false, Ordering::Release);
+                BLEDevice::init();
+                set_mtu(device);
+                stack_up = true;
+            }
             if PAUSED.load(Ordering::Acquire) || !Session::wanted() {
                 std::thread::sleep(RETRY);
                 continue;
@@ -301,6 +339,12 @@ fn run(queue: Receiver<Message>) {
             std::thread::sleep(RETRY);
         }
     });
+}
+
+fn set_mtu(device: &mut BLEDevice) {
+    if let Err(e) = device.set_preferred_mtu(256) {
+        warn!("BLE MTU: {e:?}");
+    }
 }
 
 fn uuid(value: u128) -> BleUuid {
@@ -325,6 +369,9 @@ async fn session(
     let Some(address) = found else {
         return Ok(());
     };
+    if PARK.load(Ordering::Acquire) {
+        return Ok(());
+    }
 
     let mut client = device.new_client();
     // A 15 ms interval: the latency of the link is counted in intervals.
@@ -497,7 +544,7 @@ async fn relay_over(
     let mut hello = true;
     let deadline = crate::uptime() + Duration::from_millis(KEY_HANDSHAKE_TIMEOUT_MS);
     let mut measure_at = crate::uptime();
-    while !lost.get() && !PAUSED.load(Ordering::Acquire) {
+    while !lost.get() && !PAUSED.load(Ordering::Acquire) && !PARK.load(Ordering::Acquire) {
         STACK_WATCH.check();
         let up = tunnel.is_up();
         if up && crate::uptime() >= measure_at {

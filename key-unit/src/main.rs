@@ -11,6 +11,7 @@ mod manage;
 mod ota;
 mod pairing_store;
 mod session;
+mod sleep;
 mod stack;
 mod usb_host;
 mod usb_link;
@@ -38,6 +39,7 @@ use key_unit_logic::cst226se::{self, Cst226se};
 use key_unit_logic::devmode;
 use key_unit_logic::diagnostics::Link;
 use key_unit_logic::fido::Report;
+use key_unit_logic::input::Button;
 use key_unit_logic::ltr553::Ltr553;
 use key_unit_logic::screen::Line;
 use key_unit_logic::settings::Settings;
@@ -134,6 +136,7 @@ fn main() {
 }
 
 fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
+    let woken_by = sleep::woken_by();
     let peripherals = Peripherals::take()?;
     let pins = peripherals.pins;
 
@@ -151,6 +154,8 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
         bus.with_timeout(TOUCH_TIMEOUT),
         PinDriver::output(AnyIOPin::from(pins.gpio13))?,
     )));
+    // Held low if the board slept; the driver has it low again.
+    sleep::release_output(sleep::TOUCH_RESET_PIN);
     // Nothing is sent to it until the control loop finds 5V off.
     let light = Ltr553::new(bus.with_timeout(LIGHT_TIMEOUT));
     let mut guard = OffOnDrop(Sy6970::new(bus, FreeRtos));
@@ -260,6 +265,7 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
         dev_mode: on,
         trial: running.trial,
         settings: menu_settings,
+        woken_by,
     };
 
     // Not fatal: the key unit's own functions work without the radio.
@@ -269,6 +275,7 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
 
     // 5V on GPIO12, demo on GPIO16 (both switch 5V off), developer mode on BOOT,
     // which only selects download mode while the chip is being reset.
+    sleep::release_buttons();
     let buttons = [
         PinDriver::input(AnyIOPin::from(pins.gpio12), Pull::Up)?,
         PinDriver::input(AnyIOPin::from(pins.gpio16), Pull::Up)?,
@@ -286,6 +293,7 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
         light,
         net,
         job: None,
+        sleep: None,
     };
     let mut app = App::new(pmu, &mut screen, boot);
 
@@ -307,6 +315,9 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
         }
         let mut wait = app.step(&mut hardware, pmu, &mut screen);
         MAIN_STACK.check();
+        if let Some(wake) = hardware.sleep.take() {
+            sleep::enter(&mut screen, &mut hardware.backlight, &wake);
+        }
         if touch.borrow().is_enabled() {
             wait = wait.min(cst226se::POLL);
         }
@@ -326,6 +337,8 @@ struct Board {
     net: bool,
     /// The YubiKey menu job running.
     job: Option<manage::Worker>,
+    /// Sleep after this pass, to be woken by these.
+    sleep: Option<Vec<Button>>,
 }
 
 impl Platform for Board {
@@ -472,6 +485,23 @@ impl Platform for Board {
 
     fn ambient_light(&mut self) -> Option<u16> {
         self.light.read(uptime())
+    }
+
+    fn light_standby(&mut self) {
+        self.light.standby(uptime());
+    }
+
+    fn link_park(&mut self, park: bool) {
+        ble::park(park);
+    }
+
+    fn link_parked(&mut self) -> bool {
+        ble::parked()
+    }
+
+    // Done by the main loop, which has the panel.
+    fn deep_sleep(&mut self, wake: &[Button]) {
+        self.sleep = Some(wake.to_vec());
     }
 
     fn keep_image(&mut self) -> Result<(), String> {

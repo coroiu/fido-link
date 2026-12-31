@@ -12,10 +12,13 @@ use esp_idf_svc::hal::units::Hertz;
 use esp_idf_svc::sys::EspError;
 use key_unit_logic::screen::{self, PANEL_HEIGHT, PANEL_WIDTH};
 use key_unit_logic::settings::{backlight_level, BACKLIGHT_LEVELS};
+use log::warn;
 use mipidsi::interface::SpiInterface;
 use mipidsi::models::ST7796;
 use mipidsi::options::{ColorInversion, ColorOrder, Orientation};
 use mipidsi::Builder;
+
+use crate::sleep;
 
 /// Matches TFT_eSPI rotation 0 (MADCTL: MX only).
 const PORTRAIT: Orientation = Orientation::new().flip_horizontal();
@@ -64,6 +67,16 @@ impl Backlight {
     }
 }
 
+/// For deep sleep: the panel in sleep-in and the backlight low.
+pub fn sleep(screen: &mut Screen, backlight: &mut Backlight) {
+    if let Err(e) = screen.panel_mut().sleep(&mut Ets) {
+        warn!("display sleep: {e:?}");
+    }
+    if let Err(e) = backlight.set(0) {
+        warn!("backlight: {e}");
+    }
+}
+
 pub fn new(
     spi: SPI2<'static>,
     sclk: AnyIOPin<'static>,
@@ -100,6 +113,9 @@ pub fn new(
     let mut backlight = Backlight {
         pin: PinDriver::output(backlight)?,
     };
+    // Held low if the board slept.
+    backlight.pin.set_low()?;
+    sleep::release_output(sleep::BACKLIGHT_PIN);
     backlight.set(100)?;
 
     Ok((screen, backlight))
