@@ -10,7 +10,16 @@ Rust. Key unit (LilyGO T-Display-S3-Pro): ESP-IDF, `std`. Dongle (ESP32-S3 Mini)
 
 ## Repo layout
 
-Planned: `bridge-core/`, `key-unit/`, `dongle/`. No code yet.
+- `bridge-core/`: shared `no_std` protocol code (CTAPHID, CTAP2 client, pairing, encrypted link)
+- `key-unit/`: key unit firmware (ESP-IDF)
+- `key-unit-logic/`: the key unit's hardware-independent logic, screens and their tests
+- `dongle/`: dongle firmware (esp-hal)
+- `emulator/`: the key unit UI on the desktop, hardware faked
+- `fake-yubikey/`: test authenticator for the emulator and `key-unit-logic` tests; never in firmware
+- `ble-peer/`: macOS test tool standing in for the key unit
+- `dev-push/`: pushes firmware to a key unit in WiFi developer mode and prints its logs
+
+Each crate is its own Cargo workspace: run cargo from its directory.
 
 ## The Team (Roles)
 
@@ -289,17 +298,24 @@ This protocol applies when ending a Beads implementation workflow. It is subordi
 
 ## Build & Test
 
-_Add your build and test commands here_
+CI (`.github/workflows/ci.yml`, Rust 1.98.0) runs these in `bridge-core`, `key-unit-logic`, `emulator` and `dev-push`:
 
 ```bash
-# Example:
-# npm install
-# npm test
+cargo fmt --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
 ```
+
+Not in CI:
+
+- `ble-peer`: `cargo test` (macOS).
+- `dongle`: `cargo +stable test --lib --features dev --target aarch64-apple-darwin`. Firmware: `tools/flash.sh` also flashes; toolchain `esp-1.100`, see `dongle/README.md`.
+- `key-unit`: `. ~/export-esp.sh && cargo build --release` (toolchain `esp`, ESP-IDF v5.5.5), see `key-unit/README.md`.
+- UI without a board: `emulator/README.md`.
 
 ## Architecture Overview
 
-_Add a brief overview of your project architecture_
+Computer -> USB FIDO HID -> `dongle` -> BLE with a Noise session (`bridge_core::tunnel`) -> `key-unit` -> USB host -> YubiKey. Pairing is over USB only. `plaintext-link` features exist for development only. WiFi is for development only (logs, updates).
 
 ## Conventions & Patterns
 

@@ -5,11 +5,18 @@ edition = "2021"
 publish = false
 
 # macOS test tool for the BLE link: plays the key unit (`serve`), or checks the
-# dongle from the computer's side (`check`).
+# dongle from the computer's side (`check`). Never part of firmware.
 [dependencies]
+aes = "0.8"
 bridge-core = { path = "../bridge-core" }
 btleplug = "0.13"
+cbc = { version = "0.1", features = ["alloc"] }
 futures = "0.3"
+hkdf = "0.12"
+hmac = "0.12"
+minicbor = { version = "2", features = ["alloc"] }
+p256 = { version = "0.13", features = ["ecdh", "ecdsa"] }
+sha2 = "0.10"
 # Shared, so that the check does not take the device away from the system.
 hidapi = { version = "2.6", features = ["macos-shared-device"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
