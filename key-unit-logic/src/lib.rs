@@ -9,6 +9,7 @@ pub mod approval;
 pub mod auto_brightness;
 pub mod battery;
 pub mod ccid;
+pub mod companion;
 pub mod cst226se;
 pub mod demo;
 pub mod devmode;
