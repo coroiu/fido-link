@@ -31,6 +31,7 @@ use crate::pairing;
 use crate::prompt::Prompt;
 use crate::range::Range;
 use crate::recent::Recent;
+use crate::relay::Usage;
 use crate::scene::{Scene, TICK_MS};
 use crate::screen::{Line, Screen};
 use crate::session::{self, Event, OffReason, State};
@@ -77,6 +78,7 @@ const PROMPT_MIN_PERCENT: u8 = 30;
 const KEY_TIMEOUT: Duration = Duration::from_secs(10);
 /// For a whole job, which is longer than the YubiKey waits for a touch.
 const JOB_TIMEOUT: Duration = Duration::from_secs(60);
+const IDLE_OFF: &str = "5V off: idle 2 min. Press GPIO12";
 const KEY_DONE: &str = "5V off. YubiKey menu done";
 const PAIRING_OVER: &str = "5V off. Pairing over";
 /// How long a pairing cut off by unplugging stays on screen.
@@ -173,6 +175,9 @@ pub trait Platform {
     /// ([`KeyRelay::set_range`](crate::relay::KeyRelay::set_range)). It starts
     /// off.
     fn relay_range(&mut self, lock: bool, near_on: Option<u32>);
+    /// Whether the computer is using the authenticator
+    /// ([`KeyRelay::usage`](crate::relay::KeyRelay::usage)).
+    fn relay_use(&mut self) -> Usage;
     /// What the relay waits for the user on, if anything.
     fn asking(&mut self) -> Option<Ask>;
     /// How the oldest ended request not yet taken came out
@@ -343,6 +348,10 @@ pub struct App {
     asked_at: Option<Duration>,
     /// Recent requests, in RAM only.
     activity: Log,
+    /// When 5V was last in use, or off.
+    used_at: Duration,
+    /// [`Usage::reports`] at the last pass.
+    reports_seen: u32,
     /// What the relay was last told about approval.
     approval_told: Option<bool>,
     range: Range,
@@ -444,6 +453,8 @@ impl App {
             prompt: None,
             asked_at: None,
             activity: Log::default(),
+            used_at: Duration::ZERO,
+            reports_seen: 0,
             approval_told: None,
             range: Range::default(),
             out_of_range: false,
@@ -747,6 +758,7 @@ impl App {
             }
             turn_off(pmu, screen, reason);
         }
+        self.check_idle(board, pmu, screen);
         self.poll_init(board, pmu, screen);
         self.poll_job(board, pmu, screen);
 
@@ -797,7 +809,14 @@ impl App {
                 None => {}
             }
             if self.state != State::Off {
-                if let Err(e) = pmu.check_boost() {
+                // The one place the PMU's watchdog is fed, so that it expires
+                // if this loop stops. Not with a restart due, as for a hung
+                // USB task.
+                let feed = self.reboot.is_none();
+                let alive = pmu
+                    .check_boost()
+                    .and_then(|()| if feed { pmu.feed() } else { Ok(()) });
+                if let Err(e) = alive {
                     error!("5V lost: {e:?}");
                     self.power_off(pmu, screen, FAULT, now);
                     self.fail(ERROR_5V_FAULT, now);
@@ -951,6 +970,38 @@ impl App {
         self.demo
             .until_next_tick(board.now())
             .map_or(POLL, |left| left.clamp(MIN_SLEEP, POLL))
+    }
+
+    /// Switches 5V off once nothing has used it for [`session::IDLE_LIMIT`].
+    /// In use: a report between the computer and the authenticator (keepalives
+    /// too), a request being read or waiting for the user, a menu job or a
+    /// dongle in the port. Switching 5V on starts the time.
+    fn check_idle<B, I, D, P>(
+        &mut self,
+        board: &mut B,
+        pmu: &mut Sy6970<I, D>,
+        screen: &mut Screen<P>,
+    ) where
+        B: Platform,
+        I: I2c,
+        D: DelayNs,
+        P: DrawTarget<Color = Rgb565>,
+        P::Error: Debug,
+    {
+        let usage = board.relay_use();
+        let reports = core::mem::replace(&mut self.reports_seen, usage.reports);
+        let now = board.now();
+        if self.state == State::Off
+            || usage.busy
+            || usage.reports != reports
+            || self.run.is_some()
+            || self.pairing.is_some()
+        {
+            self.used_at = now;
+        } else if now.saturating_sub(self.used_at) >= session::IDLE_LIMIT {
+            self.recent.note("IDLE 2 MIN", now);
+            self.power_off(pmu, screen, IDLE_OFF, now);
+        }
     }
 
     /// Has the board restart for a task that will not recover by itself.
@@ -1231,6 +1282,7 @@ impl App {
     fn powered_on(&mut self, started: Duration, now: Duration) {
         self.state = session::step(self.state, Event::PoweredOn, now).0;
         self.on_since = now;
+        self.used_at = now;
         self.was_on = true;
         info!("5V on, took {} ms", now.saturating_sub(started).as_millis());
         self.recent.note("5V ON", now);
@@ -1694,6 +1746,12 @@ where
     match pmu.disable_5v() {
         Ok(()) => {
             info!("{message}");
+            screen.set(Line::Power, message);
+        }
+        // Off all the same: only the watchdog was not stopped, and `init`
+        // will.
+        Err(e) if !pmu.maybe_on() => {
+            warn!("5V off, watchdog not stopped: {e:?}");
             screen.set(Line::Power, message);
         }
         Err(e) => {

@@ -28,7 +28,7 @@ As of 2026-12-31. The beads board (`bd list`) is the live status.
 
 ## Waits on Andreas
 - Say when the dongle is back.
-- 5V dead-man switch (fido-link-931.24, blocked): approve `.planning/decisions/2026-12-31-5v-dead-man-switch.md`; it reverses the CLAUDE.md note to disable the watchdog.
+- 5V dead-man switch (fido-link-931.24) and 2 min idle power-off (931.31): built, on branch `bd-fido-link-931.24`; hardware checks 10, 13a-13c and 26a in `key-unit/README.md`.
 - Time source for TOTP codes (fido-link-81j.8, blocked).
 - Secure boot and flash encryption (fido-link-931.7): irreversible, needs his approval, spare boards first.
 

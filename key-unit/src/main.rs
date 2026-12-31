@@ -41,6 +41,7 @@ use key_unit_logic::diagnostics::Link;
 use key_unit_logic::fido::Report;
 use key_unit_logic::input::Button;
 use key_unit_logic::ltr553::Ltr553;
+use key_unit_logic::relay::Usage;
 use key_unit_logic::screen::Line;
 use key_unit_logic::settings::Settings;
 use key_unit_logic::sy6970::Sy6970;
@@ -407,6 +408,10 @@ impl Platform for Board {
 
     fn relay_range(&mut self, lock: bool, near_on: Option<u32>) {
         ble::set_range(lock, near_on);
+    }
+
+    fn relay_use(&mut self) -> Usage {
+        ble::usage()
     }
 
     fn asking(&mut self) -> Option<Ask> {

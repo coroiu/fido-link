@@ -192,7 +192,7 @@ Read before starting: `.planning/decisions/2026-12-30-stack-and-architecture.md`
 - Cover framing, ordering, retries, replay rejection and malformed input with host tests.
 
 **Board facts**
-- Key unit PMU: SY6970 at I2C 0x6A, SDA GPIO5, SCL GPIO6. OTG enable is REG03 bit 5; disable the watchdog (REG07 bits 5:4).
+- Key unit PMU: SY6970 at I2C 0x6A, SDA GPIO5, SCL GPIO6. OTG enable is REG03 bit 5; PMU watchdog (REG07 bits 5:4) armed while 5V is on and only then, fed from the control loop (`.planning/decisions/2026-12-31-5v-dead-man-switch.md`).
 - FIDO interface: usage page `0xF1D0`, 64-byte IN and OUT reports. Forward raw CTAPHID reports; no CTAP2 client on the ESP32.
 - No USB-UART adapter: log over WiFi and show boot errors on the key unit display. With USB in host or device mode, reflash via BOOT + RESET.
 

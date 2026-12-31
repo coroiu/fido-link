@@ -241,6 +241,11 @@ impl Gate {
         self.ended.pop_front()
     }
 
+    /// Whether a request is being read or waits for the user.
+    pub(crate) fn busy(&self) -> bool {
+        self.partial.pending_cid().is_some() || self.waiting.is_some()
+    }
+
     pub(crate) fn asking(&self) -> Option<Ask> {
         self.waiting.as_ref().map(|(ask, _)| ask.clone())
     }

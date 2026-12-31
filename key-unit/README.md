@@ -13,11 +13,21 @@ The PMU drives USB-C VBUS directly. **Only connect a computer or charger when
 the screen says `5V off`, or you have measured no voltage on VBUS.** A board
 that looks off is not proof. The firmware checks
 the port before switching 5V on, but it cannot detect a cable plugged in while
-5V is already on. The PMU watchdog is disabled, so 5V stays on through an
-ESP32 reset into download mode. A hang of the main task reboots the board (ESP
-task watchdog, 10 s), and boot switches 5V off. If the USB host's daemon or
-client task makes no progress for 15 s, the control loop switches 5V off and
-restarts.
+5V is already on.
+
+Three things switch a forgotten or uncontrolled 5V off:
+
+- A hang of the main task reboots the board (ESP task watchdog, 10 s), and boot
+  switches 5V off. If the USB host's daemon or client task makes no progress for
+  15 s, the control loop switches 5V off and restarts.
+- The PMU's watchdog runs while 5V is on and the control loop feeds it every
+  second. If the ESP32 stops (download mode included) or the I2C bus jams, it is
+  expected to switch 5V off by itself after about 40 s (no specified maximum).
+  **The datasheet does not say that expiry clears the boost: unverified until
+  checks 13a to 13c pass.** So the rule above stays as it is.
+- 2 minutes without use (below).
+
+See the [decision record](../.planning/decisions/2026-12-31-5v-dead-man-switch.md).
 
 ## Build and flash
 
@@ -250,6 +260,15 @@ board awake until 5V is switched on again or the board is reset.
   only runs while the PMU is set up and 5V is confirmed off, so `5V MAY BE ON`
   always replaces it.
 - 5V goes off when the device is removed, or if nothing enumerates in 30 s.
+- 5V also goes off after 2 minutes idle: `5V off: idle 2 min. Press GPIO12`, and
+  `IDLE 2 MIN` in the diagnostics log. Until then the computer gets errors, as
+  with any 5V off. The screen goes dark and the board sleeps as usual after that.
+  Idle means that for 2 minutes no report or keepalive passed between the
+  computer and the YubiKey in either direction (switching 5V on starts the
+  time), with no request being read or waiting for approval, no YubiKey menu job
+  and no dongle in the port. A request the YubiKey stops answering is idle too.
+  **Typing a PIN in the browser for over 2 minutes fails**: nothing is sent
+  meanwhile, so 5V goes off under it. Press GPIO12 and start over.
 - `5V MAY BE ON` means the PMU has not confirmed the output off; it retries
   every second.
 - Charge current is 256 mA, precharge and termination 64 mA. The cell's limits
@@ -266,7 +285,9 @@ board awake until 5V is switched on again or the board is reset.
   control loop gives up on it after 60 s. Its stack use is unmeasured (32 KB;
   see the checklist).
 - A USB host that keeps running but misses a removal is not noticed: the tasks
-  still report, and 5V stays on until a button is pressed.
+  still report. The idle limit switches 5V off only once the computer has also
+  been quiet for 2 minutes: each request it goes on sending restarts the time,
+  and until then the port is live with nothing in it.
 - If shutting Bluetooth down for sleep fails, the board sleeps all the same. Kept
   awake instead, it restarts (5V off first, after any YubiKey menu job or
   pairing) to get the link back.
@@ -322,10 +343,27 @@ Use a C-to-A adapter if needed.
    interface (class 03) with IN and OUT endpoints of 64 bytes, then `INIT ok:`
    with a channel, protocol 2 and the firmware version. Note the reply line and
    both times.
-10. Leave it for 5 minutes: 5V stays on (PMU watchdog really disabled).
+10. Sign-in not needed yet: leave it alone. 5V stays on past 40 s (the PMU
+    watchdog is being fed), and at 2 minutes the screen says `5V off: idle 2
+    min`, 0 V. Press the button: 5V comes back and step 9 repeats.
 11. Unplug the YubiKey: `5V off: device removed`, 0 V. Repeat step 9 twice.
 12. Power cycle: step 9 also works from a cold start on battery.
 13. Press RESET while 5V is on: 0 V.
+
+The PMU watchdog, with only a meter on the port (no computer):
+
+13a. **Expiry clears the boost.** 5V on, then hold BOOT and press RESET
+     (download mode, nothing feeds). VBUS must fall to 0 V; note the time,
+     expect 25 to 40 s. **If it stays on, this layer does not work:** press
+     RESET, keep the rule under [Safety](#safety) and reopen the decision record.
+13b. **A jammed bus.** 5V on, then short SDA to ground (a plain wire: a series
+     resistor would not pull it low). VBUS falls within about 40 s without the
+     ESP32's help, and the screen says `5V MAY BE ON` until the short is removed.
+13c. With `./dev.sh logs` running (developer mode on), remove the short. The
+     screen says `5V off`, and the log has a `PMU registers: 03=.. 04=.. 07=..
+     0C=..` line, read before the PMU is set up again. Note it. If the expiry
+     reset the PMU, bit 5 of 03 is clear, 04 is the 2048 mA default (`20`), bits
+     5:4 of 07 are `01` and, going by the BQ25896, bit 7 of 0C is set.
 
 ### C. Screen, settings, updates
 
@@ -375,6 +413,10 @@ key unit that will hold a real YubiKey).
 
 ### E. Approval, activity log, U2F
 
+26a. Idle, linked: sign in every minute for 5 minutes: 5V stays on. Then stop:
+     off 2 minutes after the last sign-in. Leave a YubiKey touch unanswered and
+     check that the request ends before 5V goes off. With the dongle in the
+     port, 5V stays on until the pairing screen gives up, not the idle time.
 27. Approval on (the default), 5V on, linked: sign in. The question shows the
     site, `ALLOW` by tap works and 5V stays on. **The YubiKey's touch comes
     after the tap**: it must not ask for a touch before `ALLOW`.
@@ -439,7 +481,8 @@ After parts A and D. Battery connected, meter on VBUS, developer mode off (so
 there is no log; watch the screen and the dongle). A dark screen looks the same
 awake and asleep: a tap wakes it only while awake.
 
-42. Unplug USB, 5V off, leave it alone for screen-off time plus 2 minutes and a
+42. Also once from 5V on and idle: it goes off, the screen darkens and the board
+    sleeps. Unplug USB, 5V off, leave it alone for screen-off time plus 2 minutes and a
     bit: a tap does nothing. The dongle shows the link lost.
 43. Measure the battery current asleep (board version noted), and before sleeping
     with the screen dark. 5V stays at 0 V throughout, also while waking.

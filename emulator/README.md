@@ -68,7 +68,7 @@ END
 | `press power\|demo\|boot [MS]` | press a button (`gpio12`, `gpio16`, `gpio0`) |
 | `update` | an update has been installed over WiFi |
 | `hold B`, `release B` | keep a button down |
-| `set cable\|yubikey\|yubikey-mute\|boost-fault\|adc-fault\|i2c-dead\|stuck-on\|net-stuck\|usb-stuck\|deinit-fault on\|off` | fake states |
+| `set cable\|yubikey\|yubikey-mute\|boost-fault\|adc-fault\|i2c-dead\|stuck-on\|watchdog-dead\|net-stuck\|usb-stuck\|deinit-fault on\|off` | fake states; `watchdog-dead`: the PMU watchdog clears nothing |
 | `expect sleep awake\|parking\|asleep` | deep sleep: 2 min after the screen goes dark |
 | `set park-hang on\|off` | the link never finishes shutting down before sleep |
 | `expect adc on\|off`, `expect light active\|standby` | the PMU's ADC, the light sensor |

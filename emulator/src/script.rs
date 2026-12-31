@@ -419,6 +419,7 @@ impl Script {
                 "i2c-dead" => world.i2c_dead = switch(value)?,
                 "adc-fault" => world.adc_fault = switch(value)?,
                 "stuck-on" => world.stuck_on = switch(value)?,
+                "watchdog-dead" => world.watchdog_dead = switch(value)?,
                 "park-hang" => world.park_hang = switch(value)?,
                 "net-stuck" => world.net_stuck = switch(value)?,
                 "usb-stuck" => world.usb_stuck = switch(value)?,
@@ -858,7 +859,7 @@ mod tests {
             &mut script(),
             "press power; wait 100000; expect 5v on; expect backlight 70; \
              press demo; expect 5v off; wait 29000; expect backlight 70; wait 2000; \
-             expect backlight 0; press power; set stuck-on on; press demo; wait 100000; \
+             expect backlight 0; press power; set watchdog-dead on; set stuck-on on; press demo; wait 100000; \
              expect text MAY BE ON; expect backlight 70",
         );
     }
@@ -1416,6 +1417,80 @@ mod tests {
     }
 
     #[test]
+    fn idle_5v_goes_off_after_two_minutes_and_the_board_sleeps() {
+        let mut script = script();
+        run(
+            &mut script,
+            "press power; wait 119000; expect 5v on; wait 2000; expect 5v off; \
+             expect text 5V off: idle 2 min; expect log IDLE 2 MIN; expect backlight 70",
+        );
+        // Then as after any other switch-off.
+        run(
+            &mut script,
+            "wait 151000; expect sleep asleep; press power; wait 2000; expect 5v on",
+        );
+    }
+
+    #[test]
+    fn the_computer_using_the_yubikey_restarts_the_idle_time() {
+        run(
+            &mut script(),
+            "press power; wait 100000; computer; wait 100000; expect 5v on; \
+             wait 21000; expect 5v off",
+        );
+    }
+
+    #[test]
+    fn a_request_the_yubikey_never_answers_counts_as_idle() {
+        run(
+            &mut script(),
+            "press power; wait 500; set yubikey-mute on; computer; wait 115000; \
+             expect 5v on; wait 10000; expect 5v off; expect relayed 1",
+        );
+    }
+
+    #[test]
+    fn a_question_keeps_5v_on_and_the_time_starts_after_it() {
+        run(
+            &mut script(),
+            "press power; wait 115000; computer signin webauthn.io; wait 10000; \
+             expect prompt signin webauthn.io; expect 5v on; wait 125000; expect prompt none; \
+             expect 5v on; wait 20000; expect 5v off; expect text idle",
+        );
+    }
+
+    #[test]
+    fn a_dongle_in_the_port_is_not_idle() {
+        // Past the idle time in all, with no report passing the relay.
+        run(
+            &mut script(),
+            "set dongle on; press power; wait 55000; press power; wait 50000; expect 5v on; \
+             wait 20000; expect 5v on",
+        );
+    }
+
+    #[test]
+    fn a_stopped_control_loop_is_switched_off_by_the_pmu() {
+        let mut script = script();
+        // No pass of the control loop, and so no feed, during a stall.
+        run(&mut script, "press power; wait 5000; stall 30000");
+        assert!(lock(&script.sim.world).five_volts());
+        run(&mut script, "stall 11000");
+        assert!(!lock(&script.sim.world).five_volts());
+    }
+
+    #[test]
+    fn a_jammed_bus_is_switched_off_by_the_pmu() {
+        let mut script = script();
+        run(
+            &mut script,
+            "press power; wait 5000; set i2c-dead on; wait 2000; expect 5v on; \
+             expect text MAY BE ON; wait 41000; expect 5v off; expect text MAY BE ON; \
+             set i2c-dead off; wait 3000; expect text 5V off",
+        );
+    }
+
+    #[test]
     fn stuck_usb_tasks_switch_5v_off_and_restart() {
         run(
             &mut script(),
@@ -1438,7 +1513,8 @@ mod tests {
     fn no_restart_for_usb_while_5v_is_stuck_on() {
         run(
             &mut script(),
-            "press power; wait 500; set stuck-on on; set usb-stuck on; wait 60000; \
+            "press power; wait 500; set watchdog-dead on; set stuck-on on; set usb-stuck on; \
+             wait 60000; \
              expect 5v on; expect boots 1; expect text MAY BE ON; \
              set stuck-on off; wait 3000; expect 5v off; expect boots 2",
         );
@@ -2034,7 +2110,8 @@ mod tests {
     fn unconfirmed_5v_never_sleeps() {
         run(
             &mut script(),
-            "press power; set stuck-on on; press power; wait 400000; expect 5v on; \
+            "press power; set watchdog-dead on; set stuck-on on; press power; wait 400000; \
+             expect 5v on; \
              expect sleep awake; set stuck-on off; wait 200000; expect 5v off; \
              expect sleep asleep",
         );
@@ -2044,7 +2121,7 @@ mod tests {
     fn neither_5v_nor_developer_mode_sleeps() {
         run(
             &mut script(),
-            "press power; wait 400000; expect 5v on; expect sleep awake",
+            "press power; wait 110000; expect 5v on; expect sleep awake",
         );
         run(
             &mut script(),

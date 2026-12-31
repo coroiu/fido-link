@@ -3,10 +3,16 @@
 //! 5V is never left on without a device: it goes off if nothing enumerates in
 //! time and as soon as the device disappears, so the port is unpowered before
 //! a cable to a computer can be plugged in.
+//!
+//! A forgotten one goes off too, after [`IDLE_LIMIT`] without use. What counts
+//! as use is the control loop's to say.
 
 use core::time::Duration;
 
 pub const ENUMERATION_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long 5V stays on with nothing using it.
+pub const IDLE_LIMIT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {

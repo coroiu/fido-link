@@ -35,7 +35,7 @@ use key_unit_logic::health::{Radio, Turn};
 use key_unit_logic::input::{Button, Touch};
 use key_unit_logic::ltr553::{self, Ltr553};
 use key_unit_logic::oath::{self, WallClock};
-use key_unit_logic::relay::KeyRelay;
+use key_unit_logic::relay::{KeyRelay, Usage};
 use key_unit_logic::scene::Scene;
 use key_unit_logic::screen::{Line, Screen, PANEL_HEIGHT, PANEL_WIDTH};
 use key_unit_logic::session::State;
@@ -58,6 +58,9 @@ const REG_VBAT: u8 = 0x0E;
 const REG_VBUS: u8 = 0x11;
 const REGISTERS: usize = 0x15;
 const OTG: u8 = 1 << 5;
+const CHARGE: u8 = 1 << 4;
+const WATCHDOG_RESET: u8 = 1 << 6;
+const WATCHDOG: u8 = 0b0011_0000;
 /// How long the link takes to shut down before sleep.
 const PARK_TIME: Duration = Duration::from_millis(300);
 
@@ -172,6 +175,11 @@ pub struct World {
     pub adc_fault: bool,
     /// Writes cannot clear the 5V enable bit.
     pub stuck_on: bool,
+    /// The PMU's watchdog expires without clearing anything: what the
+    /// hardware is yet to disprove.
+    pub watchdog_dead: bool,
+    /// When the watchdog was last restarted.
+    fed: Duration,
     pub battery_mv: u16,
     /// The link's signal in dBm; `None` for no link.
     pub signal: Option<i8>,
@@ -261,6 +269,8 @@ impl Default for World {
             i2c_dead: false,
             adc_fault: false,
             stuck_on: false,
+            watchdog_dead: false,
+            fed: Duration::ZERO,
             battery_mv: 3900,
             signal: Some(-55),
             link_fault: false,
@@ -348,6 +358,26 @@ impl World {
         self.registers[usize::from(REG_POWER)] & OTG != 0
     }
 
+    /// The PMU's watchdog, on its own clock: it runs whatever the bus and the
+    /// ESP32 do. Expiry returns the registers to their power-on values.
+    fn watchdog(&mut self, now: Duration) {
+        let limit = match self.registers[usize::from(REG_TIMERS)] & WATCHDOG {
+            0b0001_0000 => 40,
+            0b0010_0000 => 80,
+            0b0011_0000 => 160,
+            _ => return,
+        };
+        if now.saturating_sub(self.fed) < Duration::from_secs(limit) {
+            return;
+        }
+        self.fed = now;
+        if !self.watchdog_dead {
+            let defaults = World::default().registers;
+            self.registers = defaults;
+            self.registers[usize::from(REG_POWER)] = CHARGE;
+        }
+    }
+
     fn computer_gets(&mut self, report: Report) {
         match Packet::parse(&report) {
             Packet::Init {
@@ -383,7 +413,15 @@ impl World {
         }
     }
 
-    fn write(&mut self, register: u8, mut value: u8) {
+    fn write(&mut self, register: u8, mut value: u8, now: Duration) {
+        if register == REG_POWER && value & WATCHDOG_RESET != 0 {
+            self.fed = now;
+            value &= !WATCHDOG_RESET;
+        }
+        // Armed from stopped: the time starts here.
+        if register == REG_TIMERS && self.registers[usize::from(REG_TIMERS)] & WATCHDOG == 0 {
+            self.fed = now;
+        }
         if register == REG_POWER && self.stuck_on && self.five_volts() {
             value |= OTG;
         }
@@ -460,7 +498,7 @@ struct Running {
     asked_for_touch: bool,
 }
 
-pub struct FakePmu(Arc<Mutex<World>>);
+pub struct FakePmu(Arc<Mutex<World>>, Clock);
 
 impl ErrorType for FakePmu {
     type Error = ErrorKind;
@@ -472,7 +510,9 @@ impl I2c for FakePmu {
         address: u8,
         operations: &mut [Operation<'_>],
     ) -> Result<(), ErrorKind> {
+        let now = self.1.now();
         let mut world = lock(&self.0);
+        world.watchdog(now);
         if world.i2c_dead || address != ADDRESS {
             return Err(ErrorKind::Other);
         }
@@ -481,7 +521,7 @@ impl I2c for FakePmu {
                 return Err(ErrorKind::Other)
             }
             [Operation::Write([register]), Operation::Read([out])] => *out = world.read(*register),
-            [Operation::Write([register, value])] => world.write(*register, *value),
+            [Operation::Write([register, value])] => world.write(*register, *value, now),
             _ => return Err(ErrorKind::Other),
         }
         Ok(())
@@ -790,6 +830,10 @@ impl Platform for Board {
     fn relay_range(&mut self, lock: bool, near_on: Option<u32>) {
         let replies = self.relay.set_range(lock, near_on);
         self.computer_gets(replies);
+    }
+
+    fn relay_use(&mut self) -> Usage {
+        self.relay.usage()
     }
 
     fn asking(&mut self) -> Option<Ask> {
@@ -1129,7 +1173,7 @@ impl Sim {
         clock: Clock,
         woken_by: Option<Button>,
     ) -> Self {
-        let mut pmu = Sy6970::new(FakePmu(world.clone()), clock.clone());
+        let mut pmu = Sy6970::new(FakePmu(world.clone(), clock.clone()), clock.clone());
         // What the firmware does to the touch controller's reset pin.
         let held = world.clone();
         pmu.before_off(move || lock(&held).touch_live = false);
@@ -1206,6 +1250,7 @@ impl Sim {
 
     /// One pass of the control loop. Returns how long to sleep before the next.
     pub fn step(&mut self) -> Duration {
+        lock(&self.world).watchdog(self.clock.now());
         if std::mem::take(&mut lock(&self.world).reset) {
             // The PMU keeps its registers, the rest starts over.
             *self = Sim::new(self.world.clone(), self.pixels.clone(), self.clock.clone());
@@ -1237,6 +1282,7 @@ impl Sim {
     /// it, held up.
     pub fn stall(&mut self, duration: Duration) {
         self.clock.sleep(duration);
+        lock(&self.world).watchdog(self.clock.now());
     }
 
     /// The board in deep sleep: the dongle, with no link, refuses what the
