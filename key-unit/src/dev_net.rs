@@ -16,7 +16,7 @@ use esp_idf_svc::hal::modem::Modem;
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_svc::ota::EspOta;
 use esp_idf_svc::sys::{self, EspError};
-use esp_idf_svc::wifi::{BlockingWifi, ClientConfiguration, Configuration, EspWifi};
+use esp_idf_svc::wifi::{AuthMethod, BlockingWifi, ClientConfiguration, Configuration, EspWifi};
 use key_unit_logic::app::Net;
 use key_unit_logic::devupdate::{self, parse_key, Hello, Served, Stream, VerifyingKey, PORT};
 use key_unit_logic::wifi;
@@ -104,12 +104,20 @@ pub fn start(
     let Some((ssid, password)) = wifi::choose(stored, SSID, PASSWORD) else {
         return Err(Error::NoNetwork);
     };
+    // The default, WPA2, is the weakest network joined: an open one has to be
+    // asked for.
+    let auth_method = if password.is_empty() {
+        AuthMethod::None
+    } else {
+        AuthMethod::default()
+    };
     let (Ok(ssid), Ok(password)) = (ssid.try_into(), password.try_into()) else {
         return Err(Error::Credentials);
     };
     let config = Configuration::Client(ClientConfiguration {
         ssid,
         password,
+        auth_method,
         ..Default::default()
     });
     let events = EspSystemEventLoop::take()?;
