@@ -164,6 +164,8 @@ enum Error {
     Lost,
     /// The dongle sent something the session does not allow.
     Broken,
+    /// No session came of the handshake.
+    Handshake,
 }
 
 impl From<BLEError> for Error {
@@ -384,13 +386,16 @@ async fn relay_over(
 
     let mut tunnel = Session::new();
     let mut out = [0; MAX_PACKET_LEN];
-    let timeout = Duration::from_millis(KEY_HANDSHAKE_TIMEOUT_MS);
-    // When to say hello (again).
-    let mut hello_at = crate::uptime();
+    // One hello a connection: a dongle that already holds a session ignores a
+    // second one, so a failed handshake ends the connection.
+    let mut hello = true;
+    let deadline = crate::uptime() + Duration::from_millis(KEY_HANDSHAKE_TIMEOUT_MS);
     while !lost.get() && !PAUSED.load(Ordering::Acquire) {
         let mut len = None;
-        if !tunnel.is_up() && crate::uptime() >= hello_at {
-            hello_at = crate::uptime() + timeout;
+        if !tunnel.is_up() && crate::uptime() >= deadline {
+            return Err(Error::Handshake);
+        }
+        if std::mem::take(&mut hello) {
             len = tunnel.hello(&mut out);
         } else {
             match queue.recv_timeout(LIVENESS) {
@@ -406,7 +411,7 @@ async fn relay_over(
                         }
                         Ok(Step::Report(report)) => from_dongle(report),
                         Ok(Step::Nothing) => {}
-                        Err(Fault::Restart) => hello_at = crate::uptime(),
+                        Err(Fault::Restart) => return Err(Error::Handshake),
                         Err(Fault::Broken) => return Err(Error::Broken),
                         Err(Fault::Ignored) => warn!("message not taken"),
                     }

@@ -235,9 +235,8 @@ async fn session(dongle: &Peripheral, key: &mut FakeKey, tunnel: &mut Tunnel) ->
     };
     let started = Instant::now();
     let now = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    // Whether reports may flow, and when the last hello went out.
+    // Whether reports may flow.
     let mut up = false;
-    let mut hello_at = 0;
     if tunnel.link == Link::Plaintext {
         up = true;
         for reply in key.take_late() {
@@ -290,11 +289,7 @@ async fn session(dongle: &Peripheral, key: &mut FakeKey, tunnel: &mut Tunnel) ->
                         Action::Disconnect => return Err("dropping the link".into()),
                     },
                     Ok(Step::Nothing) => Vec::new(),
-                    Err(LinkFault::Restart) => {
-                        writer.hello(tunnel).await?;
-                        hello_at = now();
-                        Vec::new()
-                    }
+                    Err(LinkFault::Restart) => return Err("handshake failed".into()),
                     Err(LinkFault::Broken) => return Err("bad sealed message".into()),
                     Err(LinkFault::Ignored) => {
                         println!("message not taken");
@@ -308,13 +303,9 @@ async fn session(dongle: &Peripheral, key: &mut FakeKey, tunnel: &mut Tunnel) ->
                 if !timeout(STEP, dongle.is_connected()).await?? {
                     return Err("disconnected".into());
                 }
-                if !up && now() >= hello_at + KEY_HANDSHAKE_TIMEOUT_MS {
-                    println!("handshake unanswered");
-                    if tunnel.link == Link::Stranger && tunnel.unanswered >= STRANGER_TRIES {
-                        return Ok(());
-                    }
-                    writer.hello(tunnel).await?;
-                    hello_at = now();
+                // One hello a connection, as the key unit does it.
+                if !up && now() >= KEY_HANDSHAKE_TIMEOUT_MS {
+                    return Err("handshake unanswered".into());
                 }
                 if key.deadline().is_some_and(|at| now() >= at) {
                     println!("frame timeout");

@@ -12,7 +12,9 @@ use crate::link::{
 };
 use crate::wire::{Frame, MAX_FRAME_LEN, MAX_PACKET_LEN};
 
-/// The key unit starts again if a handshake is not done in this long.
+/// The key unit drops the connection and starts again on a new one if a
+/// handshake is not done in this long: the dongle may already hold a session,
+/// and it takes one handshake a connection.
 pub const KEY_HANDSHAKE_TIMEOUT_MS: u64 = 3000;
 /// The dongle gives a pending handshake up after this long. Shorter than the
 /// key unit's, whose next hello must not be ignored.
@@ -34,7 +36,7 @@ pub enum Step {
 pub enum Fault {
     /// The message was ignored.
     Ignored,
-    /// Say hello again.
+    /// Start again, on a new connection.
     Restart,
     /// The session is no good: drop the connection.
     Broken,
@@ -75,8 +77,7 @@ impl<S: PairingStore> KeyTunnel<S> {
         self.session.is_some()
     }
 
-    /// For a new connection, and again after
-    /// [`KEY_HANDSHAKE_TIMEOUT_MS`]: writes a hello and returns its length.
+    /// Once for each new connection: writes a hello and returns its length.
     pub fn hello(
         &mut self,
         entropy: &mut impl Entropy,
