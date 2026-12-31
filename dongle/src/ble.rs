@@ -23,9 +23,9 @@ use trouble_host::connection::RequestedConnParams;
 use trouble_host::prelude::*;
 
 use crate::pairing::REPAIRED;
+use crate::relay;
 use crate::session::Session;
 use crate::store::Store;
-use crate::{entropy, relay};
 
 const NAME: &str = "fido-link dongle";
 /// One key unit.
@@ -41,6 +41,8 @@ const SEND_ATTEMPTS: u8 = 100;
 /// A central that has not proved itself by then is dropped, so that a stranger
 /// cannot keep the only connection.
 const AUTH_LIMIT: Duration = Duration::from_secs(10);
+/// How long a closed connection is waited for.
+const DRAIN_LIMIT: Duration = Duration::from_secs(5);
 
 /// The shortest interval Apple's accessory guidelines allow.
 const INTERVAL: Duration = Duration::from_millis(15);
@@ -94,7 +96,6 @@ pub async fn run(bt: BT<'static>, store: &RefCell<Store>) {
             return;
         }
     };
-    entropy::radio_up();
     match store.borrow_mut().load() {
         Ok(_) => log::info!("paired"),
         Err(SlotError::Empty) => log::info!("not paired: plug into the key unit to pair"),
@@ -232,10 +233,12 @@ async fn serve<C>(
             };
             select(REPAIRED.wait(), too_slow).await
         };
-        let event = match select3(connection.next(), next, unwelcome).await {
-            Either3::First(event) => Either::First(event),
-            Either3::Second(report) => Either::Second(report),
-            Either3::Third(why) => {
+        // `unwelcome` first: the branches are polled in order, and a central
+        // that keeps sending must not keep the others from being looked at.
+        let event = match select3(unwelcome, connection.next(), next).await {
+            Either3::Second(event) => Either::First(event),
+            Either3::Third(report) => Either::Second(report),
+            Either3::First(why) => {
                 match why {
                     Either::First(()) => log::info!("paired anew: disconnecting"),
                     Either::Second(()) => log::warn!("not authenticated in time: disconnecting"),
@@ -360,12 +363,16 @@ async fn request_interval<C>(
     }
 }
 
-/// Waits for the end of a connection that is being closed.
+/// Waits for the end of a connection that is being closed, but not for ever.
 async fn drain(connection: &GattConnection<'_, '_, DefaultPacketPool>) {
-    while !matches!(
-        connection.next().await,
-        GattConnectionEvent::Disconnected { .. }
-    ) {}
+    let deadline = Instant::now() + DRAIN_LIMIT;
+    // The time first, for a central that keeps sending.
+    while let Either::Second(event) = select(Timer::at(deadline), connection.next()).await {
+        if matches!(event, GattConnectionEvent::Disconnected { .. }) {
+            return;
+        }
+    }
+    log::warn!("no sign of the disconnection");
 }
 
 async fn notify(

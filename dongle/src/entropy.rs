@@ -1,26 +1,18 @@
-//! Random numbers for keys. The hardware generator is only truly random with a
-//! radio (or the SAR ADC source) running; here that is Bluetooth.
-
-use core::sync::atomic::{AtomicBool, Ordering};
+//! Random numbers for keys. The hardware generator is only truly random with an
+//! entropy source running, here the radio: `esp-radio` registers it with
+//! `esp-hal` while the Bluetooth controller is enabled, and withdraws it when
+//! the controller is dropped.
 
 use bridge_core::link::{Entropy, EntropyUnavailable};
-use esp_hal::rng::Rng;
-
-static RADIO_UP: AtomicBool = AtomicBool::new(false);
-
-/// Call once the Bluetooth controller is enabled. It stays enabled.
-pub fn radio_up() {
-    RADIO_UP.store(true, Ordering::Release);
-}
+use esp_hal::rng::Trng;
 
 pub struct Radio;
 
 impl Entropy for Radio {
     fn fill(&mut self, out: &mut [u8]) -> Result<(), EntropyUnavailable> {
-        if !RADIO_UP.load(Ordering::Acquire) {
-            return Err(EntropyUnavailable);
-        }
-        Rng::new().read(out);
+        // Not kept: the source cannot be withdrawn while a `Trng` exists.
+        let trng = Trng::try_new().map_err(|_| EntropyUnavailable)?;
+        trng.read(out);
         Ok(())
     }
 }
