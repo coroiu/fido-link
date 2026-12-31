@@ -80,6 +80,7 @@ END
 | `expect computer reply\|busy\|error\|denied\|timeout\|cancelled\|nothing` | the oldest report it got back, keepalives aside, which is then dropped |
 | `expect keepalives` | it got keepalives since the last such line |
 | `expect prompt register SITE\|signin SITE\|reset\|none` | the approval screen |
+| `expect activity signin SITE OUTCOME / ...\|none` | the activity log, newest first; outcomes `allowed`, `denied`, `timeout`, `refused`, `cancelled` |
 | `expect touch on\|off` | whether the touch controller would be out of reset |
 | `expect bus clean` | 5V was never switched off with the touch controller on the bus |
 | `expect relayed N` | relayed reports that reached the YubiKey |

@@ -9,9 +9,14 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::time::Duration;
 
+use bridge_core::approval::Operation;
+
+use crate::activity::{age, Log, Outcome as Ended};
+use crate::approval::Name;
 use crate::diagnostics::{self, Link};
 use crate::input::Touch;
 use crate::key_menu::{draw_confirm, Intent, KeyData, KeyPage, Nav, CANCEL, HOLD};
+use crate::prompt::shown_char;
 use crate::scene::{Frame, Ink};
 use crate::settings::Settings;
 use crate::ui::{Gesture, Gestures, List, Row, Stack, TouchButton};
@@ -142,6 +147,55 @@ fn rows(info: &Info) -> Vec<Row> {
         .collect()
 }
 
+/// Characters of a site on a row of the activity screen.
+const SITE_COLUMNS: usize = 16;
+
+/// A site on one line, keeping its end: that is where the domain is.
+fn short_site(site: &Name) -> String {
+    match site {
+        Name::Domain(id) => {
+            let shown: Vec<char> = id.chars().map(shown_char).collect();
+            match shown.len().checked_sub(SITE_COLUMNS) {
+                None | Some(0) => shown.into_iter().collect(),
+                Some(over) => ".."
+                    .chars()
+                    .chain(shown[over + 2..].iter().copied())
+                    .collect(),
+            }
+        }
+        Name::Hash([a, b, c, d]) => format!("U2F {a:02X}{b:02X}{c:02X}{d:02X}"),
+        Name::Key => String::from("YUBIKEY"),
+    }
+}
+
+fn activity_rows(log: &Log, recording: bool, now: Duration) -> Vec<Row> {
+    let mut rows = Vec::new();
+    if !recording {
+        let mut row = Row::new("NOT RECORDING", "APPROVAL IS OFF");
+        row.ink = Ink::Gold;
+        rows.push(row);
+    }
+    rows.extend(log.entries().map(|entry| {
+        let operation = match entry.event.operation {
+            Operation::Register => "REGISTER",
+            Operation::SignIn => "SIGN IN",
+            Operation::Reset => "RESET",
+        };
+        let (outcome, ink) = match entry.event.outcome {
+            Ended::Allowed => ("ALLOWED", Ink::Ok),
+            Ended::Denied => ("DENIED", Ink::Bad),
+            Ended::TimedOut => ("TIMED OUT", Ink::Gold),
+            Ended::Refused => ("REFUSED", Ink::Bad),
+            Ended::Cancelled => ("CANCELLED", Ink::Metal),
+        };
+        let when = age(now.saturating_sub(entry.at));
+        let mut row = Row::new(short_site(&entry.event.site), format!("{operation} {when}"));
+        row.note = Some((String::from(outcome), ink));
+        row
+    }));
+    rows
+}
+
 #[derive(Debug)]
 enum Page {
     Root(List),
@@ -149,6 +203,8 @@ enum Page {
     Device(List),
     /// Read only.
     Diagnostics,
+    /// Read only; [`Menu::set_activity`] fills it.
+    Activity(List),
     /// Developer mode opens a network listener, so one tap is not enough.
     ConfirmDevMode,
     /// Held, like the other things that cannot be undone.
@@ -181,6 +237,7 @@ impl Menu {
             Page::Key(key) => key.title(),
             Page::Device(_) => "DEVICE",
             Page::Diagnostics => "DIAGNOSTICS",
+            Page::Activity(_) => "ACTIVITY",
             Page::ConfirmDevMode => "DEV MODE",
             Page::ConfirmForget => "FORGET",
         })
@@ -226,6 +283,15 @@ impl Menu {
         }
     }
 
+    /// Updates the activity screen, if it is showing: call on every pass, as
+    /// the ages change. Sites are only copied out of `log` while it shows.
+    pub fn set_activity(&mut self, log: &Log, now: Duration) {
+        let recording = self.info.settings.approval();
+        if let Some(Page::Activity(list)) = self.pages.top_mut() {
+            list.rows = activity_rows(log, recording, now);
+        }
+    }
+
     pub fn touch(&mut self, touch: Touch) -> Option<Command> {
         if let Touch::Down(_) = touch {
             self.held_since = None;
@@ -247,7 +313,10 @@ impl Menu {
                 None
             }
             (None, Gesture::Drag { .. }) => None,
-            (Some(Page::Root(list) | Page::Device(list)), Gesture::Drag { from, dy }) => {
+            (
+                Some(Page::Root(list) | Page::Device(list) | Page::Activity(list)),
+                Gesture::Drag { from, dy },
+            ) => {
                 list.drag(from, dy);
                 None
             }
@@ -276,7 +345,7 @@ impl Menu {
                 self.back();
                 None
             }
-            (Some(Page::Diagnostics), Gesture::Tap(_)) => None,
+            (Some(Page::Diagnostics | Page::Activity(_)), Gesture::Tap(_)) => None,
             (Some(Page::ConfirmDevMode), Gesture::Tap(at)) => {
                 CONFIRM.hit(at).then_some(Command::ToggleDevMode)
             }
@@ -288,8 +357,13 @@ impl Menu {
                 }
                 // The YubiKey screen needs the key read first.
                 1 => self.go(Nav::Run(Intent::Status, Job::Status)),
-                _ => {
+                2 => {
                     self.pages.push(Page::Diagnostics);
+                    None
+                }
+                _ => {
+                    let list = List::tall(LIST_TOP, LIST_HEIGHT, Vec::new());
+                    self.pages.push(Page::Activity(list));
                     None
                 }
             },
@@ -409,6 +483,7 @@ impl Menu {
             Row::new("DEVICE", ""),
             Row::new("YUBIKEY", ""),
             Row::new("DIAGNOSTICS", ""),
+            Row::new("ACTIVITY", ""),
         ]);
         let list = List::new(LIST_TOP, LIST_HEIGHT, items);
         self.pages.push(Page::Root(list));
@@ -432,7 +507,9 @@ impl Menu {
             // Leaving the YubiKey screen forgets what was read from it.
             Some(Page::Root(_)) => self.key = KeyData::default(),
             Some(Page::Key(page)) => self.key.refresh(page),
-            Some(Page::Diagnostics | Page::ConfirmDevMode | Page::ConfirmForget) => {}
+            Some(
+                Page::Diagnostics | Page::Activity(_) | Page::ConfirmDevMode | Page::ConfirmForget,
+            ) => {}
         }
     }
 
@@ -449,11 +526,19 @@ impl Menu {
             Page::Root(list) => {
                 list.draw(frame, pressed);
                 if self.info.low_battery {
-                    centred(frame, "LOW BATTERY", 96, Ink::Bad, 1);
-                    centred(frame, "CHARGE SOON", 106, Ink::Text, 1);
+                    centred(frame, "LOW BATTERY", 104, Ink::Bad, 1);
+                    centred(frame, "CHARGE SOON", 114, Ink::Text, 1);
                 }
             }
             Page::Device(list) => list.draw(frame, pressed),
+            Page::Activity(list) => {
+                // Nothing on it can be tapped.
+                list.draw(frame, None);
+                if list.rows.is_empty() {
+                    centred(frame, "NOTHING SINCE", 60, Ink::Metal, 1);
+                    centred(frame, "RESTART", 68, Ink::Metal, 1);
+                }
+            }
             Page::Diagnostics => {
                 let mut y = 20;
                 for section in diagnostics::sections(&self.info) {
@@ -520,6 +605,7 @@ mod tests {
     use embedded_graphics::geometry::Point;
 
     use super::*;
+    use crate::activity::Event;
 
     /// Panel y of the middle of each row, and of the two buttons.
     const DEVICE: i32 = 81;
@@ -532,6 +618,7 @@ mod tests {
     const CONFIRM_Y: i32 = 387;
     const CANCEL_Y: i32 = 417;
     const BACK_Y: i32 = 450;
+    const ACTIVITY: i32 = 261;
 
     fn tap(menu: &mut Menu, y: i32) -> Option<Command> {
         menu.touch(Touch::Down(Point::new(111, y)));
@@ -764,5 +851,78 @@ mod tests {
         let mut menu = reset_screen();
         menu.lock();
         assert_eq!(menu.title(), Some("MENU"));
+    }
+
+    fn logged(count: usize) -> Log {
+        let mut log = Log::default();
+        for i in 0..count {
+            let site = Name::Domain(format!("site{i}.io"));
+            let event = Event::new(Operation::SignIn, site, Ended::Allowed);
+            log.record(event, Duration::from_secs(i as u64));
+        }
+        log
+    }
+
+    fn activity(menu: &Menu) -> Vec<(String, String, String)> {
+        match menu.pages.top() {
+            Some(Page::Activity(list)) => list
+                .rows
+                .iter()
+                .map(|r| {
+                    let note = r.note.as_ref().map_or("", |(note, _)| note);
+                    (r.label.clone(), r.value.clone(), note.into())
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn activity_lists_the_newest_first_with_its_age() {
+        let mut menu = Menu::default();
+        tap(&mut menu, 240);
+        tap(&mut menu, ACTIVITY);
+        assert_eq!(menu.title(), Some("ACTIVITY"));
+        let log = logged(2);
+        menu.set_activity(&log, Duration::from_secs(121));
+        let row = |site: &str, when: &str| (site.into(), when.into(), "ALLOWED".into());
+        assert_eq!(
+            activity(&menu),
+            [
+                row("SITE1.IO", "SIGN IN 2M AGO"),
+                row("SITE0.IO", "SIGN IN 2M AGO")
+            ]
+        );
+        menu.set_activity(&Log::default(), Duration::ZERO);
+        assert_eq!(activity(&menu), []);
+        // A tap does nothing; back goes back.
+        assert!(tap(&mut menu, DEVICE).is_none());
+        assert_eq!(menu.title(), Some("ACTIVITY"));
+        tap(&mut menu, BACK_Y);
+        assert_eq!(menu.title(), Some("MENU"));
+    }
+
+    #[test]
+    fn activity_says_that_nothing_is_recorded_with_approval_off() {
+        let mut menu = Menu::default();
+        menu.set_info(Info {
+            settings: Settings::default().toggle_approval(),
+            ..Info::default()
+        });
+        tap(&mut menu, 240);
+        tap(&mut menu, ACTIVITY);
+        menu.set_activity(&Log::default(), Duration::ZERO);
+        assert_eq!(activity(&menu)[0].0, "NOT RECORDING");
+    }
+
+    #[test]
+    fn a_site_is_one_line_that_keeps_its_end() {
+        let short = |id: &str| short_site(&Name::Domain(id.into()));
+        assert_eq!(short("webauthn.io"), "WEBAUTHN.IO");
+        assert_eq!(short("abcdefghijklm.io"), "ABCDEFGHIJKLM.IO");
+        assert_eq!(short("google.com.evil.example"), "..M.EVIL.EXAMPLE");
+        assert_eq!(short("a b\u{e9}"), "A?B?");
+        assert_eq!(short_site(&Name::Hash([0xab, 1, 2, 3])), "U2F AB010203");
+        assert_eq!(short_site(&Name::Key), "YUBIKEY");
     }
 }

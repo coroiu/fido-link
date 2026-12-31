@@ -156,18 +156,20 @@ impl Prompt {
     }
 }
 
+/// A character of a relying party ID as the screen's font shows it.
+pub(crate) fn shown_char(c: char) -> char {
+    match c {
+        c if c.is_ascii_alphanumeric() => c.to_ascii_uppercase(),
+        '.' | '-' | '_' | ':' | '/' | '@' | '+' => c,
+        _ => '?',
+    }
+}
+
 /// A relying party ID as lines of the screen's font. What the font cannot show
 /// becomes `?`, never a blank. Of one too long to fit, the end is kept: that is
 /// where the domain is.
 fn site_lines(id: &str) -> Vec<String> {
-    let mut shown: Vec<char> = id
-        .chars()
-        .map(|c| match c {
-            c if c.is_ascii_alphanumeric() => c.to_ascii_uppercase(),
-            '.' | '-' | '_' | ':' | '/' | '@' | '+' => c,
-            _ => '?',
-        })
-        .collect();
+    let mut shown: Vec<char> = id.chars().map(shown_char).collect();
     let room = SITE_COLUMNS * SITE_LINES;
     if shown.len() > room {
         shown.drain(..shown.len() - room + 3);

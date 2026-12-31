@@ -1,7 +1,8 @@
 //! Holds a registration or sign-in from the computer until the user has decided
 //! on it, part of [`KeyRelay`](crate::relay::KeyRelay). No I/O and no clock.
 //! Which requests ask is [`bridge_core::approval`]'s; payloads and sites are
-//! never logged.
+//! never logged. How each request ended is handed to the control loop for the
+//! [activity log](crate::activity).
 //!
 //! `CTAPHID_CBOR` and `CTAPHID_MSG` messages are reassembled here first, so the
 //! authenticator sees nothing of one until all of it has been read.
@@ -20,6 +21,7 @@
 //!   and then that very message, on its channel, passes one at a time until the
 //!   authenticator has answered it.
 
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::time::Duration;
@@ -30,6 +32,8 @@ use bridge_core::ctaphid::{
     error_packet, keepalive_packet, Command, ErrorCode, Fragmenter, KeepaliveStatus, Packet,
     Reassembler, Report, TRANSACTION_TIMEOUT_MS,
 };
+
+use crate::activity::{Event, Outcome};
 
 /// How long the user has.
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -50,6 +54,8 @@ pub const DENIAL_PAUSE: Duration = Duration::from_secs(3);
 const PRESENCE_NEEDED: [u8; 2] = [0x69, 0x85];
 const WRONG_LENGTH: [u8; 2] = [0x67, 0x00];
 const UNSUPPORTED: [u8; 2] = [0x6d, 0x00];
+/// Ended requests held for the control loop, which takes them every pass.
+const ENDED: usize = 8;
 
 /// What the user is asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,6 +171,16 @@ pub(crate) struct Gate {
     ids: u32,
     /// Nothing is asked before this.
     quiet_until: Duration,
+    /// How requests ended, not yet taken.
+    ended: VecDeque<Event>,
+}
+
+/// Notes how a request ended, pushing out the oldest note if nobody took it.
+fn note(ended: &mut VecDeque<Event>, operation: Operation, site: Name, outcome: Outcome) {
+    if ended.len() >= ENDED {
+        ended.pop_front();
+    }
+    ended.push_back(Event::new(operation, site, outcome));
 }
 
 /// A message of one report.
@@ -185,13 +201,26 @@ impl Gate {
             u2f: None,
             ids: 0,
             quiet_until: Duration::ZERO,
+            ended: VecDeque::new(),
         }
     }
 
     pub(crate) fn clear(&mut self) {
         self.partial.reset();
-        self.waiting = None;
+        self.end(Outcome::Cancelled);
         self.u2f = None;
+    }
+
+    /// Drops the question, if there is one, noting how it ended.
+    fn end(&mut self, outcome: Outcome) {
+        if let Some((ask, _)) = self.waiting.take() {
+            note(&mut self.ended, ask.operation, ask.site, outcome);
+        }
+    }
+
+    /// The oldest ended request not yet taken.
+    pub(crate) fn take_event(&mut self) -> Option<Event> {
+        self.ended.pop_front()
     }
 
     pub(crate) fn asking(&self) -> Option<Ask> {
@@ -227,13 +256,13 @@ impl Gate {
                 self.partial.reset();
             }
             if self.held_channel() == Some(cid) {
-                self.waiting = None;
+                self.end(Outcome::Cancelled);
             }
             return Gated::Pass;
         }
         if command == Command::CANCEL {
             if self.held_channel() == Some(cid) {
-                self.waiting = None;
+                self.end(Outcome::Cancelled);
                 return Gated::Answer(status(cid, Status::KEEPALIVE_CANCEL));
             }
             // A partial request is not being processed: nothing to cancel.
@@ -333,7 +362,8 @@ impl Gate {
                 }
                 Gated::Reply(single(cid, command, &PRESENCE_NEEDED))
             }
-            Class::Ask(..) if now < self.quiet_until => {
+            Class::Ask(operation, site) if now < self.quiet_until => {
+                note(&mut self.ended, operation, site.into(), Outcome::Refused);
                 Gated::Reply(status(cid, Status::OPERATION_DENIED))
             }
             Class::Ask(operation, site) => {
@@ -349,6 +379,7 @@ impl Gate {
                     keepalive: now,
                 };
                 // Takes the place of a U2F question.
+                self.end(Outcome::Cancelled);
                 ask(&mut self.ids, &mut self.waiting, operation, site, waiting);
                 Gated::Hold(first)
             }
@@ -356,27 +387,33 @@ impl Gate {
     }
 
     pub(crate) fn decide(&mut self, id: u32, allow: bool, now: Duration) -> Gated {
-        if self.waiting.as_ref().is_none_or(|(ask, _)| ask.id != id) {
+        let Some((ask, waiting)) = self.waiting.take_if(|(ask, _)| ask.id == id) else {
             return Gated::Reply(None);
-        }
-        match self.waiting.take() {
+        };
+        let (gated, outcome) = match waiting {
             // Too late, whatever the screen still showed.
-            Some((_, Waiting::Ctap2 { cid, deadline, .. })) if now >= deadline => {
+            Waiting::Ctap2 { cid, deadline, .. } if now >= deadline => {
                 self.quiet_until = now + DENIAL_PAUSE;
-                Gated::Answer(status(cid, Status::USER_ACTION_TIMEOUT))
+                let reply = status(cid, Status::USER_ACTION_TIMEOUT);
+                (Gated::Answer(reply), Outcome::TimedOut)
             }
-            Some((_, Waiting::Ctap2 { reports, .. })) if allow => Gated::Release(reports),
-            Some((_, Waiting::Ctap2 { cid, .. })) => {
+            Waiting::Ctap2 { reports, .. } if allow => (Gated::Release(reports), Outcome::Allowed),
+            Waiting::Ctap2 { cid, .. } => {
                 self.quiet_until = now + DENIAL_PAUSE;
-                Gated::Answer(status(cid, Status::OPERATION_DENIED))
+                let reply = status(cid, Status::OPERATION_DENIED);
+                (Gated::Answer(reply), Outcome::Denied)
             }
-            Some((
-                _,
-                Waiting::U2f {
-                    request, deadline, ..
-                },
-            )) => {
-                self.u2f = Some(if allow && now < deadline {
+            Waiting::U2f {
+                request, deadline, ..
+            } => {
+                let outcome = if !allow {
+                    Outcome::Denied
+                } else if now < deadline {
+                    Outcome::Allowed
+                } else {
+                    Outcome::TimedOut
+                };
+                self.u2f = Some(if outcome == Outcome::Allowed {
                     U2fDecision {
                         request,
                         allowed: true,
@@ -387,10 +424,11 @@ impl Gate {
                     self.quiet_until = now + DENIAL_PAUSE;
                     U2fDecision::refused(request, now)
                 });
-                Gated::Reply(None)
+                (Gated::Reply(None), outcome)
             }
-            None => Gated::Reply(None),
-        }
+        };
+        note(&mut self.ended, ask.operation, ask.site, outcome);
+        gated
     }
 
     /// The report that is due to the computer, if any.
@@ -413,7 +451,7 @@ impl Gate {
             )) => {
                 if now >= *deadline {
                     let cid = *cid;
-                    self.waiting = None;
+                    self.end(Outcome::TimedOut);
                     self.quiet_until = now + DENIAL_PAUSE;
                     status(cid, Status::USER_ACTION_TIMEOUT)
                 } else if now >= *keepalive {
@@ -435,9 +473,9 @@ impl Gate {
                     // As a denial: the computer goes on asking.
                     self.u2f = Some(U2fDecision::refused(request.clone(), now));
                     self.quiet_until = now + DENIAL_PAUSE;
-                    self.waiting = None;
+                    self.end(Outcome::TimedOut);
                 } else if now.saturating_sub(*asked) >= U2F_ABANDONED {
-                    self.waiting = None;
+                    self.end(Outcome::Cancelled);
                 }
                 None
             }
@@ -879,5 +917,112 @@ mod tests {
         assert!(relay.asking().is_some());
         assert_eq!(relay.poll(after(3000)), None);
         assert_eq!(relay.asking(), None);
+    }
+
+    fn outcomes(relay: &mut KeyRelay) -> Vec<Outcome> {
+        core::iter::from_fn(|| relay.take_event())
+            .map(|e| e.outcome)
+            .collect()
+    }
+
+    #[test]
+    fn every_ended_question_is_noted_once() {
+        let (mut relay, _, id) = asking();
+        assert_eq!(relay.take_event(), None);
+        relay.decide(id, true, T0);
+        relay.decide(id, false, T0);
+        assert_eq!(
+            relay.take_event(),
+            Some(Event::new(
+                Operation::SignIn,
+                Name::Domain("a.io".into()),
+                Outcome::Allowed
+            ))
+        );
+        assert_eq!(relay.take_event(), None);
+
+        let (mut relay, _, id) = asking();
+        relay.decide(id, false, T0);
+        assert_eq!(outcomes(&mut relay), [Outcome::Denied]);
+
+        let (mut relay, ..) = asking();
+        relay.poll(T0 + APPROVAL_TIMEOUT);
+        assert_eq!(outcomes(&mut relay), [Outcome::TimedOut]);
+
+        let (mut relay, _, id) = asking();
+        relay.decide(id, true, T0 + APPROVAL_TIMEOUT);
+        assert_eq!(outcomes(&mut relay), [Outcome::TimedOut]);
+    }
+
+    #[test]
+    fn a_question_that_goes_away_is_noted_as_cancelled() {
+        let cancels: [fn(&mut KeyRelay); 6] = [
+            |r| {
+                send(r, &message(CID, Command::CANCEL, &[]), T0);
+            },
+            |r| {
+                r.from_link(init_request(CID, &[1; 8]), T0);
+            },
+            |r| {
+                r.close();
+            },
+            |r| {
+                r.hold();
+            },
+            |r| r.link_down(T0),
+            |r| r.set_approval(false),
+        ];
+        for cancel in cancels {
+            let (mut relay, ..) = asking();
+            cancel(&mut relay);
+            assert_eq!(outcomes(&mut relay), [Outcome::Cancelled]);
+        }
+    }
+
+    #[test]
+    fn a_refusal_without_asking_is_noted_and_what_passes_is_not() {
+        let (mut relay, request, id) = asking();
+        relay.decide(id, false, T0);
+        send(&mut relay, &request, after(100));
+        assert_eq!(outcomes(&mut relay), [Outcome::Denied, Outcome::Refused]);
+        // Silent, unreadable and unknown requests name nothing to note.
+        for data in [assertion(0, Some(false)), vec![2, 0xff], vec![0x50]] {
+            send(&mut relay, &message(CID, Command::CBOR, &data), after(100));
+        }
+        assert_eq!(relay.take_event(), None);
+    }
+
+    #[test]
+    fn a_u2f_request_is_noted_once_however_often_it_is_repeated() {
+        let mut relay = open();
+        let request = u2f_sign();
+        send(&mut relay, &request, T0);
+        send(&mut relay, &request, after(500));
+        let id = relay.asking().unwrap().id;
+        relay.decide(id, false, after(600));
+        send(&mut relay, &request, after(1000));
+        assert_eq!(outcomes(&mut relay), [Outcome::Denied]);
+
+        let mut relay = open();
+        send(&mut relay, &request, T0);
+        relay.poll(after(3000));
+        assert_eq!(outcomes(&mut relay), [Outcome::Cancelled]);
+
+        // A CTAP2 question takes its place.
+        send(&mut relay, &request, after(4000));
+        let other = message(CID, Command::CBOR, &assertion(0, None));
+        send(&mut relay, &other, after(4000));
+        assert_eq!(outcomes(&mut relay), [Outcome::Cancelled]);
+    }
+
+    #[test]
+    fn untaken_notes_are_bounded() {
+        let mut relay = open();
+        let request = message(CID, Command::CBOR, &assertion(0, None));
+        for _ in 0..50 {
+            send(&mut relay, &request, T0);
+            send(&mut relay, &message(CID, Command::CANCEL, &[]), T0);
+        }
+        assert_eq!(outcomes(&mut relay).len(), ENDED);
     }
 }

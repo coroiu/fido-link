@@ -30,6 +30,7 @@ use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::hal::task::watchdog::{TWDTConfig, TWDTDriver};
 use esp_idf_svc::hal::units::Hertz;
 use esp_idf_svc::nvs::{EspDefaultNvs, EspDefaultNvsPartition};
+use key_unit_logic::activity::Event as Activity;
 use key_unit_logic::app::{self, App, Net, Platform};
 use key_unit_logic::approval::Ask;
 use key_unit_logic::cst226se::{self, Cst226se};
@@ -374,6 +375,10 @@ impl Platform for Board {
 
     fn asking(&mut self) -> Option<Ask> {
         ble::asking()
+    }
+
+    fn take_event(&mut self) -> Option<Activity> {
+        ble::take_event()
     }
 
     fn decide(&mut self, id: u32, allow: bool) {

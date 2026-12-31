@@ -105,6 +105,26 @@ while 5V is on; while a question is up it runs, and it is put back in reset
 before 5V is switched off. **Unverified on hardware**, as is the touch driver
 itself: if touch does not work, nothing can be allowed until approval is off.
 
+## Activity log
+
+Menu, `ACTIVITY`: the last 16 registrations, sign-ins and resets, newest first,
+each with the site, how long ago and how it ended: `ALLOWED`, `DENIED`,
+`TIMED OUT`, `REFUSED` (turned down unasked just after a denial or timeout;
+repeats share one entry) or `CANCELLED` (the computer gave up, or the link or the
+YubiKey was lost, before an answer). A long site keeps its end. U2F shows the
+start of the site's hash.
+
+`ALLOWED` only says that the request was let through to the YubiKey: **not**
+that it got there, that the YubiKey was touched or that the sign-in worked. For
+U2F it is the permission; the computer may never come back for it. A button
+that denies counts as `DENIED`.
+
+Recorded only while approval is on. Silent pre-flights and requests turned away
+before they are read (no YubiKey or 5V off, a menu job, another question
+waiting, unreadable or unknown) are not listed. Kept in RAM only, never logged:
+a restart clears it, and so does `FORGET DONGLE`. **Built and run in the
+emulator only.**
+
 ## WiFi developer mode
 
 Off by default: no WiFi and no listener. Hold BOOT for 3 s to toggle it; the
@@ -153,7 +173,8 @@ Limits:
 
 - Hold BOOT (GPIO0) for 3 s: toggle developer mode.
 - While a registration or sign-in waits for approval, see Approval above.
-- While 5V is off, a tap opens the menu: **Device** and **YubiKey**.
+- While 5V is off, a tap opens the menu: **Device**, **YubiKey**, diagnostics
+  and activity (above).
 - YubiKey: set or change the PIN (digits only on the pad), list and delete
   passkeys, info, reset. Each operation switches 5V on, does its job and
   switches it off, so a reset always follows a fresh power-up. Either button

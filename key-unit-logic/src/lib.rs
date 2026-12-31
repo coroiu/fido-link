@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+pub mod activity;
 pub mod app;
 pub mod approval;
 pub mod auto_brightness;

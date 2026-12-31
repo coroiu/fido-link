@@ -22,6 +22,7 @@ use esp32_nimble::utilities::BleUuid;
 use esp32_nimble::{BLEClient, BLEDevice, BLEError, BLERemoteCharacteristic, BLEScan};
 use esp_idf_svc::hal::task::block_on;
 use esp_idf_svc::sys::{self, esp};
+use key_unit_logic::activity::Event;
 use key_unit_logic::approval::{Ask, KEEPALIVE_PERIOD};
 use key_unit_logic::diagnostics::Link;
 use key_unit_logic::fido::Report;
@@ -166,6 +167,11 @@ pub fn set_approval(on: bool) {
 /// What waits for the user. For the control loop.
 pub fn asking() -> Option<Ask> {
     relay().asking()
+}
+
+/// How an ended request came out. For the control loop.
+pub fn take_event() -> Option<Event> {
+    relay().take_event()
 }
 
 /// The user's answer. For the control loop.
