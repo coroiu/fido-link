@@ -19,6 +19,7 @@ use crate::demo::{self, Action, Demo, Supply};
 use crate::devmode::{self, LongPress, Trial, Verdict};
 use crate::fido::{Expired, InitProbe, Outcome, Report};
 use crate::input::{Button, Touch};
+use crate::menu::Menu;
 use crate::screen::{Line, Screen};
 use crate::session::{self, Event, OffReason, State};
 use crate::sy6970::{self, Sy6970};
@@ -30,6 +31,11 @@ const HEALTH_PERIOD: Duration = Duration::from_secs(1);
 const PMU_RETRY_PERIOD: Duration = Duration::from_secs(1);
 const MAY_BE_ON: &str = "5V MAY BE ON: do not plug in USB";
 const OFF_PROMPT: &str = "5V off. Press GPIO12 for 5V";
+const REFUSED: &str = "REFUSED: unplug USB, then press GPIO12";
+const FAILED: &str = "5V failed. Press GPIO12 to retry";
+const FAULT: &str = "5V FAULT. Press GPIO12 to retry";
+/// Power lines that a tap must not cover with the menu.
+const WARNINGS: [&str; 3] = [REFUSED, FAILED, FAULT];
 const DEV_OFF: &str = "Dev mode off. Hold BOOT 3 s";
 /// How long the reason for a reboot stays readable.
 const REBOOT_NOTICE: Duration = Duration::from_millis(500);
@@ -150,6 +156,10 @@ pub struct App {
     reboot_at: Option<Duration>,
     demo: Demo,
     init: InitProbe,
+    menu: Menu,
+    /// At the end of the last step 5V was confirmed off, the PMU set up, no
+    /// warning on screen and no reboot due.
+    menu_allowed: bool,
     next_health: Duration,
     next_retry: Duration,
     warned: bool,
@@ -180,6 +190,8 @@ impl App {
             was_pressed: [false; 3],
             demo: Demo::default(),
             init: InitProbe::default(),
+            menu: Menu::default(),
+            menu_allowed: false,
             next_health: Duration::ZERO,
             next_retry: Duration::ZERO,
             warned: false,
@@ -191,10 +203,21 @@ impl App {
         self.state
     }
 
-    /// A touch on the screen. No screen reacts to touch yet, and the firmware
-    /// has no touch driver.
+    /// A touch on the screen. A tap opens the menu; like the demo, it is only
+    /// there while 5V is confirmed off, and it does not cover a warning. The
+    /// firmware has no touch driver yet.
     pub fn touch(&mut self, touch: Touch) {
-        log::debug!("touch: {touch:?}");
+        if self.menu_allowed {
+            self.menu.touch(touch);
+            if self.menu.title().is_some() {
+                self.demo.stop();
+            }
+        }
+    }
+
+    /// The title of the menu screen that is showing, if any.
+    pub fn menu_title(&self) -> Option<&'static str> {
+        self.menu.title()
     }
 
     /// One pass of the control loop. Returns how long to sleep before the next.
@@ -240,6 +263,7 @@ impl App {
         if action == Some(Action::PowerOn) {
             // Before the slow part: its progress and result are status text.
             self.demo.stop();
+            self.menu.close();
             screen.show_status();
             screen.set(Line::Power, "Checking the USB port...");
             screen.clear_device();
@@ -254,12 +278,12 @@ impl App {
                 }
                 Err(PowerOnError::Pmu(sy6970::Error::InputPresent(status))) => {
                     warn!("refusing 5V, port is powered: {status:?}");
-                    screen.set(Line::Power, "REFUSED: unplug USB, then press GPIO12");
+                    screen.set(Line::Power, REFUSED);
                     screen.set(Line::Detail, &format!("VBUS {} mV", status.vbus_mv));
                 }
                 Err(e) => {
                     error!("5V on failed: {e:?}");
-                    screen.set(Line::Power, "5V failed. Press GPIO12 to retry");
+                    screen.set(Line::Power, FAILED);
                     screen.set(Line::Detail, &format!("{e:?}"));
                 }
             }
@@ -268,6 +292,7 @@ impl App {
         } else if action == Some(Action::PowerOff) {
             self.power_off(pmu, screen, "5V off (button)", now);
         } else if action == Some(Action::NextScene) {
+            self.menu.close();
             self.demo.next(now);
         }
 
@@ -323,7 +348,7 @@ impl App {
             if self.state != State::Off {
                 if let Err(e) = pmu.check_boost() {
                     error!("5V lost: {e:?}");
-                    self.power_off(pmu, screen, "5V FAULT. Press GPIO12 to retry", now);
+                    self.power_off(pmu, screen, FAULT, now);
                     screen.set(Line::Detail, &format!("{e:?}"));
                 }
             }
@@ -333,12 +358,24 @@ impl App {
             }
         }
 
-        // Last, so that everything above has had its say: the demo gives way
-        // to the status screen unless 5V is confirmed off.
+        // Last, so that everything above has had its say: the menu and the demo
+        // give way to the status screen unless 5V is confirmed off, the menu also
+        // to warnings and a coming reboot.
         let now = board.now();
-        match self.demo.frame(supply(pmu, self.state), now) {
-            Some((scene, tick)) => screen.show_scene(scene, tick),
-            None => screen.show_status(),
+        let supply = supply(pmu, self.state);
+        self.menu_allowed = supply == Supply::Ready
+            && self.reboot.is_none()
+            && !WARNINGS.contains(&screen.status().power.as_str());
+        if !self.menu_allowed {
+            self.menu.close();
+        }
+        let demo = self.demo.frame(supply, now);
+        if self.menu.title().is_some() {
+            screen.show_frame(|frame| self.menu.draw(frame));
+        } else if let Some((scene, tick)) = demo {
+            screen.show_scene(scene, tick);
+        } else {
+            screen.show_status();
         }
 
         self.demo

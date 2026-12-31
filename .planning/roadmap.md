@@ -23,7 +23,7 @@ Use a YubiKey wirelessly: a dongle in the computer, a battery-powered key unit h
 - YubiKey model and connector.
 
 ## After the MVP bridge (in order)
-Added 2026-12-31. Starts after milestone 4; hardening (7) still goes last.
+Added 2026-12-31. The menu UI is being built early in the emulator (no key unit hardware yet); hardening (7) still goes last.
 
 1. Menu on the key unit touchscreen: screen timeout, brightness, PIN mode, cache time, pairing, battery.
 2. YubiKey management in the menu: set or change PIN, retries left, list and delete passkeys, info, reset.

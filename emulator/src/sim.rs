@@ -524,6 +524,10 @@ impl Sim {
         self.app.state()
     }
 
+    pub fn menu_title(&self) -> Option<&'static str> {
+        self.app.menu_title()
+    }
+
     pub fn showing_art(&self) -> bool {
         self.screen.showing_art()
     }
