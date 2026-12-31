@@ -197,7 +197,8 @@ pub fn hold(held: bool) {
 /// Whether registrations and sign-ins have to be approved. For the control
 /// loop.
 pub fn set_approval(on: bool) {
-    relay().set_approval(on);
+    let replies = relay().set_approval(on);
+    replies.into_iter().for_each(to_link);
 }
 
 /// How many links have been lost. For the control loop.

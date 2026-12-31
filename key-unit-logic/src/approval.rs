@@ -205,16 +205,17 @@ impl Gate {
         }
     }
 
+    /// As [`refuse_all`](Self::refuse_all), with nobody left to tell.
     pub(crate) fn clear(&mut self) {
         self.partial.reset();
         self.end(Outcome::Cancelled);
         self.u2f = None;
     }
 
-    /// Refuses everything that has not been passed on, as the dongle is out of
-    /// range. Returns the error for a partly read request, and the answer to
-    /// a waiting CTAP2 one.
-    pub(crate) fn refuse_all(&mut self) -> (Option<Report>, Option<Report>) {
+    /// Gives up everything that has not been passed on, noting `outcome` for a
+    /// question that goes. Returns the error for a partly read request, and the
+    /// answer to a waiting CTAP2 one.
+    pub(crate) fn refuse_all(&mut self, outcome: Outcome) -> (Option<Report>, Option<Report>) {
         let partial = self
             .partial
             .pending_cid()
@@ -223,7 +224,7 @@ impl Gate {
         let held = self
             .held_channel()
             .and_then(|cid| status(cid, Status::OPERATION_DENIED));
-        self.end(Outcome::Refused);
+        self.end(outcome);
         self.u2f = None;
         (partial, held)
     }
@@ -987,7 +988,9 @@ mod tests {
                 r.hold();
             },
             |r| r.link_down(T0),
-            |r| r.set_approval(false),
+            |r| {
+                r.set_approval(false);
+            },
         ];
         for cancel in cancels {
             let (mut relay, ..) = asking();
