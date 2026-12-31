@@ -19,7 +19,7 @@ Use a YubiKey wirelessly: a dongle in the computer, a battery-powered key unit h
 - BLE between ESP-IDF and the esp-hal radio stack.
 
 ## Open
-- Link encryption: Double Ratchet or Noise with a rotating pre-shared key.
+
 - YubiKey model and connector.
 
 ## After the MVP bridge (in order)
