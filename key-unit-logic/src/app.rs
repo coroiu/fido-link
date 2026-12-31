@@ -116,6 +116,10 @@ pub trait Platform {
     fn manage_poll(&mut self) -> Option<Progress>;
     /// Drops the running job, if any: it must send nothing more.
     fn manage_stop(&mut self);
+    /// Keeps the computer's relayed requests from the authenticator
+    /// ([`KeyRelay::hold`](crate::relay::KeyRelay::hold)) or lets them through
+    /// again. Held from before a job's 5V is switched on until it is off again.
+    fn relay_hold(&mut self, held: bool);
     /// Random bytes to tell our replies from others. Not for keys.
     fn nonce(&mut self) -> [u8; 8];
     /// `None` if the network task is not running.
@@ -569,6 +573,8 @@ impl App {
                 self.toggle_dev_mode(board, screen);
             }
             Some(Command::Yubikey(job)) => {
+                // Before 5V goes on for it.
+                board.relay_hold(true);
                 self.demo.stop();
                 self.run = Some(Run::new(job));
             }
@@ -685,6 +691,7 @@ impl App {
         if self.state != State::Off {
             self.power_off(pmu, screen, KEY_DONE, board.now());
         }
+        board.relay_hold(false);
         // Time to read the result.
         self.last_input = board.now();
         self.menu.finish(outcome);

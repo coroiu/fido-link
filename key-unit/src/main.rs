@@ -315,6 +315,14 @@ impl Platform for Board {
         self.job = None;
     }
 
+    fn relay_hold(&mut self, held: bool) {
+        #[cfg(feature = "plaintext-link")]
+        ble::hold(held);
+        // Without the link nothing is relayed.
+        #[cfg(not(feature = "plaintext-link"))]
+        let _ = held;
+    }
+
     fn nonce(&mut self) -> [u8; 8] {
         let mut nonce = [0; 8];
         // SAFETY: fills exactly the given buffer. Without a radio this is only

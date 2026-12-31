@@ -69,6 +69,9 @@ END
 | `set pin DIGITS\|none`, `set retries N` | the fake YubiKey's PIN |
 | `set touch on` | touch the YubiKey |
 | `set cbor-mute on\|off` | it takes `INIT` but answers nothing else |
+| `computer` | the computer sends `CTAPHID_INIT` through the dongle and the relay |
+| `expect computer reply\|busy\|error\|nothing` | the oldest report it got back, which is then dropped |
+| `expect relayed N` | relayed reports that reached the YubiKey |
 | `expect pin DIGITS\|none`, `expect passkeys N` | what is on the fake YubiKey |
 | `set battery MV`, `set wifi off\|down\|up` | `off` is a build without WiFi credentials; `up` at start |
 | `reset` | restart the firmware |
