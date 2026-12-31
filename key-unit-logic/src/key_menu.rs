@@ -315,7 +315,7 @@ impl KeyPage {
                 centred(frame, "DELETE", 4, Ink::Bad, 2);
                 centred(frame, "PASSKEY", 16, Ink::Bad, 2);
                 if let Some(passkey) = data.passkeys.get(*index) {
-                    for (line, y) in wrapped(&passkey.site).iter().zip([32, 39]) {
+                    for (line, y) in delete_site(&passkey.site).iter().zip([32, 39]) {
                         centred(frame, line, y, Ink::Text, 1);
                     }
                     for (line, y) in wrapped(&passkey.user).iter().zip([50, 57]) {
@@ -555,6 +555,22 @@ fn wrapped(text: &str) -> Vec<String> {
     lines
 }
 
+/// A site in `room` characters. Of one too long, the end is kept, as on the
+/// prompt: that is where the domain is.
+fn site_end(site: &str, room: usize) -> String {
+    let mut text = plain(site);
+    if text.len() > room {
+        // All ASCII, so any index is a character boundary.
+        text.replace_range(..text.len() - room + 3, "...");
+    }
+    text
+}
+
+/// The site on the delete screen, as up to two lines.
+fn delete_site(site: &str) -> Vec<String> {
+    wrapped(&site_end(site, 2 * LINE_TEXT))
+}
+
 /// A name as up to two lines beside a row's icon.
 fn beside_icon(text: &str) -> String {
     let mut text = plain(text);
@@ -633,7 +649,7 @@ impl KeyData {
         self.passkeys
             .iter()
             .map(|p| {
-                let mut row = Row::new(shortened(&p.site), beside_icon(&p.user));
+                let mut row = Row::new(site_end(&p.site, ROW_TEXT), beside_icon(&p.user));
                 row.icon = Some(p.icon);
                 row
             })
@@ -918,5 +934,19 @@ mod tests {
             .map(|(line, ..)| line)
             .join(" ");
         assert_eq!(text, "TOUCH YOUR KEY");
+    }
+
+    #[test]
+    fn a_long_site_keeps_its_end_in_the_list_and_on_delete() {
+        let lookalike = "github.com.evil.example";
+        assert_eq!(site_end(lookalike, ROW_TEXT), "...M.EVIL.EXAMPLE");
+        assert_eq!(delete_site(lookalike), ["GITHUB.COM.EVIL.EX", "AMPLE"]);
+
+        let long = format!("{}.evil.example", "github.com.".repeat(20));
+        let lines = delete_site(&long);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("..."));
+        assert!(lines.concat().ends_with(".EVIL.EXAMPLE"));
+        assert_eq!(site_end("github.com", ROW_TEXT), "GITHUB.COM");
     }
 }
