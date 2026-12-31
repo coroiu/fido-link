@@ -107,7 +107,8 @@ pub fn start(
         ..Default::default()
     });
     let events = EspSystemEventLoop::take()?;
-    let mut wifi = BlockingWifi::wrap(EspWifi::new(modem, events.clone(), Some(nvs))?, events)?;
+    // Without NVS the driver keeps the SSID and password in RAM only.
+    let mut wifi = BlockingWifi::wrap(EspWifi::new(modem, events.clone(), None)?, events)?;
     wifi.set_configuration(&config)?;
     wifi.start()?;
 
@@ -121,7 +122,11 @@ pub fn start(
     beat();
     std::thread::Builder::new()
         .stack_size(STACK)
-        .spawn(move || run(wifi, key, running))
+        .spawn(move || {
+            // The radio calibration data is still in NVS: keep it initialised.
+            let _nvs = nvs;
+            run(wifi, key, running)
+        })
         .map_err(|_| Error::Thread)?;
     Ok(())
 }

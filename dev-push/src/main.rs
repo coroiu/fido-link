@@ -2,7 +2,7 @@ use std::net::UdpSocket;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use dev_push::{connect, create_key, hex, load_key, push, wait_for_outcome, Error};
+use dev_push::{carries_key, connect, create_key, hex, load_key, push, wait_for_outcome, Error};
 use key_unit_logic::devupdate::PORT;
 
 const USAGE: &str = "usage:
@@ -50,6 +50,9 @@ fn run(args: &[&str]) -> Result<(), Error> {
         ["push", host, image] => {
             let key = load_key(&key_path()?)?;
             let image = std::fs::read(image)?;
+            if !carries_key(&image, &key) {
+                return Err(Error::OtherKey);
+            }
             let address = with_port(host);
             let (mut stream, hello) = connect(&address)?;
             println!("sending {} bytes", image.len());

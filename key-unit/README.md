@@ -88,8 +88,11 @@ Limits:
   do not share it. It is sent unencrypted inside your WiFi, and the client does
   not check which board it talks to.
 - Anyone on the network can read the logs and hold the update port for a while.
-- A pushed image built with another key, or without WiFi, is rolled back. One
-  flashed over USB like that is kept and takes no updates.
+- A pushed image without WiFi or without any key is rolled back. One with
+  another key would be kept and then refuse your updates, so `push` does not
+  send an image that lacks your public key. An image flashed over USB without
+  WiFi or your key is kept and takes no updates from you. To change the key,
+  flash over USB.
 - A change to the bootloader or partition table needs a USB flash.
 
 ## Behaviour
