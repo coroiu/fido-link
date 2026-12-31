@@ -79,6 +79,95 @@ pub fn interfaces(mut rest: &[u8]) -> Result<Vec<Interface>, Malformed> {
     Ok(found)
 }
 
+const CLASS_HID: u8 = 3;
+const ATTR_TRANSFER_TYPE: u8 = 0x03;
+const ATTR_INTERRUPT: u8 = 0x03;
+const DIR_IN: u8 = 0x80;
+const FIDO_REPORT_LEN: u16 = 64;
+/// Longest HID report descriptor read: the control transfer limit of the host.
+pub const MAX_REPORT_DESCRIPTOR_LEN: usize = 256;
+
+/// The endpoints of a HID interface that could carry CTAPHID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HidPair {
+    pub interface: u8,
+    pub ep_in: u8,
+    pub ep_out: u8,
+}
+
+/// HID interfaces with 64-byte interrupt endpoints both ways. Which of them is
+/// FIDO only the report descriptor says, see [`is_fido`].
+pub fn hid_pairs(interfaces: &[Interface]) -> Vec<HidPair> {
+    interfaces
+        .iter()
+        .filter(|i| i.class == CLASS_HID)
+        .filter_map(|i| {
+            let find = |direction| {
+                i.endpoints.iter().find(|e| {
+                    e.attributes & ATTR_TRANSFER_TYPE == ATTR_INTERRUPT
+                        && e.address & DIR_IN == direction
+                        && e.max_packet_size == FIDO_REPORT_LEN
+                })
+            };
+            Some(HidPair {
+                interface: i.number,
+                ep_in: find(DIR_IN)?.address,
+                ep_out: find(0)?.address,
+            })
+        })
+        .collect()
+}
+
+/// The setup packet of `GET_DESCRIPTOR(Report)` for an interface.
+pub fn report_descriptor_request(interface: u8) -> [u8; 8] {
+    let [len0, len1] = (MAX_REPORT_DESCRIPTOR_LEN as u16).to_le_bytes();
+    [0x81, 6, 0, 0x22, interface, 0, len0, len1]
+}
+
+/// Whether a HID report descriptor has a top-level collection with the FIDO
+/// usage: page 0xF1D0, usage 1.
+pub fn is_fido(mut rest: &[u8]) -> bool {
+    let (mut page, mut usage, mut depth) = (0u32, None, 0u32);
+    while let Some((&prefix, tail)) = rest.split_first() {
+        // A long item carries its own length.
+        let len = if prefix == 0xFE {
+            match tail.first() {
+                Some(&len) => usize::from(len) + 2,
+                None => return false,
+            }
+        } else {
+            [0, 1, 2, 4][usize::from(prefix & 0x03)]
+        };
+        let Some((data, tail)) = tail.split_at_checked(len) else {
+            return false;
+        };
+        let value = data
+            .iter()
+            .take(4)
+            .rev()
+            .fold(0u32, |v, &b| (v << 8) | u32::from(b));
+        match prefix & 0xFC {
+            // Usage Page, Usage, Collection, End Collection.
+            0x04 => page = value,
+            0x08 => usage = usage.or(Some(value)),
+            0xA0 => {
+                if depth == 0 && page == 0xF1D0 && usage == Some(1) {
+                    return true;
+                }
+                depth = depth.saturating_add(1);
+                usage = None;
+            }
+            0xC0 => {
+                depth = depth.saturating_sub(1);
+                usage = None;
+            }
+            _ => {}
+        }
+        rest = tail;
+    }
+    false
+}
+
 /// Screen lines describing an enumerated device.
 pub fn lines(device: &Device, product: &str, interfaces: &[Interface]) -> Vec<String> {
     let mut lines = vec![format!(
@@ -163,6 +252,47 @@ mod tests {
         let d = device(&bytes).unwrap();
         assert_eq!((d.vendor_id, d.product_id), (0x1050, 0x0407));
         assert_eq!(device(&bytes[..11]), Err(Malformed));
+    }
+
+    // The FIDO report descriptor of a security key, from the CTAP examples.
+    const FIDO_REPORT: &[u8] = &[
+        0x06, 0xD0, 0xF1, 0x09, 0x01, 0xA1, 0x01, 0x09, 0x20, 0x15, 0x00, 0x26, 0xFF, 0x00, 0x75,
+        0x08, 0x95, 0x40, 0x81, 0x02, 0x09, 0x21, 0x15, 0x00, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x95,
+        0x40, 0x91, 0x02, 0xC0,
+    ];
+
+    #[test]
+    fn recognises_the_fido_usage() {
+        assert!(is_fido(FIDO_REPORT));
+        // A keyboard: generic desktop page.
+        assert!(!is_fido(&[0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0xC0]));
+        // Another usage on the FIDO page.
+        assert!(!is_fido(&[0x06, 0xD0, 0xF1, 0x09, 0x02, 0xA1, 0x01, 0xC0]));
+        assert!(!is_fido(&[0xFE]));
+        for len in 0..6 {
+            assert!(!is_fido(&FIDO_REPORT[..len]), "{len}");
+        }
+    }
+
+    #[test]
+    fn finds_hid_interrupt_pairs() {
+        let found = interfaces(CONFIG).unwrap();
+        assert_eq!(
+            hid_pairs(&found),
+            [HidPair {
+                interface: 0,
+                ep_in: 0x84,
+                ep_out: 0x04
+            }]
+        );
+        let mut in_only = found;
+        in_only[0].endpoints.remove(0);
+        assert_eq!(hid_pairs(&in_only), []);
+    }
+
+    #[test]
+    fn asks_for_the_report_descriptor_of_an_interface() {
+        assert_eq!(report_descriptor_request(1), [0x81, 6, 0, 0x22, 1, 0, 0, 1]);
     }
 
     #[test]

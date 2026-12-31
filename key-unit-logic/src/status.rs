@@ -19,13 +19,15 @@ pub struct Status {
     pub power: String,
     /// One entry per line about the enumerated device.
     pub device: Vec<String>,
+    /// What the authenticator answered.
+    pub fido: String,
     pub detail: String,
 }
 
 impl Status {
     /// The screen row by row. The texts above the device have fixed places,
-    /// so they do not move when one of them changes. The detail follows the
-    /// device and gets the rows that are left.
+    /// so they do not move when one of them changes. The device, its FIDO
+    /// reply and the detail follow and get the rows that are left.
     pub fn rows(&self) -> [String; ROWS] {
         let mut rows = Vec::with_capacity(ROWS);
         for (text, height) in [
@@ -40,6 +42,7 @@ impl Status {
             rows.resize(end, String::new());
         }
         rows.extend(self.device.iter().flat_map(|line| wrap(line)));
+        rows.extend(wrap(&self.fido));
         rows.extend(wrap(&self.detail));
         rows.resize(ROWS, String::new());
         core::array::from_fn(|i| core::mem::take(&mut rows[i]))
