@@ -2,6 +2,7 @@
 //! back through it.
 
 use std::error::Error;
+use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use ble_peer::FAKE_VERSION;
@@ -17,6 +18,7 @@ const PID: u16 = 0x0001;
 const USAGE_PAGE: u16 = 0xf1d0;
 /// Long enough for `serve` to reconnect and send its late reply.
 const RECONNECT: Duration = Duration::from_secs(10);
+const QUIET: Duration = Duration::from_millis(700);
 /// Longer than the transaction needs at any connection interval.
 const WAIT: Duration = Duration::from_secs(3);
 
@@ -154,10 +156,18 @@ pub fn run(case: Case) -> Result<()> {
         return late(&dongle, cid);
     }
 
+    // Alone in the dongle's timing log.
+    sleep(QUIET);
     let started = Instant::now();
-    let got = dongle.request(cid, Command::PING, &data)?;
+    for report in Fragmenter::new(cid, Command::PING, &data).map_err(|_| "too long")? {
+        dongle.send(&report)?;
+    }
+    let written = started.elapsed().as_millis();
+    let got = dongle.answer(cid, Command::PING)?;
+    let total = started.elapsed().as_millis();
     expect("PING of 1000 bytes", &got, got == Some(Ok(data.clone())))?;
-    println!("     round trip {} ms", started.elapsed().as_millis());
+    println!("     round trip {total} ms, of which writing to the dongle {written} ms");
+    sleep(QUIET);
 
     let got = dongle.request(cid, Command::CBOR, &[4])?;
     expect(

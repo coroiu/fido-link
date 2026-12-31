@@ -619,6 +619,7 @@ name = "dongle"
 version = "0.1.0"
 dependencies = [
  "bridge-core",
+ "bt-hci 0.10.1",
  "embassy-executor",
  "embassy-futures",
  "embassy-sync 0.9.0",

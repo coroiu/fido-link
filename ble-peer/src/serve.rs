@@ -82,6 +82,30 @@ struct Writer<'a> {
     dongle: &'a Peripheral,
     to_dongle: Characteristic,
     pacer: WritePacer,
+    clock: Clock,
+}
+
+/// Times printed from the first report of a burst.
+#[derive(Default)]
+struct Clock {
+    start: Option<Instant>,
+    last: Option<Instant>,
+}
+
+impl Clock {
+    /// Milliseconds into the burst; a second of quiet starts a new one.
+    fn tick(&mut self) -> u128 {
+        let now = Instant::now();
+        let quiet = self
+            .last
+            .is_none_or(|last| now - last > Duration::from_secs(1));
+        self.last = Some(now);
+        let start = match self.start {
+            Some(start) if !quiet => start,
+            _ => *self.start.insert(now),
+        };
+        (now - start).as_millis()
+    }
 }
 
 impl Writer<'_> {
@@ -90,12 +114,19 @@ impl Writer<'_> {
             .to_dongle
             .properties
             .contains(CharPropFlags::WRITE_WITHOUT_RESPONSE);
-        let kind = if self.pacer.confirm_next() || !unconfirmed {
-            WriteType::WithResponse
+        let (kind, name) = if self.pacer.confirm_next() || !unconfirmed {
+            (WriteType::WithResponse, "with")
         } else {
-            WriteType::WithoutResponse
+            (WriteType::WithoutResponse, "without")
         };
+        let started = Instant::now();
         timeout(STEP, self.dongle.write(&self.to_dongle, frame, kind)).await??;
+        println!(
+            "{:>6} ms: out, {} bytes {name} response, took {} ms",
+            self.clock.tick(),
+            frame.len(),
+            started.elapsed().as_millis()
+        );
         Ok(())
     }
 }
@@ -107,11 +138,17 @@ async fn session(dongle: &Peripheral, key: &mut FakeKey) -> Result<()> {
     let to_key = characteristic(dongle, wire::TO_KEY_UUID)?;
     let mut notifications = dongle.notifications().await?;
     timeout(STEP, dongle.subscribe(&to_key)).await??;
-    println!("connected");
+    println!(
+        "connected; write without response offered: {}",
+        to_dongle
+            .properties
+            .contains(CharPropFlags::WRITE_WITHOUT_RESPONSE)
+    );
     let mut writer = Writer {
         dongle,
         to_dongle,
         pacer: WritePacer::new(),
+        clock: Clock::default(),
     };
     let late = key.take_late();
     if !late.is_empty() {
@@ -132,11 +169,13 @@ async fn session(dongle: &Peripheral, key: &mut FakeKey) -> Result<()> {
             .min(LIVENESS);
         let replies = match timeout(wait, notifications.next()).await {
             Ok(Some(notification)) if notification.uuid == to_key.uuid => {
+                println!(
+                    "{:>6} ms: in, {} bytes",
+                    writer.clock.tick(),
+                    notification.value.len()
+                );
                 match key.on_message(&notification.value, now()) {
-                    Ok(Action::Send(replies)) => {
-                        println!("report in, {} out", replies.len());
-                        replies
-                    }
+                    Ok(Action::Send(replies)) => replies,
                     Ok(Action::Disconnect) => return Err("dropping the link".into()),
                     Err(e) => {
                         println!("bad frame: {e:?}");
