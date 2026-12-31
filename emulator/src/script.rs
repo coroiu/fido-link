@@ -190,6 +190,14 @@ impl Script {
                     return Err(format!("prompt is {got}, not {wanted}").into());
                 }
             }
+            ["expect", "codes", ..] => {
+                // The screen's font has capitals only.
+                let wanted = words[2..].join(" ").to_ascii_uppercase();
+                let got = self.sim.code_lines().join(" / ");
+                if !got.contains(&wanted) {
+                    return Err(format!("the codes are {got:?}, without {wanted:?}").into());
+                }
+            }
             ["expect", "activity", ..] => {
                 let wanted = words[2..].join(" ");
                 let got: Vec<String> = self
@@ -399,6 +407,10 @@ impl Script {
                 "yubikey-mute" => world.mute = switch(value)?,
                 "cbor-mute" => world.cbor_mute = switch(value)?,
                 "touch" => world.key_touched = switch(value)?,
+                "time" if value == "none" => world.unix_start = None,
+                "time" => world.unix_start = Some(value.parse()?),
+                "password" if value == "none" => world.card.set_password(None),
+                "password" => world.card.set_password(Some(value.as_bytes())),
                 "pin" if value == "none" => world.key.pin = None,
                 "pin" => world.key.pin = Some(sha(value.as_bytes())[..16].to_vec()),
                 "retries" => world.key.retries = value.parse()?,
@@ -987,6 +999,80 @@ mod tests {
              wait 1500; expect menu YUBIKEY; expect 5v off",
         );
         run(&mut script, "tap 111 450; expect menu MENU");
+    }
+
+    const OPEN_CODES: &str = "tap 111 240; tap 111 321; wait 1500; expect menu CODES";
+
+    #[test]
+    fn codes_are_listed_with_5v_off_again_and_run_out() {
+        let mut script = script();
+        run(&mut script, OPEN_CODES);
+        run(
+            &mut script,
+            "expect 5v off; expect codes GitHub|octocat|; expect codes Example|alice@example.com|; \
+             expect codes AWS|ops|TAP AND TOUCH; expect codes bank||HOTP: NOT SHOWN",
+        );
+        // 30 s codes are gone within 30 s, the 60 s one within 60. The tap on
+        // the HOTP row does nothing but keep the screen lit.
+        run(
+            &mut script,
+            "wait 15000; tap 111 345; expect menu CODES; wait 14000",
+        );
+        run(
+            &mut script,
+            "expect codes octocat|EXPIRED: TAP; expect codes alice@example.com|5295",
+        );
+        // A tap calculates that one again.
+        run(
+            &mut script,
+            "tap 111 93; wait 1500; expect menu CODES; expect 5v off",
+        );
+        run(&mut script, "expect codes GitHub|octocat|");
+        run(&mut script, "tap 111 450; expect menu MENU");
+    }
+
+    #[test]
+    fn a_touch_account_gives_its_code_after_a_touch() {
+        let mut script = script();
+        run(&mut script, OPEN_CODES);
+        run(
+            &mut script,
+            "tap 111 261; wait 1000; expect menu TOUCH; set touch on",
+        );
+        run(&mut script, "wait 1500; expect menu CODES; expect 5v off");
+        let lines = script.sim.code_lines().join(" / ");
+        assert!(
+            !lines.contains("TAP AND TOUCH") && lines.contains("AWS|OPS|"),
+            "{lines}"
+        );
+    }
+
+    #[test]
+    fn a_password_protected_applet_asks_for_it() {
+        let mut script = script();
+        run(
+            &mut script,
+            "set password 2468; tap 111 240; tap 111 321; wait 1500",
+        );
+        run(&mut script, "expect menu PASSWORD; expect 5v off");
+        enter(&mut script, "1111");
+        run(&mut script, "wait 1500; expect menu PASSWORD");
+        enter(&mut script, "2468");
+        run(
+            &mut script,
+            "wait 1500; expect menu CODES; expect codes GitHub|octocat|",
+        );
+    }
+
+    #[test]
+    fn without_the_time_there_are_no_codes() {
+        let mut script = script();
+        run(
+            &mut script,
+            "set time none; tap 111 240; tap 111 321; wait 1500",
+        );
+        run(&mut script, "expect menu RESULT; expect 5v off");
+        assert!(script.sim.code_lines().is_empty());
     }
 
     #[test]

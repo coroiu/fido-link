@@ -56,6 +56,8 @@ pub struct Info {
     /// One of the control loop's fixed texts.
     pub last_error: Option<&'static str>,
     pub version: &'static str,
+    /// The platform can read OATH codes: the root screen offers them.
+    pub codes: bool,
 }
 
 #[derive(Debug)]
@@ -239,6 +241,8 @@ pub struct Menu {
     /// The screen change that `tick` has seen, and until when it settles.
     seen: u32,
     quiet_until: Option<Duration>,
+    /// As of the last [`Menu::tick`].
+    now: Duration,
 }
 
 impl Menu {
@@ -254,6 +258,11 @@ impl Menu {
             Page::ConfirmDevMode => "DEV MODE",
             Page::ConfirmForget => "FORGET",
         })
+    }
+
+    /// The OATH accounts read from the YubiKey, one line each, for tests.
+    pub fn code_lines(&self) -> Vec<String> {
+        self.key.code_lines(self.now)
     }
 
     /// Closes the menu and forgets everything about the YubiKey, PINs included.
@@ -391,11 +400,12 @@ impl Menu {
                     self.pages.push(Page::Diagnostics);
                     None
                 }
-                _ => {
+                3 => {
                     let list = List::tall(LIST_TOP, LIST_HEIGHT, Vec::new());
                     self.pages.push(Page::Activity(list));
                     None
                 }
+                _ => self.go(Nav::Run(Intent::Codes, Job::Codes { password: None })),
             },
             (Some(Page::Device(list)), Gesture::Tap(at)) => match ITEMS.get(list.hit(at)?)? {
                 Item::ScreenOff => Some(Command::Set(info.settings.next_screen_off())),
@@ -418,6 +428,10 @@ impl Menu {
     /// Times a held confirmation, and how long a new screen ignores fingers.
     /// Call on every pass.
     pub fn tick(&mut self, now: Duration) -> Option<Command> {
+        self.now = now;
+        if let Some(Page::Key(page)) = self.pages.top_mut() {
+            self.key.tick(page, now);
+        }
         if self.pages.changes() != self.seen {
             self.seen = self.pages.changes();
             self.quiet_until = Some(now + SETTLE_TIME);
@@ -469,13 +483,14 @@ impl Menu {
             return;
         };
         self.cancel_contact();
-        let (stale, under, over) = self.key.finish(intent, outcome);
+        let (stale, under, over) = self.key.finish(intent, outcome, self.now);
         if stale {
             self.home();
             self.key = KeyData::default();
         }
         if let Some(Page::Key(page)) = self.pages.top_mut() {
             self.key.refresh(page);
+            self.key.tick(page, self.now);
         }
         for page in [under, over].into_iter().flatten() {
             self.pages.push(Page::Key(page));
@@ -510,12 +525,16 @@ impl Menu {
     }
 
     fn open(&mut self) {
-        let items = Vec::from([
+        let mut items = Vec::from([
             Row::new("DEVICE", ""),
             Row::new("YUBIKEY", ""),
             Row::new("DIAGNOSTICS", ""),
             Row::new("ACTIVITY", ""),
         ]);
+        // Last, so that the other rows keep their places.
+        if self.info.codes {
+            items.push(Row::new("CODES", ""));
+        }
         let list = List::new(LIST_TOP, LIST_HEIGHT, items);
         self.pages.push(Page::Root(list));
     }
@@ -561,8 +580,10 @@ impl Menu {
             Page::Root(list) => {
                 list.draw(frame, pressed);
                 if self.info.low_battery {
-                    centred(frame, "LOW BATTERY", 104, Ink::Bad, 1);
-                    centred(frame, "CHARGE SOON", 114, Ink::Text, 1);
+                    // Below the rows.
+                    let y = if self.info.codes { 120 } else { 104 };
+                    centred(frame, "LOW BATTERY", y, Ink::Bad, 1);
+                    centred(frame, "CHARGE SOON", y + 10, Ink::Text, 1);
                 }
             }
             Page::Device(list) => list.draw(frame, pressed),

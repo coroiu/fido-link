@@ -24,13 +24,16 @@ use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::*;
 use embedded_hal::delay::DelayNs;
 use embedded_hal::i2c::{ErrorKind, ErrorType, I2c, Operation};
+use fake_yubikey::oath::{Card, Credential};
 use fake_yubikey::{cred, Fake, Pipe};
 use key_unit_logic::activity::Event;
 use key_unit_logic::app::{self, App, Net, Platform, UsbEvent};
 use key_unit_logic::approval::Ask;
+use key_unit_logic::ccid::{BulkPipe, Ccid};
 use key_unit_logic::diagnostics::{self, Link};
 use key_unit_logic::input::{Button, Touch};
 use key_unit_logic::ltr553::{self, Ltr553};
+use key_unit_logic::oath::{self, WallClock};
 use key_unit_logic::relay::KeyRelay;
 use key_unit_logic::scene::Scene;
 use key_unit_logic::screen::{Line, Screen, PANEL_HEIGHT, PANEL_WIDTH};
@@ -152,6 +155,10 @@ pub struct World {
     pub mute: bool,
     /// What is on the YubiKey.
     pub key: Fake,
+    /// The YubiKey's smart card side, with the OATH accounts.
+    pub card: Card,
+    /// Unix time when the emulator started; `None`: the key unit has none.
+    pub unix_start: Option<u64>,
     /// It takes `INIT` but no CTAP2 request.
     pub cbor_mute: bool,
     /// The YubiKey has been touched; used up by the next job that waits.
@@ -241,6 +248,8 @@ impl Default for World {
             forgotten: false,
             mute: false,
             key: fake_key(),
+            card: fake_card(),
+            unix_start: Some(UNIX_START),
             cbor_mute: false,
             key_touched: false,
             boost_fault: false,
@@ -278,6 +287,47 @@ impl Default for World {
             park_hang: false,
             light_active: false,
         }
+    }
+}
+
+/// The default time: a multiple of 30 and 60 s, in 2027.
+pub const UNIX_START: u64 = 1_800_000_000;
+
+/// Accounts of every kind, with the seed of RFC 6238.
+fn fake_card() -> Card {
+    const SEED: &[u8] = b"12345678901234567890";
+    let mut held = Credential::totp("AWS:ops", SEED, 6);
+    held.touch = true;
+    Card::new(vec![
+        Credential::totp("GitHub:octocat", SEED, 6),
+        Credential::totp("60/Example:alice@example.com", SEED, 8),
+        held,
+        Credential::hotp("bank", SEED, 6),
+    ])
+}
+
+/// The fake card's bulk endpoints.
+struct CardPipe<'a>(&'a mut Card);
+
+impl BulkPipe for CardPipe<'_> {
+    type Error = ();
+
+    fn write(&mut self, message: &[u8]) -> Result<(), ()> {
+        self.0.bulk_out(message);
+        Ok(())
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
+        self.0.bulk_in(buf).ok_or(())
+    }
+}
+
+/// The time of day, as [`World::unix_start`] says.
+struct Wall(Option<u64>);
+
+impl WallClock for Wall {
+    fn unix_time(&mut self) -> Option<u64> {
+        self.0
     }
 }
 
@@ -640,6 +690,10 @@ impl Platform for Board {
         Ok(())
     }
 
+    fn has_codes(&self) -> bool {
+        true
+    }
+
     fn manage_start(&mut self, channel: u32, job: Job) -> Result<(), String> {
         self.job = Some(Running {
             job,
@@ -661,7 +715,14 @@ impl Platform for Board {
         if elapsed < JOB_TIME || (world.cbor_mute && elapsed < SILENCE) {
             return None;
         }
-        if matches!(running.job, Job::Reset) && !world.cbor_mute && !world.key_touched {
+        let needs_touch = match &running.job {
+            Job::Reset => !world.cbor_mute && !world.key_touched,
+            Job::Code { account, .. } => {
+                world.card.requires_touch(account.id()) && !world.key_touched
+            }
+            _ => false,
+        };
+        if needs_touch {
             if !running.asked_for_touch {
                 running.asked_for_touch = true;
                 return Some(Progress::Touch);
@@ -672,8 +733,17 @@ impl Platform for Board {
             self.job = None;
             return Some(Progress::Done(Outcome::Failed(Failure::NotTouched)));
         }
-        world.key_touched = false;
+        let touched = std::mem::take(&mut world.key_touched);
+        let now = self.clock.now();
         let Running { job, channel, .. } = self.job.take()?;
+        // Over the smart card interface, not CTAPHID.
+        if matches!(job, Job::Codes { .. } | Job::Code { .. }) {
+            world.card.touched = touched;
+            let mut wall = Wall(world.unix_start.map(|at| at + now.as_secs()));
+            let mut card = Ccid::new(CardPipe(&mut world.card));
+            let outcome = oath::run(job, &mut card, &mut wall, &mut self.random, &mut || {});
+            return Some(Progress::Done(outcome));
+        }
         let mut pipe = Pipe::new(std::mem::replace(&mut world.key, Fake::new()));
         pipe.cid = channel;
         pipe.silent = world.cbor_mute;
@@ -1176,6 +1246,10 @@ impl Sim {
     /// The activity log, newest first.
     pub fn activity(&self) -> impl Iterator<Item = &Event> {
         self.app.activity().entries().map(|entry| &entry.event)
+    }
+
+    pub fn code_lines(&self) -> Vec<String> {
+        self.app.code_lines()
     }
 
     pub fn menu_title(&self) -> Option<&'static str> {
