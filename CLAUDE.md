@@ -234,6 +234,7 @@ This project keeps durable knowledge in version-controlled markdown, separate fr
 
 ## Project-Specific Operational Notes
 
+- **This repo is public.** No personal details or secrets in files or commit messages. The beads board syncs to the private `coroiu/fido-link-private`; never push it, or old branches, to the public repo.
 - **Push authority (Andreas, 2026-12-30):** without asking, push bead branches and the beads board (`bd dolt push`), and push `main` after a reviewed merge. Force pushes and history rewrites still need approval.
 - **Never burn the `USB_PHY_SEL` eFuse.** USB host/TinyUSB switch the PHY in registers.
 - Flash encryption, NVS encryption and secure boot are irreversible: only on Andreas's say-so, spare boards first.
