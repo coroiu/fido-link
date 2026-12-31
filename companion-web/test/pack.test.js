@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import {
+  mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -24,6 +26,36 @@ test('a build with a secret set is refused, set but empty too', () => {
   checkBuild({}, root);
   for (const name of SECRETS) {
     assert.throws(() => checkBuild({ [name]: '' }, root), new RegExp(name));
+  }
+});
+
+test('a secret or a default feature in the crates is refused', () => {
+  const temp = mkdtempSync(join(tmpdir(), 'pack-test-'));
+  const write = (path, text) => {
+    mkdirSync(dirname(join(temp, path)), { recursive: true });
+    writeFileSync(join(temp, path), text);
+  };
+  const clean = () => {
+    for (const crate of ['dongle', 'key-unit']) {
+      write(`${crate}/.cargo/config.toml`, '[env]\nMCU = "esp32s3"\n');
+      write(`${crate}/Cargo.toml`, '[features]\ndev = []\n');
+    }
+  };
+  try {
+    clean();
+    checkBuild({}, temp);
+    for (const crate of ['dongle', 'key-unit']) {
+      for (const name of SECRETS) {
+        clean();
+        write(`${crate}/.cargo/config.toml`, `[env]\n${name} = "x"\n`);
+        assert.throws(() => checkBuild({}, temp), new RegExp(`${crate}.*${name}`));
+      }
+      clean();
+      write(`${crate}/Cargo.toml`, '[features]\ndefault = ["dev"]\ndev = []\n');
+      assert.throws(() => checkBuild({}, temp), /default features/);
+    }
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
   }
 });
 
