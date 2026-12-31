@@ -5,11 +5,11 @@
 //! and stays installed; it notices 5V going away as a disconnect.
 
 use core::ffi::c_void;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::time::Duration;
 
-use esp_idf_svc::hal::delay::{TickType, BLOCK};
+use esp_idf_svc::hal::delay::TickType;
 use esp_idf_svc::sys::{self, esp, EspError};
 use key_unit_logic::app::UsbEvent;
 use key_unit_logic::fido::Report;
@@ -27,6 +27,24 @@ const OUT_QUEUE: usize = 8;
 /// A [`Port`] gives up on a full queue after this long.
 const PORT_TRIES: u32 = 100;
 const PORT_WAIT: Duration = Duration::from_millis(5);
+/// The longest either task waits for events before it reports in again.
+const EVENT_WAIT_MS: u64 = 1000;
+
+/// Uptime in milliseconds, wrapping, when each task last made progress.
+static DAEMON_BEAT: AtomicU32 = AtomicU32::new(0);
+static CLIENT_BEAT: AtomicU32 = AtomicU32::new(0);
+
+fn millis(uptime: Duration) -> u32 {
+    uptime.as_millis() as u32
+}
+
+/// Stores the time if the task's wait for events ended as it should: one that
+/// only returns errors delivers nothing, and is as good as hung.
+fn beat(last: &AtomicU32, result: sys::esp_err_t) {
+    if result == sys::ESP_OK || result == sys::ESP_ERR_TIMEOUT {
+        last.store(millis(crate::uptime()), Ordering::Relaxed);
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 #[allow(dead_code)] // the fields are only read through `Debug`
@@ -120,6 +138,21 @@ impl UsbHost {
         self.running.is_some()
     }
 
+    /// When the less recent of the two tasks last made progress. `None` until
+    /// the host has started.
+    pub fn last_beat(&self) -> Option<Duration> {
+        if !self.is_started() {
+            return None;
+        }
+        // Read before the clock: a later one would seem to be 49 days old.
+        let daemon = DAEMON_BEAT.load(Ordering::Relaxed);
+        let client = CLIENT_BEAT.load(Ordering::Relaxed);
+        let now = crate::uptime();
+        let age = |beat| millis(now).wrapping_sub(beat);
+        let oldest = age(daemon).max(age(client));
+        Some(now.saturating_sub(Duration::from_millis(oldest.into())))
+    }
+
     /// `None` until the host has started.
     pub fn port(&self) -> Option<Port> {
         self.running.as_ref().map(|(client, out)| Port {
@@ -179,6 +212,9 @@ impl UsbHost {
             Ok(result) => {
                 let client = result?;
                 let out = self.out.take().ok_or(Error::Thread)?;
+                // Both count from here.
+                beat(&DAEMON_BEAT, sys::ESP_OK);
+                beat(&CLIENT_BEAT, sys::ESP_OK);
                 self.running = Some((client, out));
                 Ok(())
             }
@@ -202,9 +238,12 @@ fn daemon() {
         let mut flags = 0;
         // SAFETY: the library is installed and never uninstalled, and `flags`
         // outlives the call. This task exists only to wait here.
-        let result = esp!(unsafe { sys::usb_host_lib_handle_events(BLOCK, &mut flags) });
-        if let Err(e) = result {
-            warn!("usb_host_lib_handle_events: {e}");
+        let result = unsafe {
+            sys::usb_host_lib_handle_events(TickType::new_millis(EVENT_WAIT_MS).ticks(), &mut flags)
+        };
+        beat(&DAEMON_BEAT, result);
+        if result != sys::ESP_OK && result != sys::ESP_ERR_TIMEOUT {
+            warn!("usb_host_lib_handle_events: {result}");
             std::thread::sleep(Duration::from_millis(100));
         }
         DAEMON_STACK_WATCH.check();
@@ -271,11 +310,12 @@ fn client(
     loop {
         // While closing, look again soon.
         let closing = device.as_ref().is_some_and(|d| d.closing);
-        let wait = if closing { 20 } else { 1000 };
+        let wait = if closing { 20 } else { EVENT_WAIT_MS };
         // SAFETY: `handle` is a registered client used only by this task.
         let result = unsafe {
             sys::usb_host_client_handle_events(handle, TickType::new_millis(wait).ticks())
         };
+        beat(&CLIENT_BEAT, result);
         if result != sys::ESP_OK && result != sys::ESP_ERR_TIMEOUT {
             warn!("usb_host_client_handle_events: {result}");
             std::thread::sleep(Duration::from_millis(100));

@@ -15,7 +15,9 @@ that looks off is not proof. The firmware checks
 the port before switching 5V on, but it cannot detect a cable plugged in while
 5V is already on. The PMU watchdog is disabled, so 5V stays on through an
 ESP32 reset into download mode. A hang of the main task reboots the board (ESP
-task watchdog, 10 s), and boot switches 5V off.
+task watchdog, 10 s), and boot switches 5V off. If the USB host's daemon or
+client task makes no progress for 15 s, the control loop switches 5V off and
+restarts.
 
 ## Build and flash
 
@@ -263,9 +265,11 @@ board awake until 5V is switched on again or the board is reset.
 - The YubiKey menu job runs on its own thread, not watched by the watchdog; the
   control loop gives up on it after 60 s. Its stack use is unmeasured (32 KB;
   see the checklist).
-- The task watchdog only watches the main task. A hang of the USB client or
-  daemon task does not reboot, so removing the device may then go unnoticed and
-  5V stays on. Press a button to switch it off.
+- A USB host that keeps running but misses a removal is not noticed: the tasks
+  still report, and 5V stays on until a button is pressed.
+- If shutting Bluetooth down for sleep fails, the board sleeps all the same. Kept
+  awake instead, it restarts (5V off first, after any YubiKey menu job or
+  pairing) to get the link back.
 
 ## Bring-up checklist
 
@@ -453,6 +457,9 @@ awake and asleep: a tap wakes it only while awake.
     shuts down (no restart by the watchdog, and it does not take 60 s), and the
     link and touch come back each time. Press GPIO16 just as it goes to sleep.
 49. Brightness automatic after waking: the light sensor works again.
+50. Plug and unplug, a long sign-in, a YubiKey menu job, an update: never
+    `USB stuck: restarting`. A real hang cannot be provoked: use a debug build
+    that parks each USB task in turn (5V goes off, then a restart, after 15 s).
 
 ## Screens without a board
 

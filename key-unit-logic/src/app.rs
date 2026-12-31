@@ -24,6 +24,7 @@ use crate::demo::{self, Action, Demo, Supply};
 use crate::devmode::{self, LongPress, Trial, Verdict};
 use crate::diagnostics::Link;
 use crate::fido::{Expired, InitProbe, Outcome, Report};
+use crate::health;
 use crate::input::{Button, Touch};
 use crate::menu::{Command, Info, Menu};
 use crate::pairing;
@@ -143,6 +144,9 @@ pub trait Platform {
     fn usb_started(&self) -> bool;
     /// Starts the USB host. Only called once the port is known to be unpowered.
     fn usb_start(&mut self) -> Result<(), Self::UsbError>;
+    /// When the less recent of the USB host's two tasks last made progress, on
+    /// the clock of [`Platform::now`]. `None` until the host has started.
+    fn usb_beat(&self) -> Option<Duration>;
     /// The next pending event, without blocking.
     fn usb_poll(&mut self) -> Option<UsbEvent<Self::UsbError>>;
     /// Queues one OUT report for the FIDO interface, without blocking.
@@ -220,6 +224,9 @@ pub trait Platform {
     fn link_park(&mut self, park: bool);
     /// Whether that shutting down is complete.
     fn link_parked(&mut self) -> bool;
+    /// The link is wanted and cannot come back without a restart, as shutting
+    /// it down failed ([`health::Radio`]).
+    fn link_stuck(&self) -> bool;
     /// Shuts the panel down and puts the board into deep sleep until one of the
     /// `wake` buttons is pressed, which boots it afresh. It may return first:
     /// the control loop does nothing more.
@@ -725,6 +732,7 @@ impl App {
         }
 
         self.handle_usb(board, pmu, screen);
+        self.check_health(board);
         if let Some(flow) = self.pairing.as_mut() {
             if flow.expired(board.now()) {
                 self.power_off(pmu, screen, PAIRING_OVER, board.now());
@@ -943,6 +951,26 @@ impl App {
         self.demo
             .until_next_tick(board.now())
             .map_or(POLL, |left| left.clamp(MIN_SLEEP, POLL))
+    }
+
+    /// Has the board restart for a task that will not recover by itself.
+    fn check_health<B: Platform>(&mut self, board: &mut B) {
+        if self.reboot.is_some() {
+            return;
+        }
+        let now = board.now();
+        if board
+            .usb_beat()
+            .is_some_and(|beat| health::usb_stalled(beat, now))
+        {
+            self.fail("USB STUCK", now);
+            self.reboot = Some("USB stuck: restarting");
+        } else if board.link_stuck() && self.run.is_none() && self.pairing.is_none() {
+            // Not urgent: a YubiKey job or a pairing, which do without the
+            // link, finish first.
+            self.fail("BLUETOOTH STUCK", now);
+            self.reboot = Some("Bluetooth stuck: restarting");
+        }
     }
 
     /// Parks the link and sleeps once the screen has been dark for long enough,

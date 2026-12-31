@@ -26,6 +26,7 @@ use key_unit_logic::activity::Event;
 use key_unit_logic::approval::{Ask, KEEPALIVE_PERIOD};
 use key_unit_logic::diagnostics::Link;
 use key_unit_logic::fido::Report;
+use key_unit_logic::health::{Radio, Turn};
 use key_unit_logic::relay::{KeyRelay, QUEUE};
 use log::{info, warn};
 
@@ -63,6 +64,9 @@ static PAUSED: AtomicBool = AtomicBool::new(false);
 static PARK: AtomicBool = AtomicBool::new(false);
 /// They have. Only written by the link task.
 static PARKED: AtomicBool = AtomicBool::new(false);
+/// The link is wanted and NimBLE cannot be started again. Only written by the
+/// link task, and only cleared by a restart.
+static STUCK: AtomicBool = AtomicBool::new(false);
 /// The link task was started.
 static RUNNING: AtomicBool = AtomicBool::new(false);
 /// The tunnel is up.
@@ -124,6 +128,12 @@ pub fn park(park: bool) {
 pub fn parked() -> bool {
     !RUNNING.load(Ordering::Acquire)
         || (PARK.load(Ordering::Acquire) && PARKED.load(Ordering::Acquire))
+}
+
+/// Whether only a restart of the board can bring the link back: see
+/// [`Radio`]. For the control loop.
+pub fn stuck() -> bool {
+    STUCK.load(Ordering::Acquire)
 }
 
 /// Drops the link and keeps it down, or lets it come back. For the control
@@ -299,29 +309,43 @@ fn run(queue: Receiver<Message>) {
     block_on(async {
         let device = BLEDevice::take();
         set_mtu(device);
-        let mut stack_up = true;
+        let mut radio = Radio::default();
         // The last client, kept until the next one is done with: NimBLE's task
         // may still be returning from its disconnect callback.
         let mut retired = None;
         loop {
-            if PARK.load(Ordering::Acquire) {
-                if stack_up {
+            match radio.turn(PARK.load(Ordering::Acquire)) {
+                Turn::Run => {}
+                Turn::ShutDown => {
                     // It must go before NimBLE does.
                     drop(retired.take());
-                    if let Err(e) = BLEDevice::deinit() {
+                    let result = BLEDevice::deinit();
+                    radio.shut_down(result.is_ok());
+                    if let Err(e) = result {
                         warn!("BLE deinit: {e}");
+                        *fault() = Some("SHUTDOWN FAILED");
                     }
-                    stack_up = false;
                     PARKED.store(true, Ordering::Release);
+                    continue;
                 }
-                std::thread::sleep(PARK_POLL);
-                continue;
-            }
-            if !stack_up {
-                PARKED.store(false, Ordering::Release);
-                BLEDevice::init();
-                set_mtu(device);
-                stack_up = true;
+                Turn::Wait => {
+                    std::thread::sleep(PARK_POLL);
+                    continue;
+                }
+                Turn::Start => {
+                    PARKED.store(false, Ordering::Release);
+                    BLEDevice::init();
+                    set_mtu(device);
+                    radio.started();
+                }
+                // `init` would do nothing: the library still holds the stack
+                // to be up. The control loop restarts the board.
+                Turn::Stuck => {
+                    PARKED.store(false, Ordering::Release);
+                    STUCK.store(true, Ordering::Release);
+                    std::thread::sleep(PARK_POLL);
+                    continue;
+                }
             }
             if PAUSED.load(Ordering::Acquire) || !Session::wanted() {
                 std::thread::sleep(RETRY);

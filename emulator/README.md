@@ -61,13 +61,14 @@ END
 | Command | Effect |
 |---|---|
 | `wait MS` | let time pass |
+| `stall MS` | let time pass with the control loop held up |
 | `tap X Y` | touch and release, in panel pixels, then 0.3 s for a new screen to settle |
 | `drag X1 Y1 X2 Y2 [MS]` | swipe, 200 ms unless given |
 | `down X Y`, `move X Y`, `up [X Y]` | a touch step by step |
 | `press power\|demo\|boot [MS]` | press a button (`gpio12`, `gpio16`, `gpio0`) |
 | `update` | an update has been installed over WiFi |
 | `hold B`, `release B` | keep a button down |
-| `set cable\|yubikey\|yubikey-mute\|boost-fault\|adc-fault\|i2c-dead\|stuck-on\|net-stuck on\|off` | fake states |
+| `set cable\|yubikey\|yubikey-mute\|boost-fault\|adc-fault\|i2c-dead\|stuck-on\|net-stuck\|usb-stuck\|deinit-fault on\|off` | fake states |
 | `expect sleep awake\|parking\|asleep` | deep sleep: 2 min after the screen goes dark |
 | `set park-hang on\|off` | the link never finishes shutting down before sleep |
 | `expect adc on\|off`, `expect light active\|standby` | the PMU's ADC, the light sensor |
