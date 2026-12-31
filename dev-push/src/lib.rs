@@ -29,6 +29,8 @@ pub enum Error {
     NotABoard,
     Refused(Reply),
     BadImage(u64),
+    /// The image does not hold the public key of the signing key.
+    OtherKey,
     RolledBack,
     NotConfirmed,
 }
@@ -53,6 +55,10 @@ impl fmt::Display for Error {
             }
             Error::Refused(reply) => write!(f, "refused: {reply:?}"),
             Error::BadImage(len) => write!(f, "image is {len} bytes, must be 1 to {SLOT_SIZE}"),
+            Error::OtherKey => f.write_str(
+                "not sent: the image was not built with this key's public key (`./dev.sh push` \
+                 builds one that is)",
+            ),
             Error::RolledBack => {
                 f.write_str("the new image did not come up: the previous one is running")
             }
@@ -97,6 +103,16 @@ pub fn load_key(path: &Path) -> Result<SigningKey, Error> {
 
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Whether `image` was built to take updates signed with `key`. The firmware
+/// holds the public key as the hex text it was built with. An image with
+/// another key would be kept by the board and then refuse our updates.
+pub fn carries_key(image: &[u8], key: &SigningKey) -> bool {
+    let public = hex(key.verifying_key().as_bytes());
+    image
+        .windows(public.len())
+        .any(|window| window == public.as_bytes())
 }
 
 /// Connects and reads what the board says about itself.
@@ -207,6 +223,18 @@ mod tests {
             outcome(&before, &hello(0, false, 3)),
             Some(Err(Error::RolledBack))
         ));
+    }
+
+    #[test]
+    fn finds_the_public_key_in_an_image() {
+        let key = SigningKey::from_bytes(&[1; KEY_LEN]);
+        let public = hex(key.verifying_key().as_bytes());
+        let image = [b"\xe9 before ", public.as_bytes(), b"\0 after"].concat();
+        assert!(carries_key(&image, &key));
+        assert!(carries_key(public.as_bytes(), &key));
+        assert!(!carries_key(&image, &SigningKey::from_bytes(&[2; KEY_LEN])));
+        assert!(!carries_key(&public.as_bytes()[1..], &key));
+        assert!(!carries_key(b"", &key));
     }
 
     #[test]
