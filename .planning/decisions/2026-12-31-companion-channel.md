@@ -1,6 +1,6 @@
 # Companion channel: settings from a browser, through the dongle
 
-Status: Accepted (Andreas, 2026-12-31; proposed by Ada). Slice 1 is built. Bead fido-link-81j.18.
+Status: Accepted (2026-12-31; proposed by Ada). Slices 1 to 4 and 6 are built and the site is deployed; slice 5, the hardware check (81j.32), has not run. Bead fido-link-81j.18.
 
 Andreas's decisions:
 
@@ -117,7 +117,7 @@ The vendor interface is open to a native program later, without firmware changes
 
 ## Consequences
 
-- The repo is private but the Pages site is public, including the release firmware binaries the flasher serves.
+- The repo and the Pages site are public, including the release firmware binaries the flasher serves.
 - Whoever can push to the repo controls what the page does and what it flashes.
 - WebHID and Web Serial permissions are per origin, and a `github.io` origin is shared by all of that account's project sites: any of them can use a device the user granted to this one. A custom domain would isolate it.
 - A board flashed from the page has no update key, so it takes no firmware updates over WiFi.
@@ -131,11 +131,11 @@ The vendor interface is open to a native program later, without firmware changes
 | # | Slice | Bead (fido-link-) | Needs | Hardware |
 |---|---|---|---|---|
 | 1 | `bridge-core`: `Frame::Companion`, message codec, the dongle's rule (one request, `NoKeyUnit`), test vectors, fuzzing. Both firmwares still build and ignore the frame. **Built** | 81j.27 | - | No |
-| 2 | `key-unit-logic` and `emulator`: tiers, question, limits, not counted as use. Script steps for each tier | 81j.28 | 1 | No |
-| 3 | `companion-web`: settings page against a mock device, vectors tested in CI | 81j.29 | 1 | No |
-| 4 | Firmware wiring: vendor HID interface and queue on the dongle; frames, NVS WiFi on the key unit | 81j.30 | 1, 2 | Build only |
+| 2 | `key-unit-logic` and `emulator`: tiers, question, limits, not counted as use. Script steps for each tier. **Built** | 81j.28 | 1 | No |
+| 3 | `companion-web`: settings page against a mock device, vectors tested in CI. **Built** | 81j.29 | 1 | No |
+| 4 | Firmware wiring: vendor HID interface and queue on the dongle; frames, NVS WiFi on the key unit. **Built** | 81j.30 | 1, 2 | Build only |
 | 5 | Check on hardware: FIDO still works beside the new interface on macOS and Windows, then each tier end to end | 81j.32 | 3, 4, fido-link-931.4, fido-link-931.5 | Dongle and key unit |
-| 6 | Flasher page, a script that packs the images with a manifest, and the GitHub Pages deploy | 81j.31 | 3 | Spare boards |
+| 6 | Flasher page, a script that packs the images with a manifest, and the GitHub Pages deploy. **Built** | 81j.31 | 3 | Spare boards |
 
 2 and 3 can run in parallel. 1, 2 and 4 are Ruby's. 3 and 6 are JavaScript, which no supervisor covers yet.
 

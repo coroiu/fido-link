@@ -509,6 +509,68 @@ awake and asleep: a tap wakes it only while awake.
     `USB stuck: restarting`. A real hang cannot be provoked: use a debug build
     that parks each USB task in turn (5V goes off, then a restart, after 15 s).
 
+### J. Companion page
+
+After parts D and E (the dongle flashed and paired, the spare YubiKey, approval
+working). Developer mode off except where said. Use a made-up WiFi password, or
+that of a network set up for this test. The page is
+https://coroiu.github.io/fido-link/, or `npm run serve` in `../companion-web`
+and http://127.0.0.1:8000, in Chrome or Edge. Record the results on
+fido-link-81j.32.
+
+**FIDO beside the second interface**
+
+51. With the release dongle, register and sign in at webauthn.io with the page
+    closed, then again with the page open and connected. Both work, on macOS and
+    on Windows. (`ble-peer check` expects the fake key and does not apply.)
+52. Repeat once with the development dongle build (4 interfaces, its limit):
+    the FIDO device, the page and the console all appear and work. Flash the
+    release build and pair again afterwards.
+
+**Free tier**
+
+53. `Connect`: firmware, battery and signal are shown, and brightness, screen
+    timeout, approval, range lock and WiFi match the menu.
+54. Change brightness and screen timeout on the page: the menu shows the new
+    values. Wait 5 s or more, press RESET: both are kept.
+55. Leave the page open and polling: the screen still goes dark, 5V still goes
+    off after 2 minutes idle and the board still sleeps. Asleep, the page says it
+    cannot reach the key unit.
+
+**Confirm tier**
+
+56. Turn approval off in the menu, then `Turn on` on the page: the key unit asks
+    `COMPUTER ASKS CHANGE?`. A tap does nothing; a 3 s hold confirms and the page
+    says `Saved.` Repeat with range lock. Try once with 5V on and once with it
+    off: touch works both times and 5V is left as it was.
+57. Approval off in the menu again. Ask and tap `DENY`; wait 30 s, ask again and
+    give no answer for 30 s. Each time the page says so and nothing changes, and
+    for 30 s afterwards no new question is asked.
+58. With a question up, sign in at webauthn.io: the sign-in question replaces it
+    and the page says `Interrupted`. With a question up, unplug the dongle: the
+    question goes away and nothing changes.
+
+**Never tier**
+
+59. The page offers no way to turn approval or range lock off, to switch
+    developer mode or to forget the dongle; the menu does. That crafted requests
+    are refused is covered by host tests only.
+
+**WiFi**
+
+60. Save a network with a password: the question shows the exact name and `WITH
+    PASSWORD`, never the password. After the hold the page says `Set`. Turn
+    developer mode on: the board joins that network, not the built-in one
+    (`./dev.sh logs` from a machine on it).
+61. Developer mode off. Save an open network (empty password): the question says
+    `NO PASSWORD`, and developer mode joins it.
+62. `Clear`: the question says `FORGET THE WIFI NETWORK`. After the hold the page
+    says `Not set`, and developer mode uses the built-in network again. With an
+    image from the flasher, which has none, it shows `Dev mode failed: no WiFi
+    network set`.
+63. Save a network, then forget the dongle (menu, Device) and pair again: the
+    page says `Not set`, and developer mode no longer joins the saved network.
+
 ## Screens without a board
 
 From `../key-unit-logic`, `cargo run --example render` writes each screen and an
