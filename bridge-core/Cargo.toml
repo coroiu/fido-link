@@ -8,9 +8,21 @@ publish = false
 # no ESP dependencies and no allocator. No dependency may pull in its own
 # randomness (`getrandom`): `link::Entropy` is injected by the caller.
 [dependencies]
+aes = { version = "0.8", default-features = false, features = ["zeroize"] }
+cbc = { version = "0.1", default-features = false, features = ["block-padding", "zeroize"] }
+hkdf = { version = "0.12", default-features = false }
+hmac = { version = "0.12", default-features = false }
+minicbor = { version = "2", default-features = false }
+p256 = { version = "0.13", default-features = false, features = ["ecdh"] }
+sha2 = { version = "0.10", default-features = false }
 noise-protocol = { version = "0.2.1", default-features = false }
 noise-rust-crypto = { version = "0.6.2", default-features = false, features = ["use-chacha20poly1305", "use-sha2"] }
 x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"] }
 zeroize = { version = "1", default-features = false }
+
+# For the fake authenticator: `encrypt_padded_vec_mut` and a `Vec` encoder.
+[dev-dependencies]
+cbc = { version = "0.1", features = ["alloc"] }
+minicbor = { version = "2", features = ["alloc"] }
 
 [workspace]
