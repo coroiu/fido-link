@@ -3,8 +3,10 @@ target = "xtensa-esp32s3-espidf"
 
 [target.xtensa-esp32s3-espidf]
 linker = "ldproxy"
-# Needs download mode (BOOT + RESET) once USB host has been started.
-runner = "espflash flash"
+# Needs download mode (BOOT + RESET) once USB host has been started. Flashes
+# our bootloader (for rollback) and partition table, and erases `otadata` so
+# that the image just written is the one that boots. Release builds only.
+runner = "espflash flash --flash-size 16mb --partition-table partitions.csv --bootloader target/xtensa-esp32s3-espidf/release/bootloader.bin --erase-parts otadata"
 rustflags = ["--cfg", "espidf_time64"]
 
 [unstable]
@@ -12,6 +14,9 @@ build-std = ["std", "panic_abort"]
 
 [env]
 MCU = "esp32s3"
+# Copies partitions.csv into the ESP-IDF project.
+ESP_IDF_GLOB_KEY_UNIT_BASE = { value = ".", relative = true }
+ESP_IDF_GLOB_KEY_UNIT_PARTITIONS = "/partitions.csv"
 ESP_IDF_VERSION = "v5.5.5"
 # Use the ESP-IDF already in ~/.espressif.
 ESP_IDF_TOOLS_INSTALL_DIR = "global"

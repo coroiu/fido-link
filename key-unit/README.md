@@ -22,20 +22,62 @@ Needs the `esp` Rust toolchain, `ldproxy`, `espflash` and ESP-IDF v5.5.5 in
 
 ```sh
 . ~/export-esp.sh
-WIFI_SSID='...' WIFI_PASS='...' cargo build --release
-cargo run --release            # flashes; only when you mean to
+cargo build --release          # no WiFi: developer mode cannot start
+./dev.sh build                 # with WiFi and the update key
+./dev.sh flash                 # USB; only when you mean to
 ```
 
-Without `WIFI_SSID` the build works and WiFi logging is off. The credentials
-end up in the binary: do not commit them or share the image. `LOG_ADDR`
-(`host:port`) replaces the default broadcast to port 5555. Listen on the PC
-with `nc -ul 5555`.
+Flashing writes our bootloader and `partitions.csv` (two 6 MB OTA slots) and
+erases `otadata`; settings in NVS survive. Plain `espflash flash` would use a
+bootloader without rollback and another partition table: do not use it.
 
 Flashing after 5V has been used once: unplug the YubiKey, wait for `5V off`,
 hold BOOT, press RESET, release BOOT, then connect the cable and flash.
 
+## WiFi developer mode
+
+Off by default: no WiFi and no listener. Hold BOOT for 3 s to toggle it; the
+setting is stored and the board restarts (switching 5V off first). While on, the
+log is sent over UDP and signed firmware updates are accepted on TCP port 3232,
+with nothing to approve on the board.
+
+Once, on the dev machine:
+
+```sh
+mkdir -p ~/.config/fido-link
+printf "WIFI_SSID='...'\nWIFI_PASS='...'\n" > ~/.config/fido-link/dev.env
+(cd ../dev-push && cargo run --release -- keygen)   # ~/.config/fido-link/dev-update.key
+```
+
+Then flash over USB with `./dev.sh flash`, hold BOOT, and from then on:
+
+```sh
+./dev.sh logs                  # prints the sender's address with each line
+./dev.sh push <address>        # build, send, wait until confirmed or rolled back
+./dev.sh status <address>
+```
+
+`LOG_ADDR` (`host:port`) replaces the log broadcast to port 5555.
+
+A pushed image is on trial. It is kept once, for 10 s, it has been on WiFi,
+listening for updates, with the PMU working. If that has not happened 120 s
+after boot, or the board resets first (crash, hang, button, power), the previous
+image comes back. No update is accepted and the mode cannot be toggled during
+the trial. A network thread silent for 120 s reboots the board.
+
+Limits:
+
+- The board holds only the public key, but the image holds the WiFi password:
+  do not share it. It is sent unencrypted inside your WiFi, and the client does
+  not check which board it talks to.
+- Anyone on the network can read the logs and hold the update port for a while.
+- A pushed image built with another key, or without WiFi, is rolled back. One
+  flashed over USB like that is kept and takes no updates.
+- A change to the bootloader or partition table needs a USB flash.
+
 ## Behaviour
 
+- Hold BOOT (GPIO0) for 3 s: toggle developer mode.
 - Button GPIO12: switch 5V on. GPIO12 or GPIO16 switches it off.
 - Button GPIO16 while 5V is off: demo of the screen design (there is no radio
   or pairing yet, so nothing shown is real). Each press steps through
@@ -69,7 +111,9 @@ Battery connected. Note what you see at each step.
    Measure that VBUS stays at the computer's voltage.
 3. Unplug USB (board stays on by battery), nothing in the port. Press the
    button: `5V on`. Measure about 5 V on VBUS. After 30 s: `5V off`, 0 V.
-4. With WiFi built in: screen says `WiFi up`, and `nc -ul 5555` shows lines.
+4. Screen says `Dev mode off`, and the board is not on the network. Hold BOOT:
+   it restarts and shows `Dev mode ON` with an address; `./dev.sh logs` shows
+   lines. Hold BOOT again: off. Press RESET: still off. Turn it on again.
 5. Connect the YubiKey (with a C-to-A adapter if needed), press the button.
    Expect `1050:xxxx`, a product name and a HID interface (class 03) with IN
    and OUT endpoints of 64 bytes.
@@ -81,6 +125,15 @@ Battery connected. Note what you see at each step.
     upright with the laptop at the top, not mirrored or clipped, and the colours
     match `all.png` (below). The animation is smooth and buttons still react.
     The eleventh press brings back the status screen, upright and complete.
+
+11. Developer mode, with the YubiKey connected and 5V on: `./dev.sh push
+    <address>`. 5V goes off before the restart, and the command ends with
+    `confirmed`. Push again: it moves back to the other slot.
+12. Rollback: build with a wrong `WIFI_PASS` (edit a copy of `dev.env`, set
+    `FIDO_LINK_DEV_ENV`) and push. After about 2 minutes the command reports that
+    the previous image is running.
+13. Push again and press RESET during the first seconds of the new image: the
+    previous one comes back.
 
 ## Screens without a board
 

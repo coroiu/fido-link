@@ -1,24 +1,29 @@
 //! Key unit, milestone 1: supply 5V from the battery, start the USB host and
 //! show what enumerates. A second button shows a demo of the screen design.
+//! Holding BOOT toggles WiFi developer mode.
 
+mod dev_net;
 mod display;
+mod ota;
 mod pmu_bus;
 mod usb_host;
 mod wifi_log;
 
 use std::error::Error;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::hal::delay::FreeRtos;
 use esp_idf_svc::hal::gpio::{AnyIOPin, Input, PinDriver, Pull};
 use esp_idf_svc::hal::i2c::{I2cConfig, I2cDriver};
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::hal::task::watchdog::{TWDTConfig, TWDTDriver, WatchdogSubscription};
 use esp_idf_svc::hal::units::Hertz;
-use esp_idf_svc::nvs::EspDefaultNvsPartition;
+use esp_idf_svc::nvs::{EspDefaultNvs, EspDefaultNvsPartition};
+use esp_idf_svc::sys::EspError;
 use key_unit_logic::demo::{self, Action, Demo, Supply};
+use key_unit_logic::devmode::{self, LongPress, Trial, Verdict};
 use key_unit_logic::session::{self, Event, OffReason, State};
 use key_unit_logic::sy6970::{self, Sy6970};
 use log::{error, info, warn};
@@ -48,13 +53,81 @@ const WATCHDOG_TIMEOUT: Duration = Duration::from_secs(10);
 const PMU_RETRY_PERIOD: Duration = Duration::from_secs(1);
 const MAY_BE_ON: &str = "5V MAY BE ON: do not plug in USB";
 const OFF_PROMPT: &str = "5V off. Press GPIO12 for 5V";
+const DEV_OFF: &str = "Dev mode off. Hold BOOT 3 s";
+const SETTINGS: &str = "devmode";
+const SETTING: &str = "on";
+/// A hung image on trial is reset after the control loop's own deadline.
+const TRIAL_BACKSTOP: Duration = Duration::from_secs(60);
+
+/// The running image needs no more confirming.
+static CONFIRMED: AtomicBool = AtomicBool::new(false);
+
+pub fn confirmed() -> bool {
+    CONFIRMED.load(Ordering::Relaxed)
+}
+
+/// Time since boot.
+pub fn uptime() -> Duration {
+    // SAFETY: no preconditions; the timer runs from startup.
+    let micros = unsafe { esp_idf_svc::sys::esp_timer_get_time() };
+    Duration::from_micros(micros.max(0) as u64)
+}
+
+/// Developer mode as the control loop sees it.
+struct Dev {
+    settings: Option<EspDefaultNvs>,
+    on: bool,
+    /// The network thread is running.
+    net: bool,
+    trial: Trial,
+    press: LongPress,
+}
+
+impl Dev {
+    /// Stores the other setting; it takes effect at the reboot.
+    fn toggle(&mut self) -> Result<(), EspError> {
+        let Some(settings) = &self.settings else {
+            return Err(EspError::from_infallible::<
+                { esp_idf_svc::sys::ESP_ERR_INVALID_STATE },
+            >());
+        };
+        settings.set_u8(SETTING, devmode::stored(!self.on))?;
+        self.on = !self.on;
+        Ok(())
+    }
+}
+
+/// Resets an image on trial that hangs where no watchdog looks. The reset
+/// brings back the previous image, and boot switches 5V off.
+fn start_trial_backstop() {
+    let spawned = std::thread::Builder::new().stack_size(3072).spawn(|| {
+        std::thread::sleep(devmode::TRIAL_DEADLINE + TRIAL_BACKSTOP);
+        if !confirmed() {
+            esp_idf_svc::hal::reset::restart();
+        }
+    });
+    if spawned.is_err() {
+        esp_idf_svc::hal::reset::restart();
+    }
+}
 
 fn main() {
     esp_idf_svc::sys::link_patches();
     wifi_log::init_logger();
 
+    let running = ota::running().unwrap_or_else(|e| {
+        warn!("OTA state unknown: {e}");
+        ota::Running {
+            slot: 0,
+            trial: false,
+        }
+    });
+    if running.trial {
+        start_trial_backstop();
+    }
+
     // Errors before the display is up only reach the log.
-    if let Err(e) = run() {
+    if let Err(e) = run(running) {
         error!("fatal: {e}");
     }
     // Start over: boot is where 5V gets switched off.
@@ -62,7 +135,7 @@ fn main() {
     esp_idf_svc::hal::reset::restart();
 }
 
-fn run() -> Result<(), Box<dyn Error>> {
+fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
     let peripherals = Peripherals::take()?;
     let pins = peripherals.pins;
 
@@ -111,16 +184,44 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     watchdog.feed()?;
 
-    // WiFi only carries logs, so its failure is not fatal.
-    let wifi = EspSystemEventLoop::take()
-        .and_then(|events| Ok((events, EspDefaultNvsPartition::take()?)))
-        .map_err(wifi_log::WifiError::from)
-        .and_then(|(events, nvs)| wifi_log::start(peripherals.modem, events, nvs));
-    match wifi {
-        Ok(()) => screen.set(Line::Wifi, "WiFi: not connected"),
-        Err(e) => {
-            warn!("WiFi logging not started: {e}");
-            screen.set(Line::Wifi, &format!("WiFi log failed: {e}"));
+    // Developer mode carries only logs and updates, so its failure is not
+    // fatal. A new image that cannot start it is rolled back.
+    let nvs = EspDefaultNvsPartition::take()
+        .map_err(|e| warn!("NVS: {e}"))
+        .ok();
+    let settings = nvs.clone().and_then(|nvs| {
+        EspDefaultNvs::new(nvs, SETTINGS, true)
+            .map_err(|e| warn!("settings: {e}"))
+            .ok()
+    });
+    let on = devmode::is_on(settings.as_ref().and_then(|s| {
+        s.get_u8(SETTING)
+            .map_err(|e| warn!("settings: {e}"))
+            .ok()
+            .flatten()
+    }));
+    let mut dev = Dev {
+        settings,
+        on,
+        net: false,
+        trial: Trial::new(running.trial),
+        press: LongPress::default(),
+    };
+    match nvs.filter(|_| on) {
+        Some(nvs) => match dev_net::start(peripherals.modem, nvs, running) {
+            Ok(()) => {
+                dev.net = true;
+                screen.set(Line::Wifi, &dev_net::status());
+            }
+            Err(e) => {
+                wifi_log::discard();
+                warn!("developer mode not started: {e}");
+                screen.set(Line::Wifi, &format!("Dev mode failed: {e}"));
+            }
+        },
+        None => {
+            wifi_log::discard();
+            screen.set(Line::Wifi, DEV_OFF);
         }
     }
 
@@ -131,15 +232,20 @@ fn run() -> Result<(), Box<dyn Error>> {
         PinDriver::input(AnyIOPin::from(pins.gpio16), Pull::Up)?,
     ];
 
+    // BOOT only selects download mode while the chip is being reset.
+    let boot = PinDriver::input(AnyIOPin::from(pins.gpio0), Pull::Up)?;
+
     watchdog.feed()?;
 
-    control_loop(pmu, &mut screen, &buttons, &mut watchdog)
+    control_loop(pmu, &mut screen, &buttons, &boot, dev, &mut watchdog)
 }
 
 fn control_loop(
     pmu: &mut Pmu,
     screen: &mut Screen,
     buttons: &[PinDriver<'_, Input>; 2],
+    boot: &PinDriver<'_, Input>,
+    mut dev: Dev,
     watchdog: &mut WatchdogSubscription<'_>,
 ) -> Result<(), Box<dyn Error>> {
     let (usb_tx, usb_rx) = mpsc::sync_channel(16);
@@ -151,6 +257,8 @@ fn control_loop(
     let mut next_health = Duration::ZERO;
     let mut next_retry = Duration::ZERO;
     let mut warned = false;
+    // Why a reboot is due. It happens once 5V is confirmed off.
+    let mut reboot: Option<&str> = None;
 
     if !pmu.maybe_on() {
         screen.set(Line::Power, OFF_PROMPT);
@@ -162,8 +270,33 @@ fn control_loop(
         let pressed = [buttons[0].is_low(), buttons[1].is_low()];
         let clicked = [0, 1].map(|i| pressed[i] && !was_pressed[i]);
         was_pressed = pressed;
-        // No switching on while the last switch-off is unconfirmed.
-        let action = demo::action(clicked[0], clicked[1], supply(pmu, state));
+        if dev.press.update(boot.is_low(), now) {
+            // An image on trial has to prove itself with the mode as it is.
+            if dev.trial.is_pending() {
+                screen.set(Line::Detail, "New image on trial: try again shortly");
+            } else {
+                match dev.toggle() {
+                    Ok(()) if dev.on => reboot = Some("Dev mode on: restarting"),
+                    Ok(()) => reboot = Some("Dev mode off: restarting"),
+                    Err(e) => {
+                        error!("could not store developer mode: {e}");
+                        screen.set(Line::Detail, &format!("Dev mode not saved: {e}"));
+                    }
+                }
+            }
+        }
+        if dev_net::installed() {
+            reboot = Some("Update installed: restarting");
+        } else if dev.net && devmode::stalled(dev_net::last_beat(), uptime()) {
+            reboot = Some("Network stuck: restarting");
+        }
+
+        // No switching on while the last switch-off is unconfirmed, or with a
+        // reboot due.
+        let action = match reboot {
+            None => demo::action(clicked[0], clicked[1], supply(pmu, state)),
+            Some(_) => None,
+        };
 
         if action == Some(Action::PowerOn) {
             // Before the slow part: its progress and result are status text.
@@ -207,6 +340,19 @@ fn control_loop(
             turn_off(pmu, screen, reason);
         }
 
+        if let Some(why) = reboot {
+            if state != State::Off {
+                state = power_off(pmu, screen, state, why, started.elapsed());
+            }
+            if !pmu.maybe_on() {
+                info!("{why}");
+                screen.show_status();
+                screen.set(Line::Power, why);
+                FreeRtos::delay_ms(500);
+                esp_idf_svc::hal::reset::restart();
+            }
+        }
+
         // Every path that leaves 5V unconfirmed or the PMU unset ends up here.
         if state == State::Off && !pmu.is_ready() && now >= next_retry {
             next_retry = now + PMU_RETRY_PERIOD;
@@ -225,8 +371,22 @@ fn control_loop(
 
         if now >= next_health {
             next_health = now + HEALTH_PERIOD;
-            if let Some(status) = wifi_log::status() {
-                screen.set(Line::Wifi, status);
+            if dev.net {
+                screen.set(Line::Wifi, &dev_net::status());
+            }
+            // Healthy: the next update can arrive, and the PMU works.
+            let healthy = dev_net::listening() && (pmu.is_ready() || state != State::Off);
+            match dev.trial.poll(healthy, uptime()) {
+                Some(Verdict::Keep) => match ota::confirm() {
+                    Ok(()) => {
+                        dev.trial.confirmed();
+                        CONFIRMED.store(true, Ordering::Relaxed);
+                        info!("new image confirmed");
+                    }
+                    Err(e) => error!("could not confirm the image: {e}"),
+                },
+                Some(Verdict::RollBack) => reboot = Some("New image failed: rolling back"),
+                None => {}
             }
             if state != State::Off {
                 if let Err(e) = pmu.check_boost() {

@@ -4,6 +4,8 @@
 extern crate alloc;
 
 pub mod demo;
+pub mod devmode;
+pub mod devupdate;
 pub mod scene;
 pub mod session;
 pub mod status;
