@@ -142,6 +142,11 @@ emulator only.**
 
 ## WiFi developer mode
 
+The network set on the companion page is stored in NVS and used instead of the
+built-in `WIFI_SSID` and `WIFI_PASS`; clearing it there brings those back.
+Forgetting the dongle erases the stored one. A `plaintext-link` build takes
+nothing from the page.
+
 Off by default: no WiFi and no listener. Hold BOOT for 3 s to toggle it; the
 setting is stored and the board restarts (switching 5V off first). While on, the
 log is sent over UDP and signed firmware updates are accepted on TCP port 3232,

@@ -6,6 +6,8 @@
 //! given before the handshake is done, and a frame that is not sealed is never
 //! a report.
 
+use core::fmt;
+
 use crate::ctaphid::Report;
 use crate::link::{
     Entropy, Initiator, LinkError, MessageType, PairingStore, Responder, ResponderSession, Session,
@@ -21,7 +23,10 @@ pub const KEY_HANDSHAKE_TIMEOUT_MS: u64 = 3000;
 pub const DONGLE_HANDSHAKE_TIMEOUT_MS: u64 = 2000;
 
 /// What a received message asks for.
-#[derive(Debug, PartialEq, Eq)]
+///
+/// `Debug` leaves a companion report's bytes out: they may carry a `WiFi`
+/// password.
+#[derive(PartialEq, Eq)]
 pub enum Step {
     Nothing,
     /// Send this many bytes of the output buffer.
@@ -33,6 +38,18 @@ pub enum Step {
     /// [`Step::Report`]: the relay, the approval gate and the idle count must
     /// never see it.
     Companion(Report),
+}
+
+impl fmt::Debug for Step {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Step::Nothing => f.write_str("Nothing"),
+            Step::Send(len) => f.debug_tuple("Send").field(len).finish(),
+            Step::Up(len) => f.debug_tuple("Up").field(len).finish(),
+            Step::Report(report) => f.debug_tuple("Report").field(report).finish(),
+            Step::Companion(_) => f.write_str("Companion(..)"),
+        }
+    }
 }
 
 /// What to do about an error.
@@ -260,7 +277,20 @@ impl DongleTunnel {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
+
+    #[test]
+    fn a_companion_report_is_not_printed() {
+        let report = [b'p'; 64];
+        let step = std::format!("{:?}", Step::Companion(report));
+        assert_eq!(step, "Companion(..)");
+        let frame = std::format!("{:?}", Frame::Companion(report));
+        assert_eq!(frame, "Companion(..)");
+        let forward = crate::companion::FromPage::Forward([Some(report), None]);
+        assert_eq!(std::format!("{forward:?}"), "Forward(..)");
+    }
 
     /// `.planning/decisions/2026-12-31-companion-channel.md`, section 3: older
     /// firmware ignores a frame type it does not know, so that boards with

@@ -40,6 +40,14 @@ mod sealed {
             self.0.seal(report, out)
         }
 
+        pub fn seal_companion(
+            &mut self,
+            report: &Report,
+            out: &mut [u8; MAX_PACKET_LEN],
+        ) -> Option<usize> {
+            self.0.seal_companion(report, out)
+        }
+
         /// Whether the other end has proved who it is.
         pub fn is_up(&self) -> bool {
             self.0.is_up()
@@ -72,6 +80,15 @@ mod sealed {
                 // Off in this build: anyone in range could send it.
                 Ok(Frame::Companion(_)) | Err(_) => Err(Fault::Ignored),
             }
+        }
+
+        /// Off in this build.
+        pub fn seal_companion(
+            &mut self,
+            _: &Report,
+            _: &mut [u8; MAX_PACKET_LEN],
+        ) -> Option<usize> {
+            None
         }
 
         pub fn seal(&mut self, report: &Report, out: &mut [u8; MAX_PACKET_LEN]) -> Option<usize> {
