@@ -9,6 +9,7 @@ use core::fmt::{Debug, Display};
 use core::net::Ipv4Addr;
 use core::time::Duration;
 
+use bridge_core::link::{Entropy, EntropyUnavailable, PairingRecord};
 use embedded_graphics::draw_target::DrawTarget;
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_hal::delay::DelayNs;
@@ -20,6 +21,8 @@ use crate::devmode::{self, LongPress, Trial, Verdict};
 use crate::fido::{Expired, InitProbe, Outcome, Report};
 use crate::input::{Button, Touch};
 use crate::menu::{Command, Info, Menu};
+use crate::pairing;
+use crate::scene::{Scene, TICK_MS};
 use crate::screen::{Line, Screen};
 use crate::session::{self, Event, OffReason, State};
 use crate::settings::{battery_percent, Settings};
@@ -46,6 +49,9 @@ const KEY_TIMEOUT: Duration = Duration::from_secs(10);
 /// For a whole job, which is longer than the YubiKey waits for a touch.
 const JOB_TIMEOUT: Duration = Duration::from_secs(60);
 const KEY_DONE: &str = "5V off. YubiKey menu done";
+const PAIRING_OVER: &str = "5V off. Pairing over";
+/// How long a pairing cut off by unplugging stays on screen.
+const FAILED_NOTICE: Duration = Duration::from_secs(5);
 
 /// What the USB host reports.
 pub enum UsbEvent<E> {
@@ -54,6 +60,9 @@ pub enum UsbEvent<E> {
     Gone,
     /// The FIDO interface is open: reports can be exchanged.
     FidoReady,
+    /// As [`FidoReady`](Self::FidoReady), but the device is a fido-link
+    /// dongle: nothing is relayed to it.
+    DongleReady,
     /// One IN report from the FIDO interface. Never log it.
     Report(Report),
     Failed(E),
@@ -122,6 +131,14 @@ pub trait Platform {
     fn relay_hold(&mut self, held: bool);
     /// Random bytes to tell our replies from others. Not for keys.
     fn nonce(&mut self) -> [u8; 8];
+    /// Random bytes for keys, or an error while none can be made.
+    fn secure_random(&mut self, out: &mut [u8]) -> Result<(), EntropyUnavailable>;
+    /// Whether a pairing is stored.
+    fn paired(&mut self) -> bool;
+    /// Stores a new pairing, durably.
+    fn pair_save(&mut self, record: &PairingRecord) -> Result<(), String>;
+    /// Keeps the link to the dongle down, while a dongle is in the port.
+    fn link_pause(&mut self, paused: bool);
     /// `None` if the network task is not running.
     fn net(&self) -> Option<Net>;
     /// Stores the developer mode setting; it takes effect at the next boot.
@@ -167,6 +184,15 @@ pub fn show_boot<I, D, P>(
     }
     if pmu.maybe_on() {
         screen.set(Line::Power, MAY_BE_ON);
+    }
+}
+
+/// The platform's generator, for keys.
+struct Keys<'a, B>(&'a mut B);
+
+impl<B: Platform> Entropy for Keys<'_, B> {
+    fn fill(&mut self, out: &mut [u8]) -> Result<(), EntropyUnavailable> {
+        self.0.secure_random(out)
     }
 }
 
@@ -227,6 +253,12 @@ pub struct App {
     command: Option<Command>,
     /// The YubiKey job in progress.
     run: Option<Run>,
+    /// A dongle is in the port.
+    pairing: Option<pairing::Flow>,
+    /// Until when the failure of a pairing cut off by unplugging is shown.
+    cut_off: Option<Duration>,
+    /// Whether a pairing is stored; `None` until asked.
+    paired: Option<bool>,
     /// Percent, from the last health check.
     battery: Option<u8>,
     /// The screen is dark for lack of input.
@@ -273,6 +305,9 @@ impl App {
             settings: boot.settings,
             command: None,
             run: None,
+            pairing: None,
+            cut_off: None,
+            paired: None,
             battery: None,
             asleep: false,
             waking: false,
@@ -334,6 +369,18 @@ impl App {
             settings: self.settings,
             dev_mode: self.dev_mode,
             battery: self.battery,
+            paired: self.paired == Some(true),
+        }
+    }
+
+    /// The pairing screen that is showing, if any.
+    pub fn pairing_scene(&self, now: Duration) -> Option<Scene> {
+        match &self.pairing {
+            Some(flow) => Some(flow.scene(now)),
+            None => self
+                .cut_off
+                .filter(|until| now < *until)
+                .map(|_| Scene::PairingFailed),
         }
     }
 
@@ -361,6 +408,9 @@ impl App {
         let clicked = [0, 1].map(|i| pressed[i] && !self.was_pressed[i]);
         self.was_pressed = pressed;
         let input = core::mem::take(&mut self.touched) || pressed.contains(&true);
+        if self.paired.is_none() {
+            self.paired = Some(board.paired());
+        }
         if let Some(command) = self.menu.tick(now) {
             self.take(command);
         }
@@ -393,6 +443,8 @@ impl App {
         // No switching on while the last switch-off is unconfirmed, or with a
         // reboot due.
         let action = match self.reboot {
+            // The dongle's screens have the buttons to themselves.
+            None if self.pairing.is_some() => self.pairing_buttons(board, screen, clicked, now),
             None if !cancel && self.run.is_none() => demo::action(
                 clicked[Button::Power as usize],
                 clicked[Button::Demo as usize],
@@ -403,6 +455,7 @@ impl App {
 
         if action == Some(Action::PowerOn) {
             // Before the slow part: its progress and result are status text.
+            self.cut_off = None;
             self.demo.stop();
             self.menu.close();
             screen.show_status();
@@ -440,6 +493,11 @@ impl App {
         }
 
         self.handle_usb(board, pmu, screen);
+        if let Some(flow) = self.pairing.as_mut() {
+            if flow.expired(board.now()) {
+                self.power_off(pmu, screen, PAIRING_OVER, board.now());
+            }
+        }
 
         let (next, off) = session::step(self.state, Event::Tick, board.now());
         self.state = next;
@@ -508,6 +566,11 @@ impl App {
             }
         }
 
+        // However 5V went off, the dongle is unpowered now.
+        if self.state == State::Off && self.pairing.take().is_some() {
+            board.link_pause(false);
+        }
+
         // Last, so that everything above has had its say: the menu and the demo
         // give way to the status screen unless 5V is confirmed off, the menu also
         // to warnings and a coming reboot.
@@ -534,9 +597,24 @@ impl App {
         }
         self.menu.set_info(self.info());
         let demo = self.demo.frame(supply, now);
+        // Like the menu, a pairing screen gives way to a warning.
+        let pairing = match &self.pairing {
+            Some(flow) => Some((flow.scene(now), flow.tick(now))),
+            None => self
+                .cut_off
+                .filter(|until| now < *until && demo.is_none())
+                .map(|until| {
+                    let shown = (now + FAILED_NOTICE).saturating_sub(until);
+                    (
+                        Scene::PairingFailed,
+                        (shown.as_millis() / u128::from(TICK_MS)) as u32,
+                    )
+                }),
+        }
+        .filter(|_| !warning && self.reboot.is_none());
         if self.menu.title().is_some() {
             screen.show_frame(|frame| self.menu.draw(frame));
-        } else if let Some((scene, tick)) = demo {
+        } else if let Some((scene, tick)) = pairing.or(demo) {
             screen.show_scene(scene, tick);
         } else {
             screen.show_status();
@@ -826,8 +904,25 @@ impl App {
                     }
                     continue;
                 }
+                UsbEvent::DongleReady => {
+                    if self.state != State::Off {
+                        // A job that was waiting for a YubiKey has none.
+                        if self.run.is_some() {
+                            let outcome = KeyOutcome::Failed(Failure::NoKey);
+                            self.finish_job(board, pmu, screen, outcome);
+                            continue;
+                        }
+                        board.link_pause(true);
+                        self.pairing = Some(pairing::Flow::new(board.now()));
+                        screen.set(Line::Fido, "Dongle: GPIO12 pairs");
+                    }
+                    continue;
+                }
                 UsbEvent::Report(report) => {
-                    if let Some(outcome) = self.init.on_report(&report) {
+                    if let Some(flow) = self.pairing.as_mut() {
+                        let next = flow.on_report(&report, board.now());
+                        self.pairing_do(board, screen, next);
+                    } else if let Some(outcome) = self.init.on_report(&report) {
                         info!("CTAPHID_INIT finished");
                         screen.set(Line::Fido, &outcome.line());
                         self.hand_over(board, pmu, screen, outcome);
@@ -842,6 +937,11 @@ impl App {
                 }
                 UsbEvent::Gone => {
                     info!("device removed");
+                    if let Some(flow) = self.pairing.as_mut() {
+                        if flow.unplugged() {
+                            self.cut_off = Some(board.now() + FAILED_NOTICE);
+                        }
+                    }
                     Event::DeviceGone
                 }
                 UsbEvent::Failed(e) => {
@@ -859,6 +959,66 @@ impl App {
             self.state = next;
             if let Some(reason) = off {
                 turn_off(pmu, screen, reason);
+            }
+        }
+    }
+
+    /// What a click means with a dongle in the port: GPIO12 goes on, anything
+    /// else switches 5V off.
+    fn pairing_buttons<B, P>(
+        &mut self,
+        board: &mut B,
+        screen: &mut Screen<P>,
+        clicked: [bool; 2],
+        now: Duration,
+    ) -> Option<Action>
+    where
+        B: Platform,
+        P: DrawTarget<Color = Rgb565>,
+        P::Error: Debug,
+    {
+        if clicked[Button::Demo as usize] {
+            return Some(Action::PowerOff);
+        }
+        if !clicked[Button::Power as usize] {
+            return None;
+        }
+        let flow = self.pairing.as_mut()?;
+        match flow.confirm(&mut Keys(board), now) {
+            Some(next) => {
+                self.pairing_do(board, screen, next);
+                None
+            }
+            None => Some(Action::PowerOff),
+        }
+    }
+
+    fn pairing_do<B, P>(&mut self, board: &mut B, screen: &mut Screen<P>, next: pairing::Do)
+    where
+        B: Platform,
+        P: DrawTarget<Color = Rgb565>,
+        P::Error: Debug,
+    {
+        match next {
+            pairing::Do::Nothing => {}
+            pairing::Do::Send(reports) => {
+                for report in reports.iter().flatten() {
+                    send(board, screen, report);
+                }
+            }
+            pairing::Do::Store(record) => {
+                let stored = board.pair_save(&record);
+                match &stored {
+                    Ok(()) => info!("paired with the dongle"),
+                    Err(e) => {
+                        error!("pairing not stored: {e}");
+                        screen.set(Line::Detail, &format!("Pairing not saved: {e}"));
+                    }
+                }
+                self.paired = None;
+                if let Some(flow) = self.pairing.as_mut() {
+                    flow.stored(stored.is_ok());
+                }
             }
         }
     }

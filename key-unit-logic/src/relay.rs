@@ -164,16 +164,13 @@ impl KeyRelay {
     /// The dongle is gone: give up what it was waiting for.
     pub fn link_down(&mut self, now: Duration) {
         let cancels = &mut self.cancels;
-        self.sent.give_up(
-            &mut self.cancelled,
-            millis(now + DRAIN_TIMEOUT),
-            |id| {
+        self.sent
+            .give_up(&mut self.cancelled, millis(now + DRAIN_TIMEOUT), |id| {
                 // An empty message: always one report.
                 if let Ok(mut reports) = Fragmenter::new(id, Command::CANCEL, &[]) {
                     cancels.extend(reports.next());
                 }
-            },
-        );
+            });
         // What is still queued never left.
         self.outstanding = Outstanding::new();
         self.to_usb.clear();
