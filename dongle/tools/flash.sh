@@ -5,7 +5,7 @@
 #   tools/flash.sh /dev/cu.xxx     flash a board already on serial/JTAG or in
 #                                  download mode (first flash)
 #   tools/flash.sh --features plaintext-link [/dev/cu.xxx]
-#                                  with the unencrypted BLE link (see README.md)
+#                                  with the unencrypted link (see README.md)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

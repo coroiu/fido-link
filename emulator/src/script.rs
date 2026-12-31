@@ -101,6 +101,23 @@ impl Script {
                     return Err(format!("the computer got {got}").into());
                 }
             }
+            ["expect", "pairing", value] => {
+                let got = match self.sim.pairing_scene() {
+                    None => "none".into(),
+                    Some(scene) => format!("{scene:?}").to_lowercase(),
+                };
+                if got != *value {
+                    return Err(format!("pairing screen is {got}, not {value}").into());
+                }
+            }
+            ["expect", "paired", value] => {
+                let want = switch(value)?;
+                let mut world = lock(&self.sim.world);
+                let got = (world.key_pairing.paired(), world.dongle_pairing.paired());
+                if got != (want, want) {
+                    return Err(format!("paired (key unit, dongle) is {got:?}").into());
+                }
+            }
             ["expect", "relayed", value] => {
                 let count = lock(&self.sim.world).relayed;
                 if count != value.parse()? {
@@ -213,7 +230,16 @@ impl Script {
             let mut world = lock(&self.sim.world);
             match what {
                 "cable" => world.cable = switch(value)?,
-                "yubikey" => world.yubikey = switch(value)?,
+                // One port: plugging one in pulls the other out.
+                "yubikey" => {
+                    world.yubikey = switch(value)?;
+                    world.dongle &= !world.yubikey;
+                }
+                "dongle" => {
+                    world.dongle = switch(value)?;
+                    world.yubikey &= !world.dongle;
+                }
+                "dongle-button" => world.dongle_button = switch(value)?,
                 "yubikey-mute" => world.mute = switch(value)?,
                 "cbor-mute" => world.cbor_mute = switch(value)?,
                 "touch" => world.key_touched = switch(value)?,
@@ -981,5 +1007,96 @@ mod tests {
         for line in ["tap 222 0", "up", "move 1 1", "press reset", "frobnicate"] {
             assert!(script.line(line).is_err(), "{line}");
         }
+    }
+
+    /// 5V on with the dongle in the port.
+    const PLUG_DONGLE: &str = "set dongle on; press power; wait 500; expect 5v on; \
+                               expect pairing confirm";
+    const DONGLE_BUTTON: &str = "set dongle-button on; wait 200; set dongle-button off";
+
+    #[test]
+    fn pairs_with_a_button_on_both_boards() {
+        let mut script = script();
+        run(&mut script, "expect paired off");
+        run(&mut script, PLUG_DONGLE);
+        run(
+            &mut script,
+            "press power; expect pairing dongle; wait 2000; expect paired off; \
+             expect pairing dongle",
+        );
+        run(&mut script, DONGLE_BUTTON);
+        run(
+            &mut script,
+            "expect paired on; wait 2000; expect pairing paired; expect 5v on; \
+             set dongle off; expect 5v off; expect pairing none; expect paired on",
+        );
+        assert!(!lock(&script.sim.world).link_paused);
+        // The menu says so, and the pairing is still there after a restart.
+        run(
+            &mut script,
+            "reset; wait 500; tap 111 240; tap 111 81; wait 500",
+        );
+        assert!(script.sim.showing_art());
+    }
+
+    #[test]
+    fn the_dongle_needs_its_button_and_says_when_it_gave_up() {
+        let mut script = script();
+        run(&mut script, PLUG_DONGLE);
+        // Held before the request: it does not count.
+        run(
+            &mut script,
+            "set dongle-button on; press power; wait 31000; expect pairing pairingfailed; \
+             expect paired off; set dongle-button off",
+        );
+        // GPIO12 tries again.
+        run(&mut script, "press power; expect pairing dongle");
+        run(&mut script, DONGLE_BUTTON);
+        run(&mut script, "expect paired on");
+    }
+
+    #[test]
+    fn unplugging_mid_pairing_fails_it_and_cuts_5v() {
+        let mut script = script();
+        run(&mut script, PLUG_DONGLE);
+        run(
+            &mut script,
+            "press power; wait 500; set dongle off; expect 5v off; \
+             expect pairing pairingfailed; wait 6000; expect pairing none; expect paired off",
+        );
+    }
+
+    #[test]
+    fn the_other_button_and_time_end_a_pairing_screen() {
+        let mut script = script();
+        run(&mut script, PLUG_DONGLE);
+        assert!(lock(&script.sim.world).link_paused);
+        run(
+            &mut script,
+            "press demo; expect 5v off; expect pairing none",
+        );
+        assert!(!lock(&script.sim.world).link_paused);
+        run(&mut script, "set dongle off");
+        run(&mut script, PLUG_DONGLE);
+        run(&mut script, "wait 61000; expect 5v off; expect paired off");
+    }
+
+    #[test]
+    fn a_pairing_that_cannot_be_stored_shows_as_failed() {
+        let mut script = script();
+        run(&mut script, "set store-fault on");
+        run(&mut script, PLUG_DONGLE);
+        run(&mut script, "press power; wait 200");
+        run(&mut script, DONGLE_BUTTON);
+        run(&mut script, "wait 2000; expect pairing pairingfailed");
+    }
+
+    #[test]
+    fn nothing_is_powered_for_pairing_with_a_cable_in() {
+        run(
+            &mut script(),
+            "set dongle on; set cable on; press power; wait 2000; expect 5v off; \
+             expect text REFUSED; expect pairing none",
+        );
     }
 }

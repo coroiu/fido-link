@@ -1,26 +1,33 @@
 # Dongle
 
 ESP32-S3 Mini firmware: the computer sees a FIDO HID device (usage page
-`0xF1D0`, 64-byte reports). On its own it answers `CTAPHID_INIT` and `PING` and
-refuses other commands. With `plaintext-link` it relays raw reports to the key
-unit instead.
+`0xF1D0`, 64-byte reports), whose reports are relayed over BLE to the paired key
+unit through an encrypted session (`bridge_core::tunnel`). Without a key unit
+every request is answered with `CTAPHID_ERROR` (other), and so are requests left
+unanswered when the link drops.
 
 No eFuses are written, and none may be.
 
-## BLE test link (development only)
+## Pairing
+
+Over USB only (`bridge_core::pairing`): the key unit, or `../ble-peer pair`
+standing in for it, asks, and nothing is stored unless **BOOT** is pressed after
+the request. Press BOOT only when you are pairing. The record is kept
+unencrypted in the first two sectors of the `nvs` partition; flashing the app
+leaves it, `espflash erase-flash` removes it. A new pairing replaces the old
+one and drops its connection.
+
+To test without a key unit board, see `../ble-peer`.
+
+## Plaintext link (development only)
 
 **No pairing, no encryption:** anyone in range can be the key unit or read what
-passes. Throwaway accounts only. Without the feature there is no radio code.
+passes. Throwaway accounts only. The key unit and dongle must both be built
+this way; no other build has a plaintext path.
 
 ```sh
-tools/flash.sh --features plaintext-link                        # running dev build
-tools/flash.sh --features plaintext-link /dev/cu.usbmodem1101   # serial/JTAG port
+tools/flash.sh --features plaintext-link
 ```
-
-The dongle advertises as `fido-link dongle`. While no key unit is connected it
-answers every request with `CTAPHID_ERROR` (other), and it does the same for
-requests left unanswered when the link drops. To test it without a key unit
-board, see `../ble-peer`.
 
 ## Toolchain (once)
 

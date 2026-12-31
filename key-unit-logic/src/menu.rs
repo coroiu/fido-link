@@ -35,6 +35,8 @@ pub struct Info {
     pub dev_mode: bool,
     /// Percent; `None` if the PMU could not be read.
     pub battery: Option<u8>,
+    /// A dongle's pairing is stored.
+    pub paired: bool,
 }
 
 #[derive(Debug)]
@@ -52,7 +54,7 @@ pub enum Command {
 enum Item {
     ScreenOff,
     Brightness,
-    /// Read only: there is no pairing yet.
+    /// Read only: pairing starts by plugging the dongle in with 5V on.
     Pairing,
     /// Read only.
     Battery,
@@ -80,7 +82,10 @@ impl Item {
                 Row::new("SCREEN OFF", value)
             }
             Item::Brightness => Row::new("BRIGHTNESS", format!("{}", info.settings.brightness())),
-            Item::Pairing => Row::new("PAIRING", "NO DONGLE"),
+            Item::Pairing => Row::new(
+                "PAIRING",
+                if info.paired { "1 DONGLE" } else { "NO DONGLE" },
+            ),
             Item::Battery => Row::new(
                 "BATTERY",
                 info.battery
@@ -471,8 +476,9 @@ mod tests {
             settings: Settings::from_stored(Some(100), Some(300)),
             dev_mode: true,
             battery: Some(82),
+            paired: true,
         });
-        assert_eq!(values(&menu), ["5 MIN", "100", "NO DONGLE", "82", "ON"]);
+        assert_eq!(values(&menu), ["5 MIN", "100", "1 DONGLE", "82", "ON"]);
     }
 
     #[test]

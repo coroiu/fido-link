@@ -1,24 +1,31 @@
-//! **Development only:** the link to the key unit over BLE with no pairing and
-//! no encryption. Anyone in range can be the key unit, or read what passes.
+//! The link to the key unit over BLE: an encrypted tunnel keyed from the cable
+//! pairing ([`bridge_core::tunnel`]). There is no BLE bonding.
 //!
 //! The dongle is the peripheral; see [`bridge_core::wire`] for the service.
 
+use core::cell::RefCell;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use bridge_core::wire::{self, Frame, MAX_FRAME_LEN};
+use bridge_core::link::PairingStore;
+use bridge_core::pairing::SlotError;
+use bridge_core::tunnel::{Fault, Step};
+use bridge_core::wire::{self, MAX_PACKET_LEN};
 use bt_hci::cmd::le::{LeConnUpdate, LeReadLocalSupportedFeatures};
 use bt_hci::controller::{ControllerCmdAsync, ControllerCmdSync};
 use dongle::timing::Point;
 use embassy_futures::join::join;
-use embassy_futures::select::{select, Either};
-use embassy_time::{Duration, Timer};
+use embassy_futures::select::{select, select3, Either, Either3};
+use embassy_time::{Duration, Instant, Timer};
 use esp_hal::peripherals::BT;
 use esp_radio::ble::controller::BleConnector;
 use trouble_host::att::AttClient;
 use trouble_host::connection::RequestedConnParams;
 use trouble_host::prelude::*;
 
-use crate::relay;
+use crate::pairing::REPAIRED;
+use crate::session::Session;
+use crate::store::Store;
+use crate::{entropy, relay};
 
 const NAME: &str = "fido-link dongle";
 /// One key unit.
@@ -31,6 +38,9 @@ const RETRY: Duration = Duration::from_secs(1);
 const GATT_REVISION: u8 = 1;
 /// How often a notification is retried while the packet pool is empty.
 const SEND_ATTEMPTS: u8 = 100;
+/// A central that has not proved itself by then is dropped, so that a stranger
+/// cannot keep the only connection.
+const AUTH_LIMIT: Duration = Duration::from_secs(10);
 
 /// The shortest interval Apple's accessory guidelines allow.
 const INTERVAL: Duration = Duration::from_millis(15);
@@ -57,7 +67,7 @@ fn set_interval(interval: Duration) {
     INTERVAL_US.store(us, Ordering::Relaxed);
 }
 
-type Bytes = heapless::Vec<u8, MAX_FRAME_LEN>;
+type Bytes = heapless::Vec<u8, MAX_PACKET_LEN>;
 
 // The host drops a write that finds the queue full, so the key unit's window
 // must fit in it. The packet pool also holds the 8 outgoing packets.
@@ -76,7 +86,7 @@ struct LinkService {
     to_key: Bytes,
 }
 
-pub async fn run(bt: BT<'static>) {
+pub async fn run(bt: BT<'static>, store: &RefCell<Store>) {
     let connector = match BleConnector::new(bt, Default::default()) {
         Ok(connector) => connector,
         Err(e) => {
@@ -84,6 +94,12 @@ pub async fn run(bt: BT<'static>) {
             return;
         }
     };
+    entropy::radio_up();
+    match store.borrow_mut().load() {
+        Ok(_) => log::info!("paired"),
+        Err(SlotError::Empty) => log::info!("not paired: plug into the key unit to pair"),
+        Err(e) => log::error!("pairing record: {:?}", e),
+    }
     let controller: ExternalController<_, 1> = ExternalController::new(connector);
 
     // A static random address made from the chip's own, so it stays the same
@@ -126,7 +142,7 @@ pub async fn run(bt: BT<'static>) {
             match accept(&mut peripheral, &server).await {
                 Ok(connection) => {
                     log::info!("key unit connected");
-                    serve(&stack, &server, &connection).await;
+                    serve(&stack, &server, &connection, store).await;
                     for value in [&INTERVAL_US, &MTU, &TX_OCTETS, &RX_OCTETS] {
                         value.store(0, Ordering::Relaxed);
                     }
@@ -180,11 +196,17 @@ async fn serve<C>(
     stack: &Stack<'_, C, DefaultPacketPool>,
     server: &Server<'_>,
     connection: &GattConnection<'_, '_, DefaultPacketPool>,
+    store: &RefCell<Store>,
 ) where
     C: Controller
         + ControllerCmdAsync<LeConnUpdate>
         + ControllerCmdSync<LeReadLocalSupportedFeatures>,
 {
+    let mut session = Session::new();
+    let mut out = [0; MAX_PACKET_LEN];
+    let auth_deadline = Instant::now() + AUTH_LIMIT;
+    // From before this connection: it starts from the new record.
+    REPAIRED.reset();
     let to_dongle = &server.link.to_dongle;
     let to_key = &server.link.to_key;
     let mut up = false;
@@ -199,7 +221,33 @@ async fn serve<C>(
                 core::future::pending().await
             }
         };
-        match select(connection.next(), next).await {
+        // Ends the connection: a new pairing, or a central that proves nothing.
+        let unwelcome = async {
+            let too_slow = async {
+                if session.is_up() {
+                    core::future::pending().await
+                } else {
+                    Timer::at(auth_deadline).await
+                }
+            };
+            select(REPAIRED.wait(), too_slow).await
+        };
+        let event = match select3(connection.next(), next, unwelcome).await {
+            Either3::First(event) => Either::First(event),
+            Either3::Second(report) => Either::Second(report),
+            Either3::Third(why) => {
+                match why {
+                    Either::First(()) => log::info!("paired anew: disconnecting"),
+                    Either::Second(()) => log::warn!("not authenticated in time: disconnecting"),
+                }
+                connection.raw().disconnect();
+                // The disconnect event ends this.
+                REPAIRED.reset();
+                drain(connection).await;
+                return;
+            }
+        };
+        match event {
             Either::First(GattConnectionEvent::Disconnected { reason }) => {
                 log::info!("disconnected: {:?}", reason);
                 return;
@@ -208,19 +256,35 @@ async fn serve<C>(
                 let mut received = None;
                 if let GattEvent::Write(write) = &event {
                     if write.handle() == to_dongle.handle {
-                        match write.with_data(|_, data| Frame::decode(data)) {
-                            Ok(Frame::Report(report)) => received = Some(report),
-                            Err(e) => log::warn!("bad frame: {:?}", e),
-                        }
+                        received = write.with_data(|_, data| Bytes::from_slice(data).ok());
                     }
                 }
-                // Queued before the reply, so a slow computer slows the sender.
-                if let Some(report) = received {
-                    relay::record(match event.payload().incoming() {
-                        AttClient::Command(_) => Point::FromKeyCommand,
-                        _ => Point::FromKeyRequest,
-                    });
-                    relay::from_key(report).await;
+                if let Some(message) = received {
+                    match session.receive(&message, store, &mut out) {
+                        // Queued before the reply, so a slow computer slows the
+                        // sender.
+                        Ok(Step::Report(report)) => {
+                            relay::record(match event.payload().incoming() {
+                                AttClient::Command(_) => Point::FromKeyCommand,
+                                _ => Point::FromKeyRequest,
+                            });
+                            relay::from_key(report).await;
+                        }
+                        Ok(step @ (Step::Send(len) | Step::Up(len))) => {
+                            if !notify(server, connection, out.get(..len)).await {
+                                connection.raw().disconnect();
+                            }
+                            if matches!(step, Step::Up(_)) {
+                                log::info!("key unit authenticated");
+                            }
+                        }
+                        Ok(Step::Nothing) => {}
+                        Err(Fault::Broken) => {
+                            log::warn!("bad sealed message: disconnecting");
+                            connection.raw().disconnect();
+                        }
+                        Err(e) => log::warn!("message not taken: {:?}", e),
+                    }
                 }
                 match event.accept() {
                     Ok(reply) => reply.send().await,
@@ -244,7 +308,9 @@ async fn serve<C>(
             }
             Either::First(_) => {}
             Either::Second(report) => {
-                if !notify(server, connection, &Frame::Report(report)).await {
+                let sealed = session.seal(&report, &mut out);
+                let bytes = sealed.and_then(|len| out.get(..len));
+                if !notify(server, connection, bytes).await {
                     connection.raw().disconnect();
                     return;
                 }
@@ -252,8 +318,9 @@ async fn serve<C>(
             }
         }
         // Ready once it listens and a whole packet fits.
-        let ready =
-            to_key.should_notify(connection) && connection.raw().att_mtu() >= wire::MIN_ATT_MTU;
+        let ready = session.is_up()
+            && to_key.should_notify(connection)
+            && connection.raw().att_mtu() >= wire::MIN_ATT_MTU;
         if ready && !up {
             MTU.store(connection.raw().att_mtu().into(), Ordering::Relaxed);
             relay::link_up();
@@ -293,13 +360,20 @@ async fn request_interval<C>(
     }
 }
 
+/// Waits for the end of a connection that is being closed.
+async fn drain(connection: &GattConnection<'_, '_, DefaultPacketPool>) {
+    while !matches!(
+        connection.next().await,
+        GattConnectionEvent::Disconnected { .. }
+    ) {}
+}
+
 async fn notify(
     server: &Server<'_>,
     connection: &GattConnection<'_, '_, DefaultPacketPool>,
-    frame: &Frame,
+    message: Option<&[u8]>,
 ) -> bool {
-    let mut out = [0; MAX_FRAME_LEN];
-    let Ok(bytes) = Bytes::from_slice(frame.encode(&mut out)) else {
+    let Some(Ok(bytes)) = message.map(Bytes::from_slice) else {
         return false;
     };
     for _ in 0..SEND_ATTEMPTS {

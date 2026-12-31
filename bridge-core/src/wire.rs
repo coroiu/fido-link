@@ -1,8 +1,9 @@
 //! What the two boards say to each other over the radio.
 //!
 //! A [`Frame`] is the plaintext of the link: the encrypted session
-//! ([`link`](crate::link)) is meant to seal exactly these bytes, so nothing here
-//! authenticates, encrypts or counts. A development link sends them as they are.
+//! ([`tunnel`](crate::tunnel)) seals exactly these bytes, so nothing here
+//! authenticates, encrypts or counts. Only a development link, behind the
+//! firmware's `plaintext-link` feature, sends them as they are.
 //!
 //! Over BLE the dongle is the peripheral and the key unit the central. One
 //! message is one GATT write or notification, delivered in order. The key unit

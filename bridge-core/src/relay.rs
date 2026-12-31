@@ -133,9 +133,9 @@ impl Outstanding {
             .map(|r| error_packet(r.cid, ErrorCode::OTHER))
     }
 
-    /// Moves the requests that the authenticator has seen into `cancelled`, to
-    /// be waited for until `until`, and forgets the others. Calls `cancel` for
-    /// each that `CTAPHID_CANCEL` applies to.
+    /// Moves every request into `cancelled`, to be waited for until `until`.
+    /// Calls `cancel` for each that `CTAPHID_CANCEL` applies to. For requests
+    /// that the authenticator has seen.
     ///
     /// Broadcast requests are forgotten: their replies carry a nonce, so a
     /// stale one cannot be mistaken.
@@ -143,11 +143,10 @@ impl Outstanding {
         &mut self,
         cancelled: &mut Outstanding,
         until: u64,
-        seen: impl Fn(u32) -> bool,
         mut cancel: impl FnMut(u32),
     ) {
         for mut request in core::mem::take(&mut self.requests).into_iter().flatten() {
-            if request.cid == BROADCAST_CID || !seen(request.cid) {
+            if request.cid == BROADCAST_CID {
                 continue;
             }
             if request.command == Command::CBOR {

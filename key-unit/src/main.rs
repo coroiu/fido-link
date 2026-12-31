@@ -2,13 +2,15 @@
 //! what enumerates and send `CTAPHID_INIT` to its FIDO interface. A second button shows a demo of the screen design.
 //! Holding BOOT toggles WiFi developer mode.
 
-#[cfg(feature = "plaintext-link")]
 mod ble;
 mod dev_net;
 mod display;
+mod entropy;
 mod i2c_bus;
 mod manage;
 mod ota;
+mod pairing_store;
+mod session;
 mod usb_host;
 mod usb_link;
 mod wifi_log;
@@ -18,6 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
+use bridge_core::link::{Entropy, EntropyUnavailable, PairingRecord, PairingStore};
 use esp_idf_svc::hal::delay::FreeRtos;
 use esp_idf_svc::hal::gpio::{AnyIOPin, Input, Output, PinDriver, Pull};
 use esp_idf_svc::hal::i2c::{I2cConfig, I2cDriver};
@@ -165,6 +168,9 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
     let nvs = EspDefaultNvsPartition::take()
         .map_err(|e| warn!("NVS: {e}"))
         .ok();
+    if let Some(nvs) = nvs.clone() {
+        pairing_store::init(nvs);
+    }
     let settings = nvs.clone().and_then(|nvs| {
         EspDefaultNvs::new(nvs, SETTINGS, true)
             .map_err(|e| warn!("settings: {e}"))
@@ -210,7 +216,6 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
     };
 
     // Not fatal: the key unit's own functions work without the radio.
-    #[cfg(feature = "plaintext-link")]
     if let Err(e) = ble::start() {
         error!("BLE task not started: {e}");
     }
@@ -316,11 +321,7 @@ impl Platform for Board {
     }
 
     fn relay_hold(&mut self, held: bool) {
-        #[cfg(feature = "plaintext-link")]
         ble::hold(held);
-        // Without the link nothing is relayed.
-        #[cfg(not(feature = "plaintext-link"))]
-        let _ = held;
     }
 
     fn nonce(&mut self) -> [u8; 8] {
@@ -329,6 +330,24 @@ impl Platform for Board {
         // pseudo-random, which is enough to tell replies apart.
         unsafe { esp_idf_svc::sys::esp_fill_random(nonce.as_mut_ptr().cast(), nonce.len()) };
         nonce
+    }
+
+    fn secure_random(&mut self, out: &mut [u8]) -> Result<(), EntropyUnavailable> {
+        entropy::Random { wifi: self.net }.fill(out)
+    }
+
+    fn paired(&mut self) -> bool {
+        pairing_store::Stored.load().is_ok()
+    }
+
+    fn pair_save(&mut self, record: &PairingRecord) -> Result<(), String> {
+        pairing_store::Stored
+            .save(record)
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    fn link_pause(&mut self, paused: bool) {
+        ble::pause(paused);
     }
 
     fn net(&self) -> Option<Net> {

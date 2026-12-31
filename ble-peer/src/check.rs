@@ -10,7 +10,11 @@ use bridge_core::ctaphid::{
     init_request, Command, ErrorCode, Event, Exchange, ExchangeError, Fragmenter, InitResponse,
     Report, BROADCAST_CID, REPORT_LEN,
 };
+use bridge_core::link::PairingStore;
+use bridge_core::pairing::{HostStep, PairError, PairingHost, Refusal, Reports};
 use hidapi::{HidApi, HidDevice};
+
+use crate::local::{self, Urandom};
 
 /// The dongle's test identifiers.
 const VID: u16 = 0x1209;
@@ -21,6 +25,8 @@ const RECONNECT: Duration = Duration::from_secs(10);
 const QUIET: Duration = Duration::from_millis(700);
 /// Longer than the transaction needs at any connection interval.
 const WAIT: Duration = Duration::from_secs(3);
+/// Longer than the dongle waits for its button.
+const PAIR_WAIT: Duration = Duration::from_secs(35);
 
 /// What the other side is doing.
 #[derive(Clone, Copy)]
@@ -35,6 +41,52 @@ pub enum Case {
     Drop,
     /// `serve --late`, started afresh.
     Late,
+}
+
+/// Pairs with the dongle over USB, as the key unit does, and keeps the record.
+/// With `press` false the button must be left alone: the dongle has to refuse.
+pub fn pair(press: bool) -> Result<()> {
+    let dongle = Dongle::open()?;
+    let (mut host, begin) =
+        PairingHost::start(&mut Urandom).map_err(|_| "no random numbers on this computer")?;
+    dongle.send_all(begin)?;
+    let deadline = Instant::now() + PAIR_WAIT;
+    let mut report = [0; REPORT_LEN];
+    let mut asked = false;
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        let ms = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
+        if dongle.0.read_timeout(&mut report, ms)? != REPORT_LEN {
+            continue;
+        }
+        match host.on_report(&report) {
+            Ok(HostStep::Pending) => {}
+            Ok(HostStep::PressButton) => {
+                if !asked && press {
+                    println!(">>> Press and release BOOT on the dongle now (30 s)");
+                } else if !asked {
+                    println!(">>> Do NOT press BOOT: waiting 30 s for the dongle to refuse");
+                }
+                asked = true;
+            }
+            Ok(HostStep::Commit(reports)) => dongle.send_all(reports)?,
+            Ok(HostStep::Paired(record)) => {
+                if !press {
+                    return Err("FAIL paired (was BOOT pressed?)".into());
+                }
+                local::open()?
+                    .save(&record)
+                    .map_err(|e| format!("could not store the pairing: {e:?}"))?;
+                println!("PASS paired; record in {}", local::dir()?.display());
+                return Ok(());
+            }
+            Err(PairError::Refused(Refusal::NoButton)) if !press && asked => {
+                println!("PASS refused without the button");
+                return Ok(());
+            }
+            Err(e) => return Err(format!("FAIL pairing: {e:?}").into()),
+        }
+    }
+    Err("FAIL pairing: no answer from the dongle".into())
 }
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -62,6 +114,10 @@ impl Dongle {
         let mut report = [0; REPORT_LEN];
         while self.0.read_timeout(&mut report, 50)? > 0 {}
         Ok(())
+    }
+
+    fn send_all(&self, reports: Reports) -> Result<()> {
+        reports.iter().flatten().try_for_each(|r| self.send(r))
     }
 
     fn send(&self, report: &Report) -> Result<()> {

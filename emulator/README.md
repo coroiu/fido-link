@@ -68,6 +68,9 @@ END
 | `set store-fault on\|off` | settings cannot be stored |
 | `set pin DIGITS\|none`, `set retries N` | the fake YubiKey's PIN |
 | `set touch on` | touch the YubiKey |
+| `set dongle on\|off` | the dongle in the port, in place of the YubiKey |
+| `set dongle-button on\|off` | the dongle's BOOT button, for pairing |
+| `expect pairing SCENE\|none`, `expect paired on\|off` | the pairing screen; both boards paired |
 | `set cbor-mute on\|off` | it takes `INIT` but answers nothing else |
 | `computer` | the computer sends `CTAPHID_INIT` through the dongle and the relay |
 | `expect computer reply\|busy\|error\|nothing` | the oldest report it got back, which is then dropped |

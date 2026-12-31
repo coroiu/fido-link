@@ -17,7 +17,8 @@ use bridge_core::ctaphid::{
     error_packet, Capabilities, Command, ErrorCode, Fragmenter, InitResponse, Reassembler, Report,
     BROADCAST_CID, INIT_DATA_LEN,
 };
-use bridge_core::link::{Entropy, EntropyUnavailable};
+use bridge_core::link::{Entropy, EntropyUnavailable, PairingRecord, PairingStore};
+use bridge_core::pairing::{PairingDevice, Reports, SlotStore, Slots, IMAGE_LEN, SLOTS};
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::*;
 use embedded_hal::delay::DelayNs;
@@ -26,6 +27,7 @@ use fake_yubikey::{cred, Fake, Pipe};
 use key_unit_logic::app::{self, App, Net, Platform, UsbEvent};
 use key_unit_logic::input::Touch;
 use key_unit_logic::relay::KeyRelay;
+use key_unit_logic::scene::Scene;
 use key_unit_logic::screen::{Line, Screen, PANEL_HEIGHT, PANEL_WIDTH};
 use key_unit_logic::session::State;
 use key_unit_logic::settings::Settings;
@@ -123,6 +125,15 @@ pub struct World {
     pub cable: bool,
     /// A YubiKey is in the port.
     pub yubikey: bool,
+    /// The dongle is in the port; the YubiKey then is not.
+    pub dongle: bool,
+    /// The dongle's BOOT button is held down.
+    pub dongle_button: bool,
+    /// The pairing each board has stored.
+    pub key_pairing: MemorySlots,
+    pub dongle_pairing: MemorySlots,
+    /// The key unit keeps the link to the dongle down.
+    pub link_paused: bool,
     /// The YubiKey does not answer.
     pub mute: bool,
     /// What is on the YubiKey.
@@ -177,6 +188,11 @@ impl Default for World {
             registers,
             cable: false,
             yubikey: true,
+            dongle: false,
+            dongle_button: false,
+            key_pairing: MemorySlots::default(),
+            dongle_pairing: MemorySlots::default(),
+            link_paused: false,
             mute: false,
             key: fake_key(),
             cbor_mute: false,
@@ -258,6 +274,36 @@ fn fake_key() -> Fake {
         cred("github.com", "example", 64),
     ];
     key
+}
+
+/// A board's two slots for its pairing record.
+#[derive(Clone)]
+pub struct MemorySlots([[u8; IMAGE_LEN]; SLOTS]);
+
+impl Default for MemorySlots {
+    fn default() -> Self {
+        Self([[0; IMAGE_LEN]; SLOTS])
+    }
+}
+
+impl Slots for MemorySlots {
+    type Error = Infallible;
+
+    fn read(&mut self, slot: usize, out: &mut [u8; IMAGE_LEN]) -> Result<(), Infallible> {
+        *out = self.0[slot];
+        Ok(())
+    }
+
+    fn write(&mut self, slot: usize, image: &[u8; IMAGE_LEN]) -> Result<(), Infallible> {
+        self.0[slot] = *image;
+        Ok(())
+    }
+}
+
+impl MemorySlots {
+    pub fn paired(&mut self) -> bool {
+        SlotStore::new(self).load().is_ok()
+    }
 }
 
 /// The emulator's keys protect nothing.
@@ -366,6 +412,11 @@ struct Board {
     clock: Clock,
     started: bool,
     attached: bool,
+    /// What is attached is the dongle.
+    dongle_attached: bool,
+    /// The dongle's pairing firmware.
+    dongle: PairingDevice,
+    random: Counter,
     /// USB events not yet polled.
     events: VecDeque<UsbEvent<Infallible>>,
     /// The relay the firmware runs next to the control loop, as in a build with
@@ -401,36 +452,54 @@ impl Platform for Board {
         Ok(())
     }
 
-    /// A YubiKey enumerates while it is in the port and powered.
+    /// What is in the port enumerates while it is powered.
     fn usb_poll(&mut self) -> Option<UsbEvent<Infallible>> {
-        let present = {
+        let (present, dongle) = {
             let world = lock(&self.world);
-            self.started && world.yubikey && world.boosting()
+            let powered = self.started && world.boosting();
+            (powered && (world.yubikey || world.dongle), world.dongle)
         };
-        if present != self.attached {
-            self.attached = present;
-            if !present {
-                lock(&self.world).key.power_cycle();
-            }
-            if present {
-                self.relay.open();
-            } else {
-                let errors = self.relay.close();
-                lock(&self.world).to_computer.extend(errors);
-            }
-            if present {
-                self.events.push_back(UsbEvent::Attached(yubikey_lines()));
-                self.events.push_back(UsbEvent::FidoReady);
-            } else {
+        // Also swapped without being seen empty.
+        if present != self.attached || (present && dongle != self.dongle_attached) {
+            if self.attached {
+                if self.dongle_attached {
+                    self.dongle = PairingDevice::new();
+                } else {
+                    lock(&self.world).key.power_cycle();
+                    let errors = self.relay.close();
+                    lock(&self.world).to_computer.extend(errors);
+                }
                 self.events.clear();
                 self.events.push_back(UsbEvent::Gone);
+                self.attached = false;
+            } else {
+                self.attached = true;
+                self.dongle_attached = dongle;
+                if dongle {
+                    self.events.push_back(UsbEvent::Attached(dongle_lines()));
+                    self.events.push_back(UsbEvent::DongleReady);
+                } else {
+                    self.relay.open();
+                    self.events.push_back(UsbEvent::Attached(yubikey_lines()));
+                    self.events.push_back(UsbEvent::FidoReady);
+                }
             }
         }
         self.events.pop_front()
     }
 
     fn fido_send(&mut self, report: &Report) -> Result<(), Infallible> {
-        if self.attached && !lock(&self.world).mute {
+        if self.attached && self.dongle_attached {
+            let now = millis(self.now());
+            let mut slots = lock(&self.world).dongle_pairing.clone();
+            let reply = self
+                .dongle
+                .on_report(report, now, &mut SlotStore::new(&mut slots));
+            lock(&self.world).dongle_pairing = slots;
+            if let Some(reply) = reply {
+                self.dongle_sends(reply.reports);
+            }
+        } else if self.attached && !lock(&self.world).mute {
             if let Some(reply) = self.answer(report) {
                 // The relay sees every IN report, the key unit's own too.
                 if self.relay.from_usb(&reply, self.now()) {
@@ -504,6 +573,28 @@ impl Platform for Board {
         (self.clock.now().as_nanos() as u64).to_be_bytes()
     }
 
+    fn secure_random(&mut self, out: &mut [u8]) -> Result<(), EntropyUnavailable> {
+        self.random.fill(out)
+    }
+
+    fn paired(&mut self) -> bool {
+        lock(&self.world).key_pairing.paired()
+    }
+
+    fn pair_save(&mut self, record: &PairingRecord) -> Result<(), String> {
+        let mut world = lock(&self.world);
+        if world.store_fault {
+            return Err("fake storage fault".into());
+        }
+        SlotStore::new(&mut world.key_pairing)
+            .save(record)
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    fn link_pause(&mut self, paused: bool) {
+        lock(&self.world).link_paused = paused;
+    }
+
     fn net(&self) -> Option<Net> {
         let world = lock(&self.world);
         let up = world.wifi == Wifi::Up;
@@ -551,6 +642,23 @@ impl Platform for Board {
 }
 
 impl Board {
+    fn dongle_sends(&mut self, reports: Reports) {
+        self.events
+            .extend(reports.into_iter().flatten().map(UsbEvent::Report));
+    }
+
+    /// The dongle's clock and button.
+    fn dongle_tick(&mut self) {
+        if !self.attached || !self.dongle_attached {
+            return;
+        }
+        let now = millis(self.now());
+        let button = lock(&self.world).dongle_button;
+        if let Some(reply) = self.dongle.tick(now, button, &mut self.random) {
+            self.dongle_sends(reply.reports);
+        }
+    }
+
     /// What the BLE and USB client tasks do, apart from the control loop.
     fn relay_reports(&mut self) {
         loop {
@@ -599,6 +707,18 @@ impl Board {
             .ok()?
             .next()
     }
+}
+
+fn millis(time: Duration) -> u64 {
+    u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn dongle_lines() -> Vec<String> {
+    vec![
+        "1209:0001 class 00".into(),
+        "fido-link dongle".into(),
+        "if0 HID".into(),
+    ]
 }
 
 /// Screen lines for a made-up YubiKey 5 with OTP, FIDO and CCID.
@@ -670,6 +790,9 @@ impl Sim {
             clock: clock.clone(),
             started: false,
             attached: false,
+            dongle_attached: false,
+            dongle: PairingDevice::new(),
+            random: Counter(u8::try_from(lock(&world).boots % 100).unwrap_or(0) * 2),
             events: VecDeque::new(),
             relay: KeyRelay::new(),
             channels: 0,
@@ -704,6 +827,7 @@ impl Sim {
             }
         }
         self.board.relay_reports();
+        self.board.dongle_tick();
         self.app
             .step(&mut self.board, &mut self.pmu, &mut self.screen)
     }
@@ -723,6 +847,10 @@ impl Sim {
 
     pub fn session(&self) -> State {
         self.app.state()
+    }
+
+    pub fn pairing_scene(&self) -> Option<Scene> {
+        self.app.pairing_scene(self.board.now())
     }
 
     pub fn menu_title(&self) -> Option<&'static str> {

@@ -1,11 +1,12 @@
-//! **Development only:** the link to the dongle over BLE with no pairing and no
-//! encryption. Anyone in range advertising the service gets the requests meant
-//! for the authenticator.
+//! The link to the dongle over BLE: an encrypted tunnel keyed from the cable
+//! pairing ([`bridge_core::tunnel`]). There is no BLE bonding.
 //!
 //! The key unit is the central; see [`bridge_core::wire`] for the service.
-//! Reports pass straight between this module and the USB client task, not
-//! through the control loop, which is too slow for them. Payloads are never
-//! logged.
+//! Reports pass between this module and the USB client task, not through the
+//! control loop, which is too slow for them. Payloads are never logged.
+//!
+//! One task owns the tunnel: everything received is queued to it, which also
+//! keeps the crypto and the flash writes off the NimBLE host task.
 
 use std::future::{poll_fn, Future};
 use std::pin::pin;
@@ -15,7 +16,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::task::{Poll, Waker};
 use std::time::Duration;
 
-use bridge_core::wire::{self, Frame, WritePacer, MAX_FRAME_LEN};
+use bridge_core::tunnel::{Fault, Step, KEY_HANDSHAKE_TIMEOUT_MS};
+use bridge_core::wire::{self, WritePacer, MAX_PACKET_LEN};
 use esp32_nimble::utilities::BleUuid;
 use esp32_nimble::{BLEClient, BLEDevice, BLEError, BLERemoteCharacteristic, BLEScan};
 use esp_idf_svc::hal::task::block_on;
@@ -24,6 +26,7 @@ use key_unit_logic::fido::Report;
 use key_unit_logic::relay::{KeyRelay, QUEUE};
 use log::{info, warn};
 
+use crate::session::Session;
 use crate::usb_host;
 
 const SCAN_MS: i32 = 5000;
@@ -41,8 +44,20 @@ const SEND_WAIT: Duration = Duration::from_millis(10);
 const LIVENESS: Duration = Duration::from_millis(200);
 
 static RELAY: Mutex<KeyRelay> = Mutex::new(KeyRelay::new());
-/// Reports for the dongle.
-static TO_LINK: OnceLock<SyncSender<Report>> = OnceLock::new();
+/// Work for the link task.
+static TO_LINK: OnceLock<SyncSender<Message>> = OnceLock::new();
+/// The link stays down: a dongle is in the port.
+static PAUSED: AtomicBool = AtomicBool::new(false);
+
+enum Message {
+    /// A report for the dongle.
+    Out(Report),
+    /// One notification from it.
+    In {
+        bytes: [u8; MAX_PACKET_LEN],
+        len: u8,
+    },
+}
 
 fn relay() -> MutexGuard<'static, KeyRelay> {
     // Nothing panics while holding it, and a panic restarts the board.
@@ -51,7 +66,7 @@ fn relay() -> MutexGuard<'static, KeyRelay> {
 
 fn to_link(report: Report) {
     if let Some(queue) = TO_LINK.get() {
-        if queue.try_send(report).is_err() {
+        if queue.try_send(Message::Out(report)).is_err() {
             warn!("BLE queue full: report dropped");
         }
     }
@@ -59,14 +74,22 @@ fn to_link(report: Report) {
 
 /// Starts the task that finds the dongle and stays connected to it.
 pub fn start() -> std::io::Result<()> {
-    let (tx, rx) = mpsc::sync_channel(QUEUE);
+    // Both directions' longest message.
+    let (tx, rx) = mpsc::sync_channel(2 * QUEUE);
     if TO_LINK.set(tx).is_err() {
         return Ok(());
     }
     std::thread::Builder::new()
-        .stack_size(8192)
+        // X25519 and the handshake.
+        .stack_size(16 * 1024)
         .spawn(move || run(rx))
         .map(|_| ())
+}
+
+/// Drops the link and keeps it down, or lets it come back. For the control
+/// loop.
+pub fn pause(paused: bool) {
+    PAUSED.store(paused, Ordering::Release);
 }
 
 /// The FIDO interface is open. For the USB client task.
@@ -97,26 +120,39 @@ pub fn next_to_usb() -> Option<Report> {
     relay().next_to_usb(crate::uptime())
 }
 
-/// An IN report from the authenticator.
-pub fn from_usb(report: &Report) {
+/// An IN report from the authenticator. True if it is on its way to the
+/// computer.
+pub fn from_usb(report: &Report) -> bool {
     let owed = relay().from_usb(report, crate::uptime());
     if owed {
         to_link(*report);
     }
+    owed
 }
 
 /// Runs on the NimBLE host task.
 fn received(message: &[u8]) {
-    match Frame::decode(message) {
-        Ok(Frame::Report(report)) => {
-            let error = relay().from_link(report);
-            if let Some(error) = error {
-                to_link(error);
-            }
-            usb_host::wake();
+    let mut bytes = [0; MAX_PACKET_LEN];
+    let Some(to) = bytes.get_mut(..message.len()) else {
+        warn!("oversized message: {} bytes", message.len());
+        return;
+    };
+    to.copy_from_slice(message);
+    let len = message.len() as u8;
+    if let Some(queue) = TO_LINK.get() {
+        if queue.try_send(Message::In { bytes, len }).is_err() {
+            warn!("BLE queue full: message dropped");
         }
-        Err(e) => warn!("bad frame: {e:?}"),
     }
+}
+
+/// A report from the dongle, out of the tunnel.
+fn from_dongle(report: Report) {
+    let error = relay().from_link(report);
+    if let Some(error) = error {
+        to_link(error);
+    }
+    usb_host::wake();
 }
 
 #[derive(Debug)]
@@ -126,6 +162,10 @@ enum Error {
     SmallMtu(u16),
     Thread,
     Lost,
+    /// The dongle sent something the session does not allow.
+    Broken,
+    /// No session came of the handshake.
+    Handshake,
 }
 
 impl From<BLEError> for Error {
@@ -134,7 +174,7 @@ impl From<BLEError> for Error {
     }
 }
 
-fn run(queue: Receiver<Report>) {
+fn run(queue: Receiver<Message>) {
     block_on(async {
         let device = BLEDevice::take();
         if let Err(e) = device.set_preferred_mtu(256) {
@@ -144,6 +184,10 @@ fn run(queue: Receiver<Report>) {
         // may still be returning from its disconnect callback.
         let mut retired = None;
         loop {
+            if PAUSED.load(Ordering::Acquire) || !Session::wanted() {
+                std::thread::sleep(RETRY);
+                continue;
+            }
             if let Err(e) = session(device, &queue, &mut retired).await {
                 warn!("BLE link: {e:?}");
             }
@@ -162,7 +206,7 @@ fn uuid(value: u128) -> BleUuid {
 /// Finds the dongle and relays until the connection ends.
 async fn session(
     device: &mut BLEDevice,
-    queue: &Receiver<Report>,
+    queue: &Receiver<Message>,
     retired: &mut Option<BLEClient>,
 ) -> Result<(), Error> {
     let service = uuid(wire::SERVICE_UUID);
@@ -321,7 +365,7 @@ impl Drop for SetupLimit {
 async fn relay_over(
     client: &mut BLEClient,
     service: BleUuid,
-    queue: &Receiver<Report>,
+    queue: &Receiver<Message>,
     lost: &Lost,
 ) -> Result<(), Error> {
     let desc = client.desc()?;
@@ -338,21 +382,47 @@ async fn relay_over(
     // A write without response to a dongle that does not offer it is lost.
     let unconfirmed = to_dongle.can_write_no_response();
     let mut pacer = WritePacer::new();
-    info!("BLE link to the dongle up (unencrypted), MTU {mtu}");
+    info!("connected to the dongle, MTU {mtu}");
 
-    loop {
-        match queue.recv_timeout(LIVENESS) {
-            Ok(report) => {
-                let mut frame = [0; MAX_FRAME_LEN];
-                let bytes = Frame::Report(report).encode(&mut frame);
-                let confirm = pacer.confirm_next() || !unconfirmed;
-                send(to_dongle, bytes, confirm).await?;
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+    let mut tunnel = Session::new();
+    let mut out = [0; MAX_PACKET_LEN];
+    // One hello a connection: a dongle that already holds a session ignores a
+    // second one, so a failed handshake ends the connection.
+    let mut hello = true;
+    let deadline = crate::uptime() + Duration::from_millis(KEY_HANDSHAKE_TIMEOUT_MS);
+    while !lost.get() && !PAUSED.load(Ordering::Acquire) {
+        let mut len = None;
+        if !tunnel.is_up() && crate::uptime() >= deadline {
+            return Err(Error::Handshake);
         }
-        if lost.get() {
-            break;
+        if std::mem::take(&mut hello) {
+            len = tunnel.hello(&mut out);
+        } else {
+            match queue.recv_timeout(LIVENESS) {
+                // Dropped while the tunnel is not up.
+                Ok(Message::Out(report)) => len = tunnel.seal(&report, &mut out),
+                Ok(Message::In { bytes, len: n }) => {
+                    let message = bytes.get(..usize::from(n)).unwrap_or_default();
+                    match tunnel.receive(message, &mut out) {
+                        Ok(Step::Send(n)) => len = Some(n),
+                        Ok(Step::Up(n)) => {
+                            info!("BLE link to the dongle up");
+                            len = Some(n);
+                        }
+                        Ok(Step::Report(report)) => from_dongle(report),
+                        Ok(Step::Nothing) => {}
+                        Err(Fault::Restart) => return Err(Error::Handshake),
+                        Err(Fault::Broken) => return Err(Error::Broken),
+                        Err(Fault::Ignored) => warn!("message not taken"),
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        if let Some(bytes) = len.and_then(|n| out.get(..n)) {
+            let confirm = pacer.confirm_next() || !unconfirmed;
+            send(to_dongle, bytes, confirm).await?;
         }
     }
     info!("BLE link down");

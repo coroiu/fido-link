@@ -4,6 +4,7 @@
 use core::cell::RefCell;
 
 use bridge_core::ctaphid::{Report, REPORT_LEN};
+use bridge_core::pairing;
 use bridge_core::relay::{DongleRelay, FromHost, CHANNELS};
 use dongle::timing::{Point, Timeline};
 use embassy_futures::join::join3;
@@ -13,6 +14,8 @@ use embassy_sync::channel::Channel;
 use embassy_time::{with_timeout, Duration, Instant, Timer};
 use embassy_usb::class::hid::device::{HidReader, HidWriter};
 use esp_hal::usb::otg::embassy_usb_device::Driver;
+
+use crate::pairing::FROM_HOST;
 
 /// A full queue stops the computer's writes (the endpoint NAKs) this long
 /// before the report is dropped.
@@ -63,7 +66,7 @@ fn with<R>(f: impl FnOnce(&mut DongleRelay) -> R) -> R {
     RELAY.lock(|relay| f(&mut relay.borrow_mut()))
 }
 
-async fn to_host(report: Report) {
+pub async fn to_host(report: Report) {
     if with_timeout(QUEUE_TIMEOUT, TO_HOST.send(report))
         .await
         .is_err()
@@ -123,6 +126,13 @@ pub async fn usb<'d>(
             reader.ready().await;
             // Short reports and disabled endpoints: wait for the next one.
             if !matches!(reader.read(&mut report).await, Ok(REPORT_LEN)) {
+                continue;
+            }
+            // The dongle's own business, with or without a key unit.
+            if pairing::is_pairing(&report) {
+                if FROM_HOST.try_send(report).is_err() {
+                    log::warn!("pairing: report dropped");
+                }
                 continue;
             }
             record(Point::FromComputer);
