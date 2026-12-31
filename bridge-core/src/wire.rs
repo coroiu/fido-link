@@ -5,11 +5,12 @@
 //! authenticates, encrypts or counts. A development link sends them as they are.
 //!
 //! Over BLE the dongle is the peripheral and the key unit the central. One
-//! message is one GATT write or notification, delivered in order:
+//! message is one GATT write or notification, delivered in order. The key unit
+//! paces its writes with [`WritePacer`]:
 //!
 //! | Characteristic    | Direction | GATT operation      |
 //! |-------------------|-----------|---------------------|
-//! | [`TO_DONGLE_UUID`] | key unit to dongle | write with response |
+//! | [`TO_DONGLE_UUID`] | key unit to dongle | write, mostly without response |
 //! | [`TO_KEY_UUID`]    | dongle to key unit | notification        |
 
 use crate::ctaphid::{Report, REPORT_LEN};
@@ -31,6 +32,36 @@ pub const MAX_FRAME_LEN: usize = 1 + REPORT_LEN;
 pub const MAX_PACKET_LEN: usize = MAX_FRAME_LEN + DATA_OVERHEAD;
 /// Smallest ATT MTU that carries [`MAX_PACKET_LEN`]: 3 bytes go to ATT.
 pub const MIN_ATT_MTU: u16 = MAX_PACKET_LEN as u16 + 3;
+
+/// Most writes the central may have on the way: the last of them asks for a
+/// response. The dongle drops a write it has no room to queue, so this must not
+/// exceed its receive queue.
+pub const WRITE_WINDOW: u8 = 6;
+
+/// Which writes ask for a response. A write without one costs no round trip,
+/// but only a response says that the dongle has taken what was sent before it.
+/// One per connection.
+#[derive(Debug, Default)]
+pub struct WritePacer {
+    unconfirmed: u8,
+}
+
+impl WritePacer {
+    pub const fn new() -> Self {
+        Self { unconfirmed: 0 }
+    }
+
+    /// Whether the next write must ask for a response, and be waited for
+    /// before anything else is sent.
+    pub fn confirm_next(&mut self) -> bool {
+        self.unconfirmed += 1;
+        let confirm = self.unconfirmed >= WRITE_WINDOW;
+        if confirm {
+            self.unconfirmed = 0;
+        }
+        confirm
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Frame {
@@ -61,5 +92,27 @@ impl Frame {
             Some(_) => Err(FrameError::UnknownType),
             None => Err(FrameError::WrongLength),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_window_ends_in_a_confirmed_write() {
+        let mut pacer = WritePacer::new();
+        let mut unconfirmed = 0;
+        let mut confirmed = 0;
+        for _ in 0..10 * u32::from(WRITE_WINDOW) {
+            if pacer.confirm_next() {
+                confirmed += 1;
+                unconfirmed = 0;
+            } else {
+                unconfirmed += 1;
+                assert!(unconfirmed < WRITE_WINDOW);
+            }
+        }
+        assert_eq!(confirmed, 10);
     }
 }

@@ -5,9 +5,9 @@ use std::error::Error;
 use std::time::{Duration, Instant};
 
 use ble_peer::{Action, FakeKey, Fault};
-use bridge_core::wire;
+use bridge_core::wire::{self, WritePacer};
 use btleplug::api::{
-    Central, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType,
+    Central, CharPropFlags, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType,
 };
 use btleplug::platform::{Adapter, Manager, Peripheral};
 use futures::StreamExt;
@@ -77,6 +77,29 @@ fn characteristic(dongle: &Peripheral, uuid: u128) -> Result<Characteristic> {
         .ok_or_else(|| format!("the dongle has no characteristic {uuid}").into())
 }
 
+/// Writes frames to the dongle, paced as the key unit does it.
+struct Writer<'a> {
+    dongle: &'a Peripheral,
+    to_dongle: Characteristic,
+    pacer: WritePacer,
+}
+
+impl Writer<'_> {
+    async fn send(&mut self, frame: &[u8]) -> Result<()> {
+        let unconfirmed = self
+            .to_dongle
+            .properties
+            .contains(CharPropFlags::WRITE_WITHOUT_RESPONSE);
+        let kind = if self.pacer.confirm_next() || !unconfirmed {
+            WriteType::WithResponse
+        } else {
+            WriteType::WithoutResponse
+        };
+        timeout(STEP, self.dongle.write(&self.to_dongle, frame, kind)).await??;
+        Ok(())
+    }
+}
+
 async fn session(dongle: &Peripheral, key: &mut FakeKey) -> Result<()> {
     timeout(STEP, dongle.connect()).await??;
     timeout(STEP, dongle.discover_services()).await??;
@@ -85,14 +108,15 @@ async fn session(dongle: &Peripheral, key: &mut FakeKey) -> Result<()> {
     let mut notifications = dongle.notifications().await?;
     timeout(STEP, dongle.subscribe(&to_key)).await??;
     println!("connected");
+    let mut writer = Writer {
+        dongle,
+        to_dongle,
+        pacer: WritePacer::new(),
+    };
     let late = key.take_late();
     if !late.is_empty() {
         for reply in late {
-            timeout(
-                STEP,
-                dongle.write(&to_dongle, &reply, WriteType::WithResponse),
-            )
-            .await??;
+            writer.send(&reply).await?;
         }
         println!("late reply sent");
     }
@@ -135,11 +159,7 @@ async fn session(dongle: &Peripheral, key: &mut FakeKey) -> Result<()> {
             }
         };
         for reply in replies {
-            timeout(
-                STEP,
-                dongle.write(&to_dongle, &reply, WriteType::WithResponse),
-            )
-            .await??;
+            writer.send(&reply).await?;
         }
     }
 }

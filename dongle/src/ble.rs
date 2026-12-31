@@ -24,6 +24,10 @@ const SEND_ATTEMPTS: u8 = 100;
 
 type Bytes = heapless::Vec<u8, MAX_FRAME_LEN>;
 
+// The host drops a write that finds the queue full, so the key unit's window
+// must fit in it. The packet pool also holds the 8 outgoing packets.
+const _: () = assert!(wire::WRITE_WINDOW as usize <= trouble_host::config::L2CAP_RX_QUEUE_SIZE);
+
 #[gatt_server]
 struct Server {
     link: LinkService,
@@ -31,7 +35,7 @@ struct Server {
 
 #[gatt_service(uuid = wire::SERVICE_UUID)]
 struct LinkService {
-    #[characteristic(uuid = wire::TO_DONGLE_UUID, write)]
+    #[characteristic(uuid = wire::TO_DONGLE_UUID, write, write_without_response)]
     to_dongle: Bytes,
     #[characteristic(uuid = wire::TO_KEY_UUID, notify)]
     to_key: Bytes,
@@ -136,6 +140,7 @@ async fn serve(server: &Server<'_>, connection: &GattConnection<'_, '_, DefaultP
     let to_dongle = &server.link.to_dongle;
     let to_key = &server.link.to_key;
     let mut up = false;
+    log_params(connection.raw().params().conn_interval.as_micros());
     loop {
         // Nothing is taken off the queue before the key unit listens.
         let next = async {
@@ -169,6 +174,14 @@ async fn serve(server: &Server<'_>, connection: &GattConnection<'_, '_, DefaultP
                     Err(e) => log::warn!("GATT reply: {:?}", e),
                 }
             }
+            Either::First(GattConnectionEvent::ConnectionParamsUpdated {
+                conn_interval, ..
+            }) => log_params(conn_interval.as_micros()),
+            Either::First(GattConnectionEvent::DataLengthUpdated {
+                max_tx_octets,
+                max_rx_octets,
+                ..
+            }) => log::info!("data length: tx {}, rx {}", max_tx_octets, max_rx_octets),
             Either::First(_) => {}
             Either::Second(report) => {
                 if !notify(server, connection, &Frame::Report(report)).await {
@@ -187,6 +200,11 @@ async fn serve(server: &Server<'_>, connection: &GattConnection<'_, '_, DefaultP
         }
         up = ready;
     }
+}
+
+/// The connection interval decides the latency.
+fn log_params(interval_us: u64) {
+    log::info!("connection interval {} us", interval_us);
 }
 
 async fn notify(

@@ -43,6 +43,8 @@ trouble-host = { version = "0.8.0", default-features = false, features = [
     "default-packet-pool-size-16",
     "derive",
     "gatt",
+    # See `wire::WRITE_WINDOW`.
+    "l2cap-rx-queue-size-8",
     "peripheral",
 ], optional = true }
 
