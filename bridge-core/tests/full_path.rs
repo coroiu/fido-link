@@ -20,6 +20,7 @@ use bridge_core::tunnel::{DongleTunnel, Fault, KeyTunnel, Step, KEY_HANDSHAKE_TI
 use bridge_core::wire::MAX_PACKET_LEN;
 use key_unit_logic::relay::KeyRelay;
 use proptest::prelude::*;
+use proptest::test_runner::RngSeed;
 
 const CHANNELS: usize = 3;
 
@@ -526,14 +527,15 @@ impl Rig {
         self.key.open();
     }
 
-    fn repair(&mut self) {
+    /// Returns the key unit's end of the old pairing.
+    fn repair(&mut self) -> KeyTunnel<Flash> {
         // The cable to the dongle takes the authenticator's place.
         self.replug_yubikey();
         let (key, dongle) = pair(&mut self.entropy);
         self.disconnect();
         self.dongle_store = dongle;
         self.key_notices();
-        self.key_tunnel = KeyTunnel::new(key);
+        std::mem::replace(&mut self.key_tunnel, KeyTunnel::new(key))
     }
 
     fn apply(&mut self, op: &Op) {
@@ -563,7 +565,9 @@ impl Rig {
                 self.replug_yubikey();
             }
             Op::Replug => {}
-            Op::Repair => self.repair(),
+            Op::Repair => {
+                self.repair();
+            }
             Op::Lose(to_dongle) => {
                 self.queue(to_dongle).pop_front();
             }
@@ -741,8 +745,17 @@ fn run(ops: &[Op]) -> Rig {
     rig
 }
 
+/// The same cases on every run; `PROPTEST_RNG_SEED` picks others.
+fn config(cases: u32) -> ProptestConfig {
+    let mut config = ProptestConfig::with_cases(cases);
+    if config.rng_seed == RngSeed::Random {
+        config.rng_seed = RngSeed::Fixed(931_028);
+    }
+    config
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(192))]
+    #![proptest_config(config(192))]
 
     /// Disconnects, late replies, cancels, unplugging and re-pairing: every
     /// request is answered or refused, never with another's answer.
@@ -801,12 +814,16 @@ fn a_late_reply_after_a_reconnect_is_dropped_and_the_next_request_answered() {
     rig.key_notices();
     rig.dongle_notices();
     assert_eq!(rig.channels[0].awaiting, None);
-    // The answer is ready only now, before the cancel arrives.
-    rig.yubikey.work();
     rig.connect();
-    for _ in 0..8 {
-        rig.pump();
+    // Only the radio moves: the cancel has not reached the key.
+    for _ in 0..4 {
+        rig.key_receives();
+        rig.dongle_receives();
     }
+    assert!(rig.up());
+    // The old answer is ready now, with the next request already owed on the
+    // same channel.
+    rig.yubikey.work();
     rig.request(0, Kind::Info, 10);
     for _ in 0..20 {
         rig.pump();
@@ -842,7 +859,19 @@ fn old_messages_are_no_good_after_pairing_again() {
     let old = rig.air.len();
     let taken = rig.yubikey.taken.len();
 
-    rig.repair();
+    let mut old_key_unit = rig.repair();
+    // The dongle has forgotten the pairing before this one.
+    let mut out = [0; MAX_PACKET_LEN];
+    let n = old_key_unit.hello(&mut rig.entropy, &mut out).unwrap();
+    let hello = out[..n].to_vec();
+    let answer = DongleTunnel::new().receive(
+        &hello,
+        rig.now,
+        &mut rig.entropy,
+        &mut rig.dongle_store,
+        &mut out,
+    );
+    assert_eq!(answer, Err(Fault::Ignored));
     rig.dongle_notices();
     rig.connect();
     for _ in 0..8 {

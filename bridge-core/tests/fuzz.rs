@@ -24,6 +24,7 @@ use key_unit_logic::ccid::{BulkPipe, Ccid};
 use key_unit_logic::relay::{KeyRelay, QUEUE};
 use key_unit_logic::usb_desc;
 use proptest::prelude::*;
+use proptest::test_runner::RngSeed;
 
 struct Counter(u64);
 
@@ -217,8 +218,17 @@ impl BulkPipe for Reader {
     }
 }
 
+/// The same cases on every run; `PROPTEST_RNG_SEED` picks others.
+fn config(cases: u32) -> ProptestConfig {
+    let mut config = ProptestConfig::with_cases(cases);
+    if config.rng_seed == RngSeed::Random {
+        config.rng_seed = RngSeed::Fixed(931_028);
+    }
+    config
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
+    #![proptest_config(config(256))]
 
     #[test]
     fn radio_messages_into_fresh_tunnels(messages in prop::collection::vec(bytes(120), 0..20)) {
