@@ -123,6 +123,44 @@ impl Settings {
         }
     }
 
+    /// With a brightness from the computer: one of the menu's choices, or 0
+    /// for automatic.
+    pub fn with_brightness(self, percent: u8) -> Option<Self> {
+        let auto_brightness = percent == 0;
+        let brightness = if auto_brightness {
+            DEFAULT_BRIGHTNESS
+        } else {
+            BRIGHTNESS.contains(&percent).then_some(percent)?
+        };
+        Some(Self {
+            brightness,
+            auto_brightness,
+            ..self
+        })
+    }
+
+    /// With an idle time from the computer: one of the menu's choices.
+    pub fn with_screen_off(self, seconds: u16) -> Option<Self> {
+        SCREEN_OFF.contains(&seconds).then_some(Self {
+            screen_off_s: seconds,
+            ..self
+        })
+    }
+
+    pub fn with_approval_on(self) -> Self {
+        Self {
+            approval: true,
+            ..self
+        }
+    }
+
+    pub fn with_range_lock_on(self) -> Self {
+        Self {
+            range_lock: true,
+            ..self
+        }
+    }
+
     pub fn next_screen_off(self) -> Self {
         Self {
             screen_off_s: after(&SCREEN_OFF, self.screen_off_s),

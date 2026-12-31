@@ -19,9 +19,9 @@ const ALLOW: TouchButton = TouchButton::new(4, 92, 66, 30, Ink::Ok, Ink::Bg);
 const DENY: TouchButton = TouchButton::new(4, 132, 66, 22, Ink::Bad, Ink::Bg);
 /// How long a question that follows another ignores `ALLOW`: long enough to
 /// see that it is not the one that was being answered.
-const FOLLOW_ARM: Duration = Duration::from_secs(1);
+pub(crate) const FOLLOW_ARM: Duration = Duration::from_secs(1);
 /// A question this soon after the last one follows it.
-const FOLLOWS: Duration = Duration::from_secs(10);
+pub(crate) const FOLLOWS: Duration = Duration::from_secs(10);
 /// Characters of the site on a line, one fewer than fit so that a line that
 /// goes on can be marked, and lines of it.
 const SITE_COLUMNS: usize = 17;

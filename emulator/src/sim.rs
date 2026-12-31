@@ -12,6 +12,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use bridge_core::companion::{
+    decode_answer, Answer, DongleCompanion, FromPage, Inbox, Reports as CompanionReports,
+    Wifi as Network,
+};
 use bridge_core::ctap2::{Client, HidTransport};
 use bridge_core::ctaphid::{
     error_packet, Capabilities, Command, ErrorCode, Fragmenter, InitResponse, Packet, Reassembler,
@@ -30,6 +34,7 @@ use key_unit_logic::activity::Event;
 use key_unit_logic::app::{self, App, Net, Platform, UsbEvent};
 use key_unit_logic::approval::Ask;
 use key_unit_logic::ccid::{BulkPipe, Ccid};
+use key_unit_logic::companion::Change;
 use key_unit_logic::diagnostics::{self, Link};
 use key_unit_logic::health::{Radio, Turn};
 use key_unit_logic::input::{Button, Touch};
@@ -229,6 +234,15 @@ pub struct World {
     pub keepalives: usize,
     /// Relayed reports that reached the YubiKey.
     pub relayed: usize,
+    /// Requests the page has made of the dongle's vendor interface, not yet
+    /// taken by the dongle.
+    pub from_page: VecDeque<Report>,
+    /// What the dongle has answered the page.
+    pub to_page: VecDeque<Answer>,
+    /// The `WiFi` network the key unit has stored.
+    pub network: Option<Network>,
+    /// Times the menu settings have been written.
+    pub settings_stored: usize,
     /// Restart the firmware, as the RESET button does.
     pub reset: bool,
     /// In deep sleep: only GPIO12, GPIO16 and RESET do anything.
@@ -295,6 +309,10 @@ impl Default for World {
             touches: VecDeque::new(),
             from_computer: VecDeque::new(),
             drop_link: false,
+            from_page: VecDeque::new(),
+            to_page: VecDeque::new(),
+            network: None,
+            settings_stored: 0,
             to_computer: VecDeque::new(),
             keepalives: 0,
             relayed: 0,
@@ -640,6 +658,11 @@ struct Board {
     random: Counter,
     /// USB events not yet polled.
     events: VecDeque<UsbEvent<Infallible>>,
+    /// The dongle's companion channel: its rule, and what the key unit has not
+    /// taken yet.
+    companion: DongleCompanion,
+    to_key: VecDeque<Report>,
+    page: Inbox,
     /// The relay the firmware runs next to the control loop, as in a build with
     /// the BLE link.
     relay: KeyRelay,
@@ -747,6 +770,32 @@ impl Platform for Board {
                 self.events.push_back(UsbEvent::Report(reply));
             }
         }
+        Ok(())
+    }
+
+    fn companion_poll(&mut self) -> Option<Report> {
+        self.to_key.pop_front()
+    }
+
+    fn companion_send(&mut self, reports: CompanionReports) {
+        let now = millis(self.now());
+        for report in reports.iter().flatten() {
+            if let Some(answer) = self.companion.from_key(report, now) {
+                self.page_gets(answer);
+            }
+        }
+    }
+
+    fn wifi_set(&mut self) -> bool {
+        lock(&self.world).network.is_some()
+    }
+
+    fn store_wifi(&mut self, wifi: Option<&Network>) -> Result<(), String> {
+        let mut world = lock(&self.world);
+        if world.store_fault {
+            return Err("fake storage fault".into());
+        }
+        world.network = wifi.copied();
         Ok(())
     }
 
@@ -911,6 +960,7 @@ impl Platform for Board {
             .forget()
             .map_err(|e| format!("{e:?}"))?;
         world.forgotten = true;
+        world.network = None;
         Ok(())
     }
 
@@ -946,6 +996,7 @@ impl Platform for Board {
         );
         world.auto_brightness = Some(settings.auto_brightness().into());
         world.range_lock = Some(settings.range_lock().into());
+        world.settings_stored += 1;
         Ok(())
     }
 
@@ -1030,6 +1081,40 @@ impl Board {
         }
     }
 
+    fn page_gets(&mut self, reports: CompanionReports) {
+        for report in reports.iter().flatten() {
+            if let Some(message) = self.page.push(report) {
+                if let Some(answer) = decode_answer(message.as_bytes()) {
+                    lock(&self.world).to_page.push_back(answer);
+                }
+            }
+        }
+    }
+
+    /// The dongle's side of the companion channel.
+    fn companion_reports(&mut self) {
+        let now = millis(self.now());
+        let down = self.link_down() || lock(&self.world).signal.is_none();
+        if down {
+            self.to_key.clear();
+            if let Some(answer) = self.companion.link_down(now) {
+                self.page_gets(answer);
+            }
+        } else {
+            self.companion.link_up();
+        }
+        loop {
+            let Some(report) = lock(&self.world).from_page.pop_front() else {
+                break;
+            };
+            match self.companion.from_page(&report, now) {
+                FromPage::Nothing => {}
+                FromPage::Forward(reports) => self.to_key.extend(reports.into_iter().flatten()),
+                FromPage::Answer(reports) => self.page_gets(reports),
+            }
+        }
+    }
+
     fn computer_gets(&mut self, reports: impl IntoIterator<Item = Report>) {
         let mut world = lock(&self.world);
         reports.into_iter().for_each(|r| world.computer_gets(r));
@@ -1056,7 +1141,13 @@ impl Board {
     fn relay_reports(&mut self) {
         if std::mem::take(&mut lock(&self.world).drop_link) {
             self.relay.link_down(self.now());
+            let now = millis(self.now());
+            self.to_key.clear();
+            if let Some(answer) = self.companion.link_down(now) {
+                self.page_gets(answer);
+            }
         }
+        self.companion_reports();
         loop {
             let Some(report) = lock(&self.world).from_computer.pop_front() else {
                 break;
@@ -1225,6 +1316,9 @@ impl Sim {
             random: Counter(u8::try_from(lock(&world).boots % 100).unwrap_or(0) * 2),
             events: VecDeque::new(),
             relay: KeyRelay::new(),
+            companion: DongleCompanion::new(),
+            to_key: VecDeque::new(),
+            page: Inbox::new(),
             channels: 0,
             requests: Reassembler::new(),
             booted,
@@ -1334,6 +1428,10 @@ impl Sim {
 
     pub fn prompt(&self) -> Option<&Ask> {
         self.app.prompt()
+    }
+
+    pub fn question(&self) -> Option<&Change> {
+        self.app.question()
     }
 
     /// Whether the touch controller would be out of reset.

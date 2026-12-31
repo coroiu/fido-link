@@ -82,6 +82,14 @@ END
 | `set dongle-button on\|off` | the dongle's BOOT button, for pairing |
 | `expect pairing SCENE\|none`, `expect paired on\|off` | the pairing screen; both boards paired |
 | `expect paired key\|dongle on\|off` | one board's record |
+| `companion info`, `companion brightness PERCENT` (0 automatic), `companion screen-off SECONDS` | the settings page asks through the dongle's vendor interface; free, no question |
+| `companion approval on`, `companion range-lock on`, `companion wifi NAME [PASSWORD]`, `companion wifi clear` | a question on the key unit: hold `down 111 333; wait 3400; up` to confirm, `tap 111 429` to deny |
+| `companion approval off`, `companion range-lock off` | refused: only the menu switches them off |
+| `expect companion ok\|asking\|denied\|timeout\|interrupted\|busy\|not-allowed\|bad-request\|unsupported\|store-failed\|no-key-unit\|nothing` | the oldest answer the page got, which is then dropped |
+| `expect info WORDS` | the last `info` answer taken, such as `approval=on brightness=auto` |
+| `expect question approval\|range-lock\|wifi NAME\|wifi-clear\|none` | the question on screen |
+| `expect wifi NAME [PASSWORD]\|none` | the stored network; without a password, an open one |
+| `expect stored N` | times the menu settings have been written |
 | `set cbor-mute on\|off` | it takes `INIT` but answers nothing else |
 | `computer` | the computer sends `CTAPHID_INIT` through the dongle and the relay |
 | `computer register\|signin\|preflight SITE`, `computer reset`, `computer cancel` | CTAP2 requests from the computer; `preflight` is a silent one |
