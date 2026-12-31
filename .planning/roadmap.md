@@ -32,3 +32,8 @@ Added 2026-12-31. Starts after milestone 4; hardening (7) still goes last.
 ## Open questions (menu and PIN)
 - Do browsers and operating systems use built-in user verification instead of their own PIN box? Test before building PIN mode.
 - Entering PINs that contain letters.
+
+## Feature backlog (2026-12-31)
+To do: approve or deny on the key, auto-lock out of range, activity log, TOTP codes, typing the long-press output.
+Shelved: pairing several computers.
+Rejected: firmware updates over WiFi.
