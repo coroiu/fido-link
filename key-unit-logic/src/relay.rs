@@ -10,6 +10,11 @@
 //! While the key unit uses the authenticator itself, the relay is
 //! [held](KeyRelay::hold): requests are answered `CHANNEL_BUSY`, nothing is
 //! handed out and no reply is passed on.
+//!
+//! With approval on, which it is until
+//! [`set_approval`](KeyRelay::set_approval) says otherwise, a registration or
+//! sign-in is kept here until the user has [decided](KeyRelay::decide) on it:
+//! see [`crate::approval`].
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -20,6 +25,8 @@ use bridge_core::ctaphid::{
     TRANSACTION_TIMEOUT_MS,
 };
 use bridge_core::relay::{refusal, Outstanding};
+
+use crate::approval::{Ask, Gate, Gated};
 
 /// Reports held for the authenticator. The longest CTAPHID message is 129.
 pub const QUEUE: usize = 130;
@@ -37,6 +44,9 @@ fn cid(report: &Report) -> u32 {
 
 #[derive(Default)]
 pub struct KeyRelay {
+    /// Requests need no approval. Negated so that the default asks.
+    unasked: bool,
+    gate: Gate,
     /// The authenticator's FIDO interface can take reports.
     open: bool,
     /// The key unit is using the authenticator itself.
@@ -57,6 +67,8 @@ pub struct KeyRelay {
 impl KeyRelay {
     pub const fn new() -> Self {
         Self {
+            unasked: false,
+            gate: Gate::new(),
             open: false,
             held: false,
             to_usb: VecDeque::new(),
@@ -69,8 +81,9 @@ impl KeyRelay {
 
     /// A report from the dongle. Returns what to send back at once: an error
     /// when it cannot reach an authenticator, `CHANNEL_BUSY` while the relay is
-    /// held, or an error for an older request given up to make room.
-    pub fn from_link(&mut self, report: Report) -> Option<Report> {
+    /// held, or an error for an older request given up to make room. With
+    /// approval on, also the key unit's own answer to a request.
+    pub fn from_link(&mut self, report: Report, now: Duration) -> Option<Report> {
         if self.held {
             // `refusal` says which reports are answered at all.
             return refusal(&report).map(|_| error_packet(cid(&report), ErrorCode::CHANNEL_BUSY));
@@ -78,9 +91,84 @@ impl KeyRelay {
         if !self.open || self.to_usb.len() >= QUEUE {
             return refusal(&report);
         }
-        let dropped = self.outstanding.request(&report);
-        self.to_usb.push_back(report);
-        dropped
+        let gated = if self.unasked {
+            Gated::Pass
+        } else {
+            self.gate.take(&report, now)
+        };
+        match gated {
+            Gated::Pass => {
+                let dropped = self.outstanding.request(&report);
+                self.to_usb.push_back(report);
+                dropped
+            }
+            Gated::Reply(reply) => reply,
+            Gated::Answer(reply) => self.answer(reply),
+            Gated::Release(reports) => {
+                let dropped = reports.first().and_then(|r| self.outstanding.request(r));
+                self.enqueue(reports).or(dropped)
+            }
+            // Owed from now on, so that it is answered if the key goes away.
+            Gated::Hold(first) => self.outstanding.request(&first),
+        }
+    }
+
+    /// The key unit's own answer to a request that was owed one.
+    fn answer(&mut self, reply: Option<Report>) -> Option<Report> {
+        if let Some(reply) = &reply {
+            self.outstanding.response(reply);
+        }
+        reply
+    }
+
+    /// Queues a whole message, or returns the error for one there is no room
+    /// for.
+    fn enqueue(&mut self, reports: Vec<Report>) -> Option<Report> {
+        if self.to_usb.len() + reports.len() > QUEUE {
+            let error = reports.first().and_then(refusal);
+            if let Some(error) = &error {
+                self.outstanding.response(error);
+            }
+            return error;
+        }
+        self.to_usb.extend(reports);
+        None
+    }
+
+    /// Whether registrations and sign-ins have to be approved on the key unit.
+    pub fn set_approval(&mut self, on: bool) {
+        if self.unasked == on {
+            self.unasked = !on;
+            self.gate.clear();
+        }
+    }
+
+    /// What waits for the user, if anything.
+    pub fn asking(&self) -> Option<Ask> {
+        self.gate.asking()
+    }
+
+    /// The user's answer to [`asking`](Self::asking). `id` is the one that was
+    /// shown: an answer to a request that has gone does nothing. Returns what
+    /// to send to the dongle.
+    pub fn decide(&mut self, id: u32, allow: bool, now: Duration) -> Option<Report> {
+        let decided = self.gate.decide(id, allow, now);
+        match decided {
+            Gated::Release(reports) => self.enqueue(reports),
+            Gated::Answer(reply) => self.answer(reply),
+            Gated::Reply(reply) => reply,
+            Gated::Pass | Gated::Hold(_) => None,
+        }
+    }
+
+    /// Keepalives and timeouts of what waits for the user. Call at least every
+    /// [`KEEPALIVE_PERIOD`](crate::approval::KEEPALIVE_PERIOD) and send what it
+    /// returns to the dongle.
+    pub fn poll(&mut self, now: Duration) -> Option<Report> {
+        let report = self.gate.poll(now)?;
+        // Ends the wait, unless it is a keepalive.
+        self.outstanding.response(&report);
+        Some(report)
     }
 
     /// The next report for the OUT endpoint. Take one only when it is free.
@@ -119,6 +207,7 @@ impl KeyRelay {
         // As in `DongleRelay::from_key`: broadcast replies carry a nonce, and
         // several may be on their way at once, this board's own among them.
         self.sent.response(report);
+        self.gate.answered(report);
         let owed = self.outstanding.response(report);
         owed || cid == BROADCAST_CID
     }
@@ -154,6 +243,7 @@ impl KeyRelay {
     /// Drops everything queued and owed. Returns an error for each request the
     /// computer is waiting for.
     fn forget(&mut self) -> Vec<Report> {
+        self.gate.clear();
         self.to_usb.clear();
         self.cancels.clear();
         self.cancelled = Outstanding::new();
@@ -171,7 +261,8 @@ impl KeyRelay {
                     cancels.extend(reports.next());
                 }
             });
-        // What is still queued never left.
+        // What is still queued or waiting for the user never left.
+        self.gate.clear();
         self.outstanding = Outstanding::new();
         self.to_usb.clear();
     }
@@ -187,8 +278,10 @@ mod tests {
         init_request(5, &[1; 8])
     }
 
+    /// Without approval, whose tests are in `approval`.
     fn open() -> KeyRelay {
         let mut relay = KeyRelay::new();
+        relay.set_approval(false);
         relay.open();
         relay
     }
@@ -214,7 +307,7 @@ mod tests {
     /// A relay whose authenticator is working on `report` when the link drops.
     fn lost(report: Report) -> KeyRelay {
         let mut relay = open();
-        relay.from_link(report);
+        relay.from_link(report, T0);
         assert_eq!(relay.next_to_usb(T0), Some(report));
         relay.link_down(T0);
         relay
@@ -223,7 +316,7 @@ mod tests {
     #[test]
     fn refuses_without_an_authenticator() {
         let mut relay = KeyRelay::new();
-        assert_eq!(relay.from_link(request()), Some(other(5)));
+        assert_eq!(relay.from_link(request(), T0), Some(other(5)));
         assert_eq!(relay.next_to_usb(T0), None);
     }
 
@@ -233,9 +326,9 @@ mod tests {
         for i in 0..QUEUE {
             let mut report = request();
             report[63] = i as u8;
-            assert_eq!(relay.from_link(report), None);
+            assert_eq!(relay.from_link(report, T0), None);
         }
-        assert!(relay.from_link(request()).is_some());
+        assert!(relay.from_link(request(), T0).is_some());
         assert_eq!(relay.next_to_usb(T0).map(|r| r[63]), Some(0));
         assert_eq!(relay.next_to_usb(T0).map(|r| r[63]), Some(1));
     }
@@ -244,7 +337,7 @@ mod tests {
     fn only_owed_replies_are_passed_on() {
         let mut relay = open();
         assert!(!relay.from_usb(&cbor(0), T0));
-        relay.from_link(cbor(1));
+        relay.from_link(cbor(1), T0);
         assert!(!relay.from_usb(&message(6, Command::PING, &[])[0], T0));
         let response = message(5, Command::CBOR, &[0; 100]);
         assert!(relay.from_usb(&response[0], T0));
@@ -255,7 +348,7 @@ mod tests {
     #[test]
     fn removing_the_authenticator_answers_what_is_owed() {
         let mut relay = open();
-        relay.from_link(request());
+        relay.from_link(request(), T0);
         assert_eq!(relay.close(), [other(5)]);
         assert_eq!(relay.next_to_usb(T0), None);
         assert!(relay.close().is_empty());
@@ -273,8 +366,8 @@ mod tests {
     #[test]
     fn a_reused_channel_waits_for_the_cancelled_request() {
         let mut relay = lost(cbor(0xa));
-        assert_eq!(relay.from_link(cbor(0xb)), None);
-        relay.from_link(message(6, Command::PING, &[])[0]);
+        assert_eq!(relay.from_link(cbor(0xb), T0), None);
+        relay.from_link(message(6, Command::PING, &[])[0], T0);
         assert_eq!(relay.next_to_usb(T0), Some(cancel()));
         // Another channel passes the held one.
         assert_eq!(
@@ -297,7 +390,7 @@ mod tests {
         let mut relay = lost(message(5, Command::PING, &[0; 100])[0]);
         // Only `CBOR` is cancelled.
         assert_eq!(relay.next_to_usb(T0), None);
-        relay.from_link(cbor(0xb));
+        relay.from_link(cbor(0xb), T0);
         assert_eq!(relay.next_to_usb(T0), None);
         assert_eq!(relay.next_to_usb(T0 + DRAIN_TIMEOUT), Some(cbor(0xb)));
     }
@@ -305,10 +398,10 @@ mod tests {
     #[test]
     fn a_request_that_never_left_is_not_cancelled_or_waited_for() {
         let mut relay = open();
-        relay.from_link(cbor(0xa));
+        relay.from_link(cbor(0xa), T0);
         relay.link_down(T0);
         assert_eq!(relay.next_to_usb(T0), None);
-        relay.from_link(cbor(0xb));
+        relay.from_link(cbor(0xb), T0);
         assert_eq!(relay.next_to_usb(T0), Some(cbor(0xb)));
     }
 
@@ -317,9 +410,9 @@ mod tests {
         let mut relay = open();
         let ping = |c| message(c, Command::PING, &[])[0];
         for channel in 1..=CHANNELS as u32 {
-            assert_eq!(relay.from_link(ping(channel)), None);
+            assert_eq!(relay.from_link(ping(channel), T0), None);
         }
-        assert_eq!(relay.from_link(ping(100)), Some(other(1)));
+        assert_eq!(relay.from_link(ping(100), T0), Some(other(1)));
         assert!(!relay.from_usb(&ping(1), T0));
         assert!(relay.from_usb(&ping(2), T0));
         assert!(relay.from_usb(&ping(100), T0));
@@ -329,7 +422,7 @@ mod tests {
     fn every_broadcast_reply_is_passed_on() {
         let mut relay = open();
         for nonce in [1, 2] {
-            relay.from_link(init_request(BROADCAST_CID, &[nonce; 8]));
+            relay.from_link(init_request(BROADCAST_CID, &[nonce; 8]), T0);
         }
         // This board's own INIT, then the two the computer asked for.
         for nonce in [9, 1, 2] {
@@ -341,12 +434,12 @@ mod tests {
     fn a_queued_cancel_or_error_does_not_make_a_sent_request_unsent() {
         for queued in [cancel(), error_packet(5, ErrorCode::OTHER)] {
             let mut relay = open();
-            relay.from_link(cbor(0xa));
+            relay.from_link(cbor(0xa), T0);
             assert_eq!(relay.next_to_usb(T0), Some(cbor(0xa)));
-            relay.from_link(queued);
+            relay.from_link(queued, T0);
             relay.link_down(T0);
             assert_eq!(relay.next_to_usb(T0), Some(cancel()));
-            relay.from_link(cbor(0xb));
+            relay.from_link(cbor(0xb), T0);
             assert_eq!(relay.next_to_usb(T0), None);
             assert!(!relay.from_usb(&cbor(0xa), T0));
             assert_eq!(relay.next_to_usb(T0), Some(cbor(0xb)));
@@ -357,12 +450,12 @@ mod tests {
     #[test]
     fn a_queued_request_does_not_hide_the_sent_one_before_it() {
         let mut relay = open();
-        relay.from_link(cbor(0xa));
+        relay.from_link(cbor(0xa), T0);
         assert_eq!(relay.next_to_usb(T0), Some(cbor(0xa)));
-        relay.from_link(cbor(0xb));
+        relay.from_link(cbor(0xb), T0);
         relay.link_down(T0);
         assert_eq!(relay.next_to_usb(T0), Some(cancel()));
-        relay.from_link(cbor(0xc));
+        relay.from_link(cbor(0xc), T0);
         // Held until A is done, and A's reply goes nowhere.
         assert_eq!(relay.next_to_usb(T0), None);
         assert!(!relay.from_usb(&cbor(0xa), T0));
@@ -374,14 +467,14 @@ mod tests {
     fn a_busy_answer_on_the_same_channel_does_not_forget_the_request_before_it() {
         let mut relay = open();
         for tag in [0xa, 0xb, 0xc] {
-            relay.from_link(cbor(tag));
+            relay.from_link(cbor(tag), T0);
             assert_eq!(relay.next_to_usb(T0), Some(cbor(tag)));
         }
         assert!(relay.from_usb(&busy(5), T0));
         assert!(relay.from_usb(&busy(5), T0));
         relay.link_down(T0);
         assert_eq!(relay.next_to_usb(T0), Some(cancel()));
-        relay.from_link(cbor(0xd));
+        relay.from_link(cbor(0xd), T0);
         assert_eq!(relay.next_to_usb(T0), None);
         assert!(!relay.from_usb(&cbor(0xa), T0));
         assert_eq!(relay.next_to_usb(T0), Some(cbor(0xd)));
@@ -391,12 +484,12 @@ mod tests {
     fn a_busy_answer_after_the_link_dropped_leaves_the_drain() {
         let mut relay = open();
         for tag in [0xa, 0xb] {
-            relay.from_link(cbor(tag));
+            relay.from_link(cbor(tag), T0);
             assert_eq!(relay.next_to_usb(T0), Some(cbor(tag)));
         }
         relay.link_down(T0);
         assert_eq!(relay.next_to_usb(T0), Some(cancel()));
-        relay.from_link(cbor(0xc));
+        relay.from_link(cbor(0xc), T0);
         assert!(!relay.from_usb(&busy(5), T0));
         assert_eq!(relay.next_to_usb(T0), None);
         assert!(!relay.from_usb(&cbor(0xa), T0));
@@ -406,7 +499,7 @@ mod tests {
     #[test]
     fn a_busy_answer_to_the_only_request_ends_it() {
         let mut relay = open();
-        relay.from_link(cbor(0xa));
+        relay.from_link(cbor(0xa), T0);
         assert_eq!(relay.next_to_usb(T0), Some(cbor(0xa)));
         assert!(relay.from_usb(&busy(5), T0));
         assert!(!relay.from_usb(&cbor(0xa), T0));
@@ -419,7 +512,7 @@ mod tests {
     fn init_on_a_channel_replaces_the_request_on_it() {
         let mut relay = open();
         for report in [cbor(0xa), init_request(5, &[1; 8])] {
-            relay.from_link(report);
+            relay.from_link(report, T0);
             assert_eq!(relay.next_to_usb(T0), Some(report));
         }
         assert!(relay.from_usb(&busy(5), T0));
@@ -430,7 +523,7 @@ mod tests {
     fn a_later_request_that_is_not_refused_ends_the_channel_when_answered() {
         let mut relay = open();
         for tag in [0xa, 0xb] {
-            relay.from_link(cbor(tag));
+            relay.from_link(cbor(tag), T0);
             assert_eq!(relay.next_to_usb(T0), Some(cbor(tag)));
         }
         assert!(relay.from_usb(&cbor(0xb), T0));
@@ -441,7 +534,7 @@ mod tests {
     #[test]
     fn an_answered_request_is_not_cancelled() {
         let mut relay = open();
-        relay.from_link(cbor(0xa));
+        relay.from_link(cbor(0xa), T0);
         assert_eq!(relay.next_to_usb(T0), Some(cbor(0xa)));
         assert!(relay.from_usb(&cbor(0xa), T0));
         relay.link_down(T0);
@@ -459,11 +552,11 @@ mod tests {
         // Also once the authenticator is powered up again for the key unit.
         relay.open();
         let long = message(5, Command::CBOR, &[2; 100]);
-        assert_eq!(relay.from_link(long[0]), Some(busy(5)));
-        assert_eq!(relay.from_link(long[1]), None);
-        assert_eq!(relay.from_link(cancel()), None);
+        assert_eq!(relay.from_link(long[0], T0), Some(busy(5)));
+        assert_eq!(relay.from_link(long[1], T0), None);
+        assert_eq!(relay.from_link(cancel(), T0), None);
         let init = init_request(BROADCAST_CID, &[1; 8]);
-        assert_eq!(relay.from_link(init), Some(busy(BROADCAST_CID)));
+        assert_eq!(relay.from_link(init, T0), Some(busy(BROADCAST_CID)));
         assert_eq!(relay.next_to_usb(T0), None);
         // Neither the key unit's own replies nor anything else goes back.
         assert!(!relay.from_usb(&init, T0));
@@ -471,15 +564,15 @@ mod tests {
         // Removing the authenticator does not lift the hold.
         assert!(relay.close().is_empty());
         relay.open();
-        assert_eq!(relay.from_link(cbor(1)), Some(busy(5)));
+        assert_eq!(relay.from_link(cbor(1), T0), Some(busy(5)));
     }
 
     #[test]
     fn holding_ends_what_was_in_flight() {
         let mut relay = open();
-        relay.from_link(cbor(0xa));
+        relay.from_link(cbor(0xa), T0);
         assert_eq!(relay.next_to_usb(T0), Some(cbor(0xa)));
-        relay.from_link(message(6, Command::PING, &[])[0]);
+        relay.from_link(message(6, Command::PING, &[])[0], T0);
         assert_eq!(relay.hold(), [other(5), other(6)]);
         relay.open();
         assert_eq!(relay.next_to_usb(T0), None);
@@ -493,12 +586,12 @@ mod tests {
     #[test]
     fn holding_forgets_a_cancel_and_the_drain() {
         let mut relay = lost(cbor(0xa));
-        relay.from_link(cbor(0xb));
+        relay.from_link(cbor(0xb), T0);
         assert_eq!(relay.hold(), [other(5)]);
         relay.release();
         relay.open();
         assert_eq!(relay.next_to_usb(T0), None);
-        relay.from_link(cbor(0xc));
+        relay.from_link(cbor(0xc), T0);
         assert_eq!(relay.next_to_usb(T0), Some(cbor(0xc)));
     }
 
@@ -508,10 +601,10 @@ mod tests {
         relay.hold();
         relay.release();
         // Its removal has not been reported yet.
-        assert_eq!(relay.from_link(cbor(0xa)), Some(other(5)));
+        assert_eq!(relay.from_link(cbor(0xa), T0), Some(other(5)));
         assert_eq!(relay.next_to_usb(T0), None);
         relay.open();
-        assert_eq!(relay.from_link(cbor(0xb)), None);
+        assert_eq!(relay.from_link(cbor(0xb), T0), None);
         assert_eq!(relay.next_to_usb(T0), Some(cbor(0xb)));
     }
 
@@ -522,7 +615,7 @@ mod tests {
         dongle.link_up();
         for report in [a, b] {
             assert_eq!(dongle.from_host(&report), FromHost::Forward(None));
-            key.from_link(report);
+            key.from_link(report, T0);
             assert_eq!(key.next_to_usb(T0), Some(report));
         }
         for reply in [busy(5), cbor(0xaa)] {
@@ -538,7 +631,7 @@ mod tests {
         let (mut dongle, mut key) = (DongleRelay::new(), open());
         dongle.link_up();
         assert_eq!(dongle.from_host(&a), FromHost::Forward(None));
-        key.from_link(a);
+        key.from_link(a, T0);
         assert_eq!(key.next_to_usb(T0), Some(a));
 
         assert_eq!(dongle.link_down().count(), 1);
@@ -547,7 +640,7 @@ mod tests {
 
         dongle.link_up();
         assert_eq!(dongle.from_host(&b), FromHost::Forward(None));
-        key.from_link(b);
+        key.from_link(b, T0);
         assert_eq!(key.next_to_usb(T0), None);
         assert!(!key.from_usb(&a, T0));
         assert_eq!(key.next_to_usb(T0), Some(b));

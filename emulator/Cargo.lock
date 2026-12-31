@@ -452,6 +452,7 @@ dependencies = [
  "fake-yubikey",
  "key-unit-logic",
  "log",
+ "minicbor",
  "minifb",
  "png",
 ]

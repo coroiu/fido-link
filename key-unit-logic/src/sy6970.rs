@@ -10,6 +10,7 @@
 //! that has no accessor, the register-compatible BQ25896 datasheet. None of it
 //! is verified on hardware.
 
+use alloc::boxed::Box;
 use embedded_hal::delay::DelayNs;
 use embedded_hal::i2c::I2c;
 
@@ -98,6 +99,7 @@ pub struct Sy6970<I, D> {
     configured: bool,
     /// Charging is only switched on while the current limits are set.
     charger_limited: bool,
+    before_off: Option<Box<dyn FnMut()>>,
 }
 
 impl<I: I2c, D: DelayNs> Sy6970<I, D> {
@@ -109,7 +111,14 @@ impl<I: I2c, D: DelayNs> Sy6970<I, D> {
             maybe_on: true,
             configured: false,
             charger_limited: false,
+            before_off: None,
         }
+    }
+
+    /// Runs `hook` before every switch-off of 5V, ahead of the first transfer
+    /// of it: for whatever else is on the bus and could jam it.
+    pub fn before_off(&mut self, hook: impl FnMut() + 'static) {
+        self.before_off = Some(Box::new(hook));
     }
 
     /// True until the 5V output has been confirmed off.
@@ -153,6 +162,9 @@ impl<I: I2c, D: DelayNs> Sy6970<I, D> {
     /// Switches 5V off and confirms it by reading back. Charging goes back on
     /// if the current limits are set, and off otherwise.
     pub fn disable_5v(&mut self) -> Result<(), Error<I::Error>> {
+        if let Some(hook) = self.before_off.as_mut() {
+            hook();
+        }
         let charge = if self.charger_limited {
             POWER_CHARGE
         } else {
@@ -256,6 +268,8 @@ mod tests {
         dead: bool,
         /// Writes that clear the boost bit are silently lost.
         stuck_on: bool,
+        /// Set while something else is live on the bus.
+        other_live: Option<alloc::rc::Rc<core::cell::Cell<bool>>>,
     }
 
     impl Fake {
@@ -271,6 +285,7 @@ mod tests {
                 dies_after_otg: false,
                 dead: false,
                 stuck_on: false,
+                other_live: None,
             }
         }
 
@@ -286,6 +301,7 @@ mod tests {
     impl I2c for Fake {
         fn transaction(&mut self, addr: u8, ops: &mut [Operation<'_>]) -> Result<(), ErrorKind> {
             assert_eq!(addr, ADDRESS);
+            assert!(self.other_live.as_ref().is_none_or(|live| !live.get()));
             if self.dead {
                 return Err(ErrorKind::Other);
             }
@@ -322,6 +338,29 @@ mod tests {
 
     fn pmu(fake: Fake) -> Sy6970<Fake, NoDelay> {
         Sy6970::new(fake, NoDelay)
+    }
+
+    #[test]
+    fn the_bus_is_cleared_before_every_switch_off() {
+        use alloc::rc::Rc;
+        use core::cell::Cell;
+
+        let mut p = pmu(Fake::new());
+        p.enable_5v().unwrap();
+        // Something else is on the bus: the fake PMU fails the test on any
+        // transfer before the hook has put it away.
+        let live = Rc::new(Cell::new(true));
+        p.i2c.other_live = Some(live.clone());
+        let hook = live.clone();
+        p.before_off(move || hook.set(false));
+        // The write and the read-back.
+        p.disable_5v().unwrap();
+        assert!(!p.maybe_on());
+        // Also when the bus then fails.
+        live.set(true);
+        p.i2c.dead = true;
+        assert!(p.disable_5v().is_err());
+        assert!(!live.get());
     }
 
     #[test]

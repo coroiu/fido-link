@@ -5,12 +5,18 @@ use std::error::Error;
 use std::path::Path;
 use std::time::Duration;
 
-use bridge_core::ctaphid::{init_request, Command, ErrorCode, Packet, Report, BROADCAST_CID};
+use bridge_core::approval::Operation;
+use bridge_core::ctap2::Status;
+use bridge_core::ctaphid::{
+    init_request, Command, ErrorCode, Fragmenter, Packet, Report, BROADCAST_CID,
+};
 use embedded_graphics::geometry::Point;
+use key_unit_logic::approval::Name;
 use key_unit_logic::input::{Button, Touch};
 use key_unit_logic::menu::SETTLE_TIME;
 
 use crate::png_file;
+use crate::request;
 use crate::sim::{lock, Image, Sim, Wifi, HEIGHT, WIDTH};
 use fake_yubikey::sha;
 
@@ -71,6 +77,13 @@ impl Script {
                 println!("wrote {path}");
             }
             ["computer"] => self.computer_sends(),
+            ["computer", "register", site] => self.computer_cbor(&request::registration(site)?)?,
+            ["computer", "signin", site] => self.computer_cbor(&request::assertion(site, true)?)?,
+            ["computer", "preflight", site] => {
+                self.computer_cbor(&request::assertion(site, false)?)?
+            }
+            ["computer", "reset"] => self.computer_cbor(&[0x07])?,
+            ["computer", "cancel"] => self.computer_message(Command::CANCEL, &[])?,
             ["update"] => {
                 lock(&self.sim.world).image = Image::Installed;
                 self.sim.advance(Duration::from_millis(PRESS_MS));
@@ -124,6 +137,44 @@ impl Script {
                     return Err(format!("{count} relayed reports reached the YubiKey").into());
                 }
             }
+            ["expect", "prompt", ..] => {
+                let wanted = words[2..].join(" ");
+                let got = match self.sim.prompt() {
+                    None => "none".into(),
+                    Some(ask) => {
+                        let operation = match ask.operation {
+                            Operation::Register => "register",
+                            Operation::SignIn => "signin",
+                            Operation::Reset => "reset",
+                        };
+                        match &ask.site {
+                            Name::Domain(site) => format!("{operation} {site}"),
+                            Name::Hash(_) => format!("{operation} u2f"),
+                            Name::Key => operation.into(),
+                        }
+                    }
+                };
+                if got != wanted {
+                    return Err(format!("prompt is {got}, not {wanted}").into());
+                }
+            }
+            ["expect", "touch", value] => {
+                let on = self.sim.wants_touch();
+                if on != switch(value)? {
+                    return Err(format!("touch is {}", if on { "on" } else { "off" }).into());
+                }
+            }
+            ["expect", "bus", "clean"] => {
+                let count = lock(&self.sim.world).off_with_touch_live;
+                if count != 0 {
+                    return Err(format!("5V switched off {count} times with touch live").into());
+                }
+            }
+            ["expect", "keepalives"] => {
+                if std::mem::take(&mut lock(&self.sim.world).keepalives) == 0 {
+                    return Err("the computer got no keepalive".into());
+                }
+            }
             ["expect", "5v", value] => {
                 let on = lock(&self.sim.world).five_volts();
                 if on != switch(value)? {
@@ -174,6 +225,22 @@ impl Script {
         let request = init_request(BROADCAST_CID, &[0xC0; 8]);
         lock(&self.sim.world).from_computer.push_back(request);
         self.sim.advance(Duration::from_millis(PRESS_MS));
+    }
+
+    /// A message from the computer through the dongle, on channel
+    /// [`request::CHANNEL`].
+    fn computer_message(&mut self, command: Command, data: &[u8]) -> Result<(), Box<dyn Error>> {
+        let reports =
+            Fragmenter::new(request::CHANNEL, command, data).map_err(|_| "message too long")?;
+        lock(&self.sim.world).from_computer.extend(reports);
+        // Longer than a new question ignores fingers for.
+        self.sim
+            .advance(SETTLE_TIME + Duration::from_millis(PRESS_MS));
+        Ok(())
+    }
+
+    fn computer_cbor(&mut self, data: &[u8]) -> Result<(), Box<dyn Error>> {
+        self.computer_message(Command::CBOR, data)
     }
 
     fn down(&mut self, at: Point) -> Result<(), Box<dyn Error>> {
@@ -310,6 +377,16 @@ fn reply_name(report: &Report) -> &'static str {
         } => match data.first() {
             Some(&code) if code == ErrorCode::CHANNEL_BUSY.0 => "busy",
             _ => "error",
+        },
+        Packet::Init {
+            command: Command::CBOR,
+            data,
+            ..
+        } => match Status(data[0]) {
+            Status::OPERATION_DENIED => "denied",
+            Status::USER_ACTION_TIMEOUT => "timeout",
+            Status::KEEPALIVE_CANCEL => "cancelled",
+            _ => "reply",
         },
         _ => "reply",
     }
@@ -1097,6 +1174,155 @@ mod tests {
             &mut script(),
             "set dongle on; set cable on; press power; wait 2000; expect 5v off; \
              expect text REFUSED; expect pairing none",
+        );
+    }
+
+    /// 5V on, the YubiKey open to the computer.
+    /// The first reply answers the key unit's own `INIT`: broadcasts all go back.
+    const RELAYING: &str = "press power; wait 200; expect computer reply; expect computer nothing";
+    const ALLOW: &str = "tap 111 320";
+    const DENY: &str = "tap 111 430";
+
+    fn relaying() -> Script {
+        let mut script = script();
+        run(&mut script, RELAYING);
+        script
+    }
+
+    #[test]
+    fn a_sign_in_waits_for_a_tap() {
+        let mut script = relaying();
+        run(&mut script, "expect touch off; computer signin webauthn.io");
+        run(
+            &mut script,
+            "expect prompt signin webauthn.io; expect touch on; expect keepalives; \
+             expect computer nothing; expect relayed 0; wait 5000; expect keepalives; \
+             expect relayed 0",
+        );
+        run(&mut script, ALLOW);
+        run(
+            &mut script,
+            "expect prompt none; expect relayed 1; expect computer reply; expect touch off; \
+             expect 5v on",
+        );
+    }
+
+    #[test]
+    fn deny_and_silence_refuse_a_registration() {
+        let mut script = relaying();
+        run(&mut script, "computer register github.com");
+        run(&mut script, "expect prompt register github.com");
+        run(&mut script, DENY);
+        run(
+            &mut script,
+            "expect computer denied; expect prompt none; expect relayed 0; expect 5v on",
+        );
+        run(
+            &mut script,
+            "wait 3000; computer register github.com; wait 31000; expect computer timeout; \
+             expect prompt none; expect relayed 0",
+        );
+    }
+
+    #[test]
+    fn nothing_is_asked_for_a_moment_after_a_denial() {
+        let mut script = relaying();
+        run(&mut script, "computer signin webauthn.io");
+        run(&mut script, DENY);
+        run(
+            &mut script,
+            "expect computer denied; computer signin webauthn.io; expect computer denied; \
+             expect prompt none; computer reset; expect computer denied; expect relayed 0; \
+             wait 3000; computer reset; expect prompt reset",
+        );
+    }
+
+    #[test]
+    fn a_button_denies_and_the_power_button_still_switches_5v_off() {
+        let mut script = relaying();
+        run(
+            &mut script,
+            "computer signin webauthn.io; press demo; expect computer denied; expect 5v on; \
+             expect relayed 0; wait 3000; computer signin webauthn.io; expect touch on; \
+             press power; expect computer denied; expect 5v off; expect relayed 0; \
+             expect bus clean",
+        );
+    }
+
+    #[test]
+    fn requests_that_keep_coming_cannot_keep_5v_on() {
+        let mut script = relaying();
+        run(
+            &mut script,
+            "computer signin a.example; computer cancel; computer signin b.example; \
+             press power; expect 5v off; expect bus clean",
+        );
+    }
+
+    #[test]
+    fn a_question_that_replaces_another_is_not_allowed_by_the_same_tap() {
+        let mut script = relaying();
+        run(
+            &mut script,
+            "computer signin webauthn.io; computer cancel; expect computer cancelled; \
+             computer signin evil.example",
+        );
+        run(&mut script, ALLOW);
+        run(
+            &mut script,
+            "expect prompt signin evil.example; expect relayed 0; wait 1000",
+        );
+        run(&mut script, ALLOW);
+        run(&mut script, "expect prompt none; expect relayed 1");
+    }
+
+    #[test]
+    fn a_key_that_leaves_during_a_question_is_switched_off_with_touch_held() {
+        run(
+            &mut relaying(),
+            "computer signin webauthn.io; expect touch on; set yubikey off; expect 5v off; \
+             expect bus clean",
+        );
+    }
+
+    #[test]
+    fn a_silent_pre_flight_does_not_ask() {
+        run(
+            &mut relaying(),
+            "computer preflight webauthn.io; expect prompt none; expect relayed 1; \
+             expect computer reply",
+        );
+    }
+
+    #[test]
+    fn the_computer_can_cancel_and_the_key_can_leave() {
+        let mut script = relaying();
+        run(
+            &mut script,
+            "computer signin webauthn.io; computer cancel; expect computer cancelled; \
+             expect prompt none; computer signin webauthn.io; set yubikey off; \
+             expect computer error; expect prompt none; expect 5v off; expect relayed 0",
+        );
+    }
+
+    #[test]
+    fn nothing_is_asked_with_5v_off() {
+        run(
+            &mut script(),
+            "computer signin webauthn.io; expect computer error; expect prompt none; \
+             expect 5v off; expect relayed 0",
+        );
+    }
+
+    #[test]
+    fn approval_can_be_switched_off_in_the_menu_and_stays_off() {
+        let mut script = script();
+        run(&mut script, "tap 111 240; tap 111 81; tap 111 381; reset");
+        run(&mut script, RELAYING);
+        run(
+            &mut script,
+            "computer signin webauthn.io; expect prompt none; expect relayed 1; \
+             expect computer reply",
         );
     }
 }

@@ -16,12 +16,14 @@ use embedded_hal::delay::DelayNs;
 use embedded_hal::i2c::I2c;
 use log::{error, info, warn};
 
+use crate::approval::Ask;
 use crate::demo::{self, Action, Demo, Supply};
 use crate::devmode::{self, LongPress, Trial, Verdict};
 use crate::fido::{Expired, InitProbe, Outcome, Report};
 use crate::input::{Button, Touch};
 use crate::menu::{Command, Info, Menu};
 use crate::pairing;
+use crate::prompt::Prompt;
 use crate::scene::{Scene, TICK_MS};
 use crate::screen::{Line, Screen};
 use crate::session::{self, Event, OffReason, State};
@@ -129,6 +131,13 @@ pub trait Platform {
     /// ([`KeyRelay::hold`](crate::relay::KeyRelay::hold)) or lets them through
     /// again. Held from before a job's 5V is switched on until it is off again.
     fn relay_hold(&mut self, held: bool);
+    /// Whether the relay has the user approve registrations and sign-ins
+    /// ([`KeyRelay::set_approval`](crate::relay::KeyRelay::set_approval)).
+    fn relay_approval(&mut self, on: bool);
+    /// What the relay waits for the user on, if anything.
+    fn asking(&mut self) -> Option<Ask>;
+    /// The user's answer to the request with that `id`, without blocking.
+    fn decide(&mut self, id: u32, allow: bool);
     /// Random bytes to tell our replies from others. Not for keys.
     fn nonce(&mut self) -> [u8; 8];
     /// Random bytes for keys, or an error while none can be made.
@@ -253,6 +262,12 @@ pub struct App {
     command: Option<Command>,
     /// The YubiKey job in progress.
     run: Option<Run>,
+    /// A request from the computer is on screen, waiting for the user.
+    prompt: Option<Prompt>,
+    /// When a question was last on screen.
+    asked_at: Option<Duration>,
+    /// What the relay was last told about approval.
+    approval_told: Option<bool>,
     /// A dongle is in the port.
     pairing: Option<pairing::Flow>,
     /// Until when the failure of a pairing cut off by unplugging is shown.
@@ -305,6 +320,9 @@ impl App {
             settings: boot.settings,
             command: None,
             run: None,
+            prompt: None,
+            asked_at: None,
+            approval_told: None,
             pairing: None,
             cut_off: None,
             paired: None,
@@ -327,11 +345,17 @@ impl App {
 
     /// A touch on the screen. A tap opens the menu; like the demo, it is only
     /// there while 5V is confirmed off, and it does not cover a warning. A
-    /// contact that starts on a dark screen only lights it.
+    /// contact that starts on a dark screen only lights it. While a request
+    /// waits for approval, a tap answers it.
     pub fn touch(&mut self, touch: Touch) {
         self.touched = true;
         if let Touch::Down(_) = touch {
             self.waking = self.asleep;
+        }
+        // Only up with 5V on, when the screen is never dark.
+        if let Some(prompt) = self.prompt.as_mut() {
+            prompt.touch(touch);
+            return;
         }
         if self.waking || !self.menu_allowed || self.run.is_some() {
             return;
@@ -347,6 +371,9 @@ impl App {
     /// The finger is gone without an `Up`: a held confirmation must not count.
     pub fn touch_lost(&mut self) {
         self.menu.cancel_contact();
+        if let Some(prompt) = self.prompt.as_mut() {
+            prompt.touch_lost();
+        }
     }
 
     fn take(&mut self, command: Command) {
@@ -359,9 +386,19 @@ impl App {
     }
 
     /// Whether the touch controller may run: only with 5V confirmed off, so
-    /// that it cannot disturb the PMU's bus while 5V is on.
+    /// that it cannot disturb the PMU's bus while 5V is on. The exception is a
+    /// request waiting for approval, which can only happen with 5V on; the PMU
+    /// driver then puts it back in reset before it switches 5V off
+    /// ([`Sy6970::before_off`]).
     pub fn wants_touch<I: I2c, D: DelayNs>(&self, pmu: &Sy6970<I, D>) -> bool {
-        self.state == State::Off && !pmu.maybe_on() && self.reboot.is_none() && self.run.is_none()
+        let off = self.state == State::Off && !pmu.maybe_on() && self.run.is_none();
+        let asking = self.state != State::Off && self.prompt.is_some();
+        (off || asking) && self.reboot.is_none()
+    }
+
+    /// What is on screen waiting for approval, if anything.
+    pub fn prompt(&self) -> Option<&Ask> {
+        self.prompt.as_ref().map(Prompt::ask)
     }
 
     fn info(&self) -> Info {
@@ -418,6 +455,13 @@ impl App {
             self.toggle_dev_mode(board, screen);
         }
         self.obey(board, screen);
+        if self.approval_told != Some(self.settings.approval()) {
+            self.approval_told = Some(self.settings.approval());
+            board.relay_approval(self.settings.approval());
+        }
+        if let Some((id, allow)) = self.prompt.as_mut().and_then(Prompt::take_tap) {
+            board.decide(id, allow);
+        }
         match board.net() {
             Some(net) if net.installed => self.reboot = Some("Update installed: restarting"),
             Some(net) if devmode::stalled(net.last_beat, now) => {
@@ -443,6 +487,14 @@ impl App {
         // No switching on while the last switch-off is unconfirmed, or with a
         // reboot due.
         let action = match self.reboot {
+            // Only the touchscreen allows. Either button denies, and GPIO12
+            // still switches 5V off.
+            None if self.prompt.is_some() && (clicked[0] || clicked[1]) => {
+                if let Some(prompt) = self.prompt.as_ref() {
+                    board.decide(prompt.ask().id, false);
+                }
+                clicked[Button::Power as usize].then_some(Action::PowerOff)
+            }
             // The dongle's screens have the buttons to themselves.
             None if self.pairing.is_some() => self.pairing_buttons(board, screen, clicked, now),
             None if !cancel && self.run.is_none() => demo::action(
@@ -586,12 +638,28 @@ impl App {
                 KeyOutcome::Failed(Failure::Cancelled { unknown }),
             );
         }
+        // Like the menu, a question gives way to a warning and a coming reboot.
+        let ask = if self.state != State::Off
+            && self.reboot.is_none()
+            && !warning
+            && self.run.is_none()
+            && self.pairing.is_none()
+        {
+            board.asking()
+        } else {
+            None
+        };
+        self.prompt = Prompt::follow(self.prompt.take(), ask, self.asked_at, now);
+        if self.prompt.is_some() {
+            self.asked_at = Some(now);
+        }
         self.menu_allowed =
             (supply == Supply::Ready || self.run.is_some()) && self.reboot.is_none() && !warning;
         if !self.menu_allowed {
             self.menu.close();
         }
-        self.light(board, supply, input || warning || self.run.is_some(), now);
+        let keep_lit = input || warning || self.run.is_some() || self.prompt.is_some();
+        self.light(board, supply, keep_lit, now);
         if self.asleep {
             self.menu.lock();
         }
@@ -612,7 +680,9 @@ impl App {
                 }),
         }
         .filter(|_| !warning && self.reboot.is_none());
-        if self.menu.title().is_some() {
+        if let Some(prompt) = &self.prompt {
+            screen.show_frame(|frame| prompt.draw(frame, now));
+        } else if self.menu.title().is_some() {
             screen.show_frame(|frame| self.menu.draw(frame));
         } else if let Some((scene, tick)) = pairing.or(demo) {
             screen.show_scene(scene, tick);

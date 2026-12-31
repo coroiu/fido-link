@@ -65,6 +65,33 @@ cargo build --release --features plaintext-link
 FEATURES=plaintext-link ./dev.sh build         # with WiFi developer mode
 ```
 
+## Approval
+
+On by default (menu, Device, `APPROVAL`). A registration, sign-in or reset from
+the computer (CTAP2 `makeCredential`, `getAssertion` and `reset`, U2F register
+and authenticate) does not reach the YubiKey until it is allowed: the screen
+shows which and the site, and `ALLOW` and `DENY`. **Only a tap allows.** GPIO16
+denies; GPIO12 denies and switches 5V off, as it always does. No answer in 30 s
+is a denial, and for 3 s after a denial nothing more is asked. A question that
+follows another arms `ALLOW` after 1 s. The YubiKey's own touch is still needed
+afterwards. U2F names no site, only its hash. A wrapped site name has `>` at the
+end of each line that goes on.
+
+Passed without asking: silent pre-flight requests, U2F version and check-only,
+`getInfo`, `clientPIN`, `getNextAssertion`, `selection` and the PIN-protected
+management commands. Refused: other CBOR commands, other U2F instructions
+(CTAP2 wrapped in an APDU included) and CTAPHID vendor commands, so vendor
+tools such as `ykman`'s FIDO-interface extras do not work through the bridge
+while approval is on.
+
+Requests only reach a powered YubiKey, so this changes nothing while 5V is off:
+the computer gets an error, and 5V is not switched on for it.
+
+The touch controller shares the PMU's I2C bus and is otherwise held in reset
+while 5V is on; while a question is up it runs, and it is put back in reset
+before 5V is switched off. **Unverified on hardware**, as is the touch driver
+itself: if touch does not work, nothing can be allowed until approval is off.
+
 ## WiFi developer mode
 
 Off by default: no WiFi and no listener. Hold BOOT for 3 s to toggle it; the
@@ -112,6 +139,7 @@ Limits:
 ## Behaviour
 
 - Hold BOOT (GPIO0) for 3 s: toggle developer mode.
+- While a registration or sign-in waits for approval, see Approval above.
 - While 5V is off, a tap opens the menu: **Device** and **YubiKey**.
 - YubiKey: set or change the PIN (digits only on the pad), list and delete
   passkeys, info, reset. Each operation switches 5V on, does its job and
@@ -121,11 +149,12 @@ Limits:
 - Device: screen off time (15 s to
   5 min, default 30 s), brightness (10 to 100, default 70), pairing (whether
   one is stored), battery (percent, estimated from the voltage) and developer mode
-  (with a confirmation). Screen off time and brightness are kept in NVS.
+  (with a confirmation), approval. Screen off time, brightness and approval are
+  kept in NVS.
 - The screen goes dark after that time without input, **only while 5V is
   confirmed off**. A touch then only wakes it; a button also does its job.
 - The touch controller (CST226SE, 0x5A, reset GPIO13) shares the PMU's I2C bus.
-  It is held in reset unless 5V is confirmed off.
+  It is held in reset unless 5V is confirmed off or a question is up (above).
 - Button GPIO12: switch 5V on. GPIO12 or GPIO16 switches it off.
 - Button GPIO16 while 5V is off: demo of the screen design (nothing shown is
   real; only the pairing screens are also driven by real events). Each press steps through
@@ -189,6 +218,10 @@ Battery connected. Note what you see at each step.
     previous one comes back.
 14. Backlight: brightness changes through its five steps and the screen goes
     dark on time. A V1.0 board only switches on and off.
+15a. Approval, with 5V on and the dongle linked: sign in on a test site. The
+    question shows, `ALLOW` by tap works and 5V stays on. Deny by tap, by
+    GPIO16 and by waiting 30 s. Press GPIO12 during a question: 5V goes off and
+    reads 0 V. Repeat with a finger on the screen.
 15. Touch: a tap opens the menu where you touch (rows are hit under the finger,
     not mirrored), lifting is seen, and a dark screen wakes. Press GPIO12 while
     a finger is on the screen: 5V still comes on and goes off.

@@ -15,7 +15,9 @@ mod usb_host;
 mod usb_link;
 mod wifi_log;
 
+use std::cell::RefCell;
 use std::error::Error;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
@@ -29,6 +31,7 @@ use esp_idf_svc::hal::task::watchdog::{TWDTConfig, TWDTDriver};
 use esp_idf_svc::hal::units::Hertz;
 use esp_idf_svc::nvs::{EspDefaultNvs, EspDefaultNvsPartition};
 use key_unit_logic::app::{self, App, Net, Platform};
+use key_unit_logic::approval::Ask;
 use key_unit_logic::cst226se::{self, Cst226se};
 use key_unit_logic::devmode;
 use key_unit_logic::fido::Report;
@@ -61,6 +64,7 @@ const SETTINGS: &str = "devmode";
 const SETTING: &str = "on";
 const BRIGHTNESS: &str = "bright";
 const SCREEN_OFF: &str = "screen_off";
+const APPROVAL: &str = "approve";
 const PMU_TIMEOUT: Duration = Duration::from_millis(100);
 /// Short, so that a stuck touch controller does not hold up the loop.
 const TOUCH_TIMEOUT: Duration = Duration::from_millis(30);
@@ -132,11 +136,18 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
     )?;
     let bus = Bus::new(i2c, PMU_TIMEOUT);
     // In reset, off the bus, before the PMU is touched.
-    let mut touch: TouchPanel = Cst226se::new(
+    // Shared with the PMU driver, both on this thread.
+    let touch: Rc<RefCell<TouchPanel>> = Rc::new(RefCell::new(Cst226se::new(
         bus.with_timeout(TOUCH_TIMEOUT),
         PinDriver::output(AnyIOPin::from(pins.gpio13))?,
-    );
+    )));
     let mut guard = OffOnDrop(Sy6970::new(bus, FreeRtos));
+    // It runs with 5V on while a request waits for approval, and must not be
+    // able to jam the switching off.
+    let held = touch.clone();
+    guard
+        .0
+        .before_off(move || held.borrow_mut().hold_now(uptime()));
     let pmu = &mut guard.0;
     let pmu_init = pmu.init();
 
@@ -208,6 +219,12 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
                 .ok()
                 .flatten()
         }),
+        stored.and_then(|s| {
+            s.get_u8(APPROVAL)
+                .map_err(|e| warn!("settings: {e}"))
+                .ok()
+                .flatten()
+        }),
     );
     let boot = app::Boot {
         dev_mode: on,
@@ -244,15 +261,21 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
     loop {
         watchdog.feed()?;
         let now = uptime();
-        touch.set_enabled(app.wants_touch(pmu), now);
-        if let Some(event) = touch.poll(now) {
+        // No borrow is kept over `step`: switching 5V off takes one.
+        let wanted = app.wants_touch(pmu);
+        let (event, contact) = {
+            let mut touch = touch.borrow_mut();
+            touch.set_enabled(wanted, now);
+            (touch.poll(now), touch.contact())
+        };
+        if let Some(event) = event {
             app.touch(event);
         }
-        if !touch.contact() {
+        if !contact {
             app.touch_lost();
         }
         let mut wait = app.step(&mut hardware, pmu, &mut screen);
-        if touch.is_enabled() {
+        if touch.borrow().is_enabled() {
             wait = wait.min(cst226se::POLL);
         }
         std::thread::sleep(wait);
@@ -324,6 +347,18 @@ impl Platform for Board {
         ble::hold(held);
     }
 
+    fn relay_approval(&mut self, on: bool) {
+        ble::set_approval(on);
+    }
+
+    fn asking(&mut self) -> Option<Ask> {
+        ble::asking()
+    }
+
+    fn decide(&mut self, id: u32, allow: bool) {
+        ble::decide(id, allow);
+    }
+
     fn nonce(&mut self) -> [u8; 8] {
         let mut nonce = [0; 8];
         // SAFETY: fills exactly the given buffer. Without a radio this is only
@@ -366,6 +401,7 @@ impl Platform for Board {
         store
             .set_u8(BRIGHTNESS, settings.brightness())
             .and_then(|()| store.set_u16(SCREEN_OFF, settings.screen_off_seconds()))
+            .and_then(|()| store.set_u8(APPROVAL, settings.approval().into()))
             .map_err(|e| e.to_string())
     }
 
