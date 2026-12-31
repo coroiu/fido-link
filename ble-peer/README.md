@@ -20,7 +20,10 @@ cargo build
 
 ./target/debug/ble-peer serve --silent   # then: check silent
 ./target/debug/ble-peer serve --drop     # then: check drop (link lost mid-request)
+./target/debug/ble-peer serve --late     # then: check late (reply after reconnect)
 ```
+
+`serve --late` misbehaves only once: restart it before each `check late`.
 
 Only one `serve` at a time; stop it with Ctrl-C and give the dongle a few
 seconds to advertise again.

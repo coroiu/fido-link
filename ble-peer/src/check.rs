@@ -15,6 +15,8 @@ use hidapi::{HidApi, HidDevice};
 const VID: u16 = 0x1209;
 const PID: u16 = 0x0001;
 const USAGE_PAGE: u16 = 0xf1d0;
+/// Long enough for `serve` to reconnect and send its late reply.
+const RECONNECT: Duration = Duration::from_secs(10);
 /// Longer than the transaction needs at any connection interval.
 const WAIT: Duration = Duration::from_secs(3);
 
@@ -29,6 +31,8 @@ pub enum Case {
     Silent,
     /// `serve --drop`.
     Drop,
+    /// `serve --late`, started afresh.
+    Late,
 }
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -128,7 +132,7 @@ pub fn run(case: Case) -> Result<()> {
             );
         }
         Case::Silent => return expect("INIT goes unanswered", &init, init.is_none()),
-        Case::Relay | Case::Drop => {}
+        Case::Relay | Case::Drop | Case::Late => {}
     }
     let reply = init_response(&init);
     // The dongle answering on its own has another version.
@@ -144,6 +148,10 @@ pub fn run(case: Case) -> Result<()> {
             &got,
             device_error(&got, ErrorCode::OTHER),
         );
+    }
+
+    if let Case::Late = case {
+        return late(&dongle, cid);
     }
 
     let started = Instant::now();
@@ -169,5 +177,34 @@ pub fn run(case: Case) -> Result<()> {
         "half a message times out",
         &got,
         device_error(&got, ErrorCode::MSG_TIMEOUT),
+    )
+}
+
+/// The reply to a request lost with the link must not arrive, not even on a new
+/// request's channel.
+fn late(dongle: &Dongle, cid: u32) -> Result<()> {
+    let got = dongle.request(cid, Command::PING, &[0xaa; 10])?;
+    expect(
+        "a lost link is reported",
+        &got,
+        device_error(&got, ErrorCode::OTHER),
+    )?;
+
+    let deadline = Instant::now() + RECONNECT;
+    let mut report = [0; REPORT_LEN];
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        let ms = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
+        if dongle.0.read_timeout(&mut report, ms)? > 0 {
+            return Err(format!("FAIL the late reply was passed on: {report:02x?}").into());
+        }
+    }
+    println!("PASS nothing arrives after the reconnect");
+
+    // Answered only if `serve` is back, so the late reply has been sent.
+    let got = dongle.request(cid, Command::PING, &[0xbb; 10])?;
+    expect(
+        "the next request gets its own reply (serve reconnected)",
+        &got,
+        got == Some(Ok(vec![0xbb; 10])),
     )
 }

@@ -9,8 +9,9 @@ use std::process::ExitCode;
 use ble_peer::Fault;
 
 const USAGE: &str = "usage:
-  ble-peer serve [--silent | --drop]    be the key unit (BLE)
-  ble-peer check [no-key | silent | drop]
+  ble-peer serve [--silent | --drop | --late]
+                                        be the key unit (BLE)
+  ble-peer check [no-key | silent | drop | late]
                                         test the dongle (USB HID)";
 
 #[tokio::main]
@@ -21,10 +22,12 @@ async fn main() -> ExitCode {
         ["serve"] => serve::run(Fault::None).await,
         ["serve", "--silent"] => serve::run(Fault::Silent).await,
         ["serve", "--drop"] => serve::run(Fault::Drop).await,
+        ["serve", "--late"] => serve::run(Fault::Late).await,
         ["check"] => check::run(check::Case::Relay),
         ["check", "no-key"] => check::run(check::Case::NoKey),
         ["check", "silent"] => check::run(check::Case::Silent),
         ["check", "drop"] => check::run(check::Case::Drop),
+        ["check", "late"] => check::run(check::Case::Late),
         _ => Err(USAGE.into()),
     };
     match result {

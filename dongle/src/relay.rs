@@ -4,7 +4,7 @@
 use core::cell::RefCell;
 
 use bridge_core::ctaphid::{Report, REPORT_LEN};
-use bridge_core::relay::{DongleRelay, FromHost};
+use bridge_core::relay::{DongleRelay, FromHost, CHANNELS};
 use embassy_futures::join::join;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::blocking_mutex::Mutex;
@@ -53,7 +53,7 @@ pub async fn link_down() {
     let (was_up, errors) = with(|r| {
         let was_up = r.is_up();
         // Collected inside the lock; sent outside it.
-        let mut errors = heapless::Vec::<Report, 4>::new();
+        let mut errors = heapless::Vec::<Report, CHANNELS>::new();
         for report in r.link_down() {
             // One per remembered channel, so it fits.
             let _ = errors.push(report);
@@ -71,8 +71,12 @@ pub async fn link_down() {
 
 /// A report that arrived from the key unit.
 pub async fn from_key(report: Report) {
-    with(|r| r.from_key(&report));
-    to_host(report).await;
+    if with(|r| r.from_key(&report)) {
+        to_host(report).await;
+    } else {
+        // Late, for a request the computer has already been told about.
+        log::info!("unowed report dropped");
+    }
 }
 
 /// Runs the FIDO interface.
@@ -89,7 +93,10 @@ pub async fn usb<'d>(
                 continue;
             }
             match with(|r| r.from_host(&report)) {
-                FromHost::Forward => {
+                FromHost::Forward(dropped) => {
+                    if let Some(error) = dropped {
+                        to_host(error).await;
+                    }
                     if with_timeout(QUEUE_TIMEOUT, TO_KEY.send(report))
                         .await
                         .is_err()

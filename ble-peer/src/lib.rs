@@ -16,6 +16,8 @@ pub enum Fault {
     Silent,
     /// Disconnects at the first request that is not `INIT`.
     Drop,
+    /// Disconnects once at such a request, and answers it after reconnecting.
+    Late,
 }
 
 /// What to do with a message from the dongle.
@@ -29,6 +31,9 @@ pub enum Action {
 pub struct FakeKey {
     responder: Responder,
     fault: Fault,
+    /// Replies held back by [`Fault::Late`].
+    late: Vec<Vec<u8>>,
+    dropped_once: bool,
 }
 
 fn framed(report: Report) -> Vec<u8> {
@@ -41,21 +46,30 @@ impl FakeKey {
         Self {
             responder: Responder::with_version(FAKE_VERSION),
             fault,
+            late: Vec::new(),
+            dropped_once: false,
         }
     }
 
     pub fn on_message(&mut self, message: &[u8], now_ms: u64) -> Result<Action, FrameError> {
         let Frame::Report(report) = Frame::decode(message)?;
+        let request = matches!(Packet::parse(&report), Packet::Init { command, .. }
+            if command != Command::INIT);
         Ok(match self.fault {
             Fault::Silent => Action::Send(Vec::new()),
-            Fault::Drop
-                if matches!(Packet::parse(&report), Packet::Init { command, .. }
-                    if command != Command::INIT) =>
-            {
+            Fault::Drop if request => Action::Disconnect,
+            Fault::Late if request && !self.dropped_once => {
+                self.dropped_once = true;
+                self.late = self.responder.handle(&report, now_ms).map(framed).collect();
                 Action::Disconnect
             }
             _ => Action::Send(self.responder.handle(&report, now_ms).map(framed).collect()),
         })
+    }
+
+    /// Replies to send as soon as the link is back.
+    pub fn take_late(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.late)
     }
 
     /// When to call [`timeout`](Self::timeout).
@@ -117,6 +131,16 @@ mod tests {
         let mut drops = FakeKey::new(Fault::Drop);
         assert_eq!(sent(drops.on_message(&init, 0).unwrap()).len(), 1);
         assert_eq!(drops.on_message(ping, 0), Ok(Action::Disconnect));
+    }
+
+    #[test]
+    fn late_answers_once_after_the_link_drops() {
+        let ping = &request(Command::PING, 1)[0];
+        let mut key = FakeKey::new(Fault::Late);
+        assert_eq!(key.on_message(ping, 0), Ok(Action::Disconnect));
+        assert_eq!(key.take_late(), std::slice::from_ref(ping));
+        assert!(key.take_late().is_empty());
+        assert_eq!(sent(key.on_message(ping, 0).unwrap()).len(), 1);
     }
 
     #[test]

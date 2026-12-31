@@ -29,13 +29,15 @@ pub async fn run(fault: Fault) -> Result<()> {
         .into_iter()
         .next()
         .ok_or("no Bluetooth adapter")?;
+    // Kept across connections, for `--late`.
+    let mut key = FakeKey::new(fault);
     loop {
         let dongle = find(&adapter).await?;
-        if let Err(e) = session(&dongle, fault).await {
+        if let Err(e) = session(&dongle, &mut key).await {
             println!("session ended: {e}");
         }
         let _ = timeout(STEP, dongle.disconnect()).await;
-        // After `--drop`, leave the computer side time to see the link gone.
+        // After a dropped link, leave the computer side time to see the link gone.
         sleep(Duration::from_secs(2)).await;
     }
 }
@@ -75,16 +77,26 @@ fn characteristic(dongle: &Peripheral, uuid: u128) -> Result<Characteristic> {
         .ok_or_else(|| format!("the dongle has no characteristic {uuid}").into())
 }
 
-async fn session(dongle: &Peripheral, fault: Fault) -> Result<()> {
+async fn session(dongle: &Peripheral, key: &mut FakeKey) -> Result<()> {
     timeout(STEP, dongle.connect()).await??;
     timeout(STEP, dongle.discover_services()).await??;
     let to_dongle = characteristic(dongle, wire::TO_DONGLE_UUID)?;
     let to_key = characteristic(dongle, wire::TO_KEY_UUID)?;
     let mut notifications = dongle.notifications().await?;
     timeout(STEP, dongle.subscribe(&to_key)).await??;
-    println!("connected, fault: {fault:?}");
+    println!("connected");
+    let late = key.take_late();
+    if !late.is_empty() {
+        for reply in late {
+            timeout(
+                STEP,
+                dongle.write(&to_dongle, &reply, WriteType::WithResponse),
+            )
+            .await??;
+        }
+        println!("late reply sent");
+    }
 
-    let mut key = FakeKey::new(fault);
     let started = Instant::now();
     let now = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     loop {

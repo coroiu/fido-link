@@ -1,22 +1,44 @@
 //! The key unit's side of the relay: reports between the link and the
-//! authenticator. No I/O; the firmware moves what this hands out. The rules are
-//! in [`bridge_core::relay`].
+//! authenticator. No I/O and no clock; the firmware moves what this hands out
+//! and says what time it is. The rules are in [`bridge_core::relay`].
+//!
+//! When the link drops, the authenticator may still be working on requests
+//! whose answers must not reach the computer later. `CTAPHID_CANCEL` is sent
+//! for the `CBOR` ones, the answers are dropped, and new requests on those
+//! channels wait until the old ones are finished.
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+use core::time::Duration;
 
-use bridge_core::ctaphid::Report;
+use bridge_core::ctaphid::{Command, Fragmenter, Packet, Report, TRANSACTION_TIMEOUT_MS};
 use bridge_core::relay::{refusal, Outstanding};
 
 /// Reports held for the authenticator. The longest CTAPHID message is 129.
 pub const QUEUE: usize = 130;
+/// How long a given-up request is waited for after its last report. It may
+/// never be answered, for instance if only part of it arrived.
+pub const DRAIN_TIMEOUT: Duration = Duration::from_millis(TRANSACTION_TIMEOUT_MS as u64);
+
+fn millis(time: Duration) -> u64 {
+    u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn cid(report: &Report) -> u32 {
+    Packet::parse(report).cid()
+}
 
 #[derive(Default)]
 pub struct KeyRelay {
     /// The authenticator's FIDO interface can take reports.
     open: bool,
     to_usb: VecDeque<Report>,
+    /// `CANCEL` reports, which go ahead of everything.
+    cancels: VecDeque<Report>,
+    /// Requests the computer is waiting for.
     outstanding: Outstanding,
+    /// Requests it has given up on that the authenticator has not finished.
+    cancelled: Outstanding,
 }
 
 impl KeyRelay {
@@ -24,29 +46,47 @@ impl KeyRelay {
         Self {
             open: false,
             to_usb: VecDeque::new(),
+            cancels: VecDeque::new(),
             outstanding: Outstanding::new(),
+            cancelled: Outstanding::new(),
         }
     }
 
-    /// A report from the dongle. Returns what to send back at once, when it
-    /// cannot reach an authenticator.
+    /// A report from the dongle. Returns what to send back at once: an error
+    /// when it cannot reach an authenticator, or for an older request given up
+    /// to make room.
     pub fn from_link(&mut self, report: Report) -> Option<Report> {
         if !self.open || self.to_usb.len() >= QUEUE {
             return refusal(&report);
         }
-        self.outstanding.request(&report);
+        let dropped = self.outstanding.request(&report);
         self.to_usb.push_back(report);
-        None
+        dropped
     }
 
     /// The next report for the OUT endpoint. Take one only when it is free.
-    pub fn next_to_usb(&mut self) -> Option<Report> {
-        self.to_usb.pop_front()
+    pub fn next_to_usb(&mut self, now: Duration) -> Option<Report> {
+        if let Some(cancel) = self.cancels.pop_front() {
+            return Some(cancel);
+        }
+        self.cancelled.expire(millis(now));
+        // Channels still being drained keep their place; others pass them.
+        let at = self
+            .to_usb
+            .iter()
+            .position(|r| !self.cancelled.owes(cid(r)))?;
+        self.to_usb.remove(at)
     }
 
-    /// An IN report, on its way to the dongle.
-    pub fn from_usb(&mut self, report: &Report) {
-        self.outstanding.response(report);
+    /// An IN report: whether to pass it on to the dongle.
+    pub fn from_usb(&mut self, report: &Report, now: Duration) -> bool {
+        let cid = cid(report);
+        if self.cancelled.owes(cid) {
+            self.cancelled.response(report);
+            self.cancelled.extend(cid, millis(now + DRAIN_TIMEOUT));
+            return false;
+        }
+        self.outstanding.response(report)
     }
 
     pub fn open(&mut self) {
@@ -57,20 +97,40 @@ impl KeyRelay {
     pub fn close(&mut self) -> Vec<Report> {
         self.open = false;
         self.to_usb.clear();
+        self.cancels.clear();
+        self.cancelled = Outstanding::new();
         self.outstanding.abort().collect()
     }
 
-    /// The dongle is gone, with everything it was waiting for.
-    pub fn link_down(&mut self) {
+    /// The dongle is gone: give up what it was waiting for.
+    pub fn link_down(&mut self, now: Duration) {
+        // A request whose first report is still queued never left.
+        let queued = &self.to_usb;
+        let cancels = &mut self.cancels;
+        self.outstanding.give_up(
+            &mut self.cancelled,
+            millis(now + DRAIN_TIMEOUT),
+            |id| {
+                !queued
+                    .iter()
+                    .any(|r| matches!(Packet::parse(r), Packet::Init { cid, .. } if cid == id))
+            },
+            |id| {
+                // An empty message: always one report.
+                if let Ok(mut reports) = Fragmenter::new(id, Command::CANCEL, &[]) {
+                    cancels.extend(reports.next());
+                }
+            },
+        );
         self.to_usb.clear();
-        self.outstanding = Outstanding::new();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bridge_core::ctaphid::{error_packet, init_request, ErrorCode};
+    use bridge_core::ctaphid::{error_packet, init_request, ErrorCode, Exchange};
+    use bridge_core::relay::{DongleRelay, FromHost, CHANNELS};
 
     fn request() -> Report {
         init_request(5, &[1; 8])
@@ -82,14 +142,38 @@ mod tests {
         relay
     }
 
+    const T0: Duration = Duration::from_secs(10);
+
+    fn message(channel: u32, command: Command, data: &[u8]) -> Vec<Report> {
+        Fragmenter::new(channel, command, data).unwrap().collect()
+    }
+
+    fn cbor(tag: u8) -> Report {
+        message(5, Command::CBOR, &[2, tag])[0]
+    }
+
+    fn cancel() -> Report {
+        message(5, Command::CANCEL, &[])[0]
+    }
+
+    fn other(channel: u32) -> Report {
+        error_packet(channel, ErrorCode::OTHER)
+    }
+
+    /// A relay whose authenticator is working on `report` when the link drops.
+    fn lost(report: Report) -> KeyRelay {
+        let mut relay = open();
+        relay.from_link(report);
+        assert_eq!(relay.next_to_usb(T0), Some(report));
+        relay.link_down(T0);
+        relay
+    }
+
     #[test]
     fn refuses_without_an_authenticator() {
         let mut relay = KeyRelay::new();
-        assert_eq!(
-            relay.from_link(request()),
-            Some(error_packet(5, ErrorCode::OTHER))
-        );
-        assert_eq!(relay.next_to_usb(), None);
+        assert_eq!(relay.from_link(request()), Some(other(5)));
+        assert_eq!(relay.next_to_usb(T0), None);
     }
 
     #[test]
@@ -101,30 +185,120 @@ mod tests {
             assert_eq!(relay.from_link(report), None);
         }
         assert!(relay.from_link(request()).is_some());
-        assert_eq!(relay.next_to_usb().map(|r| r[63]), Some(0));
-        assert_eq!(relay.next_to_usb().map(|r| r[63]), Some(1));
+        assert_eq!(relay.next_to_usb(T0).map(|r| r[63]), Some(0));
+        assert_eq!(relay.next_to_usb(T0).map(|r| r[63]), Some(1));
+    }
+
+    #[test]
+    fn only_owed_replies_are_passed_on() {
+        let mut relay = open();
+        assert!(!relay.from_usb(&cbor(0), T0));
+        relay.from_link(cbor(1));
+        assert!(!relay.from_usb(&message(6, Command::PING, &[])[0], T0));
+        let response = message(5, Command::CBOR, &[0; 100]);
+        assert!(relay.from_usb(&response[0], T0));
+        assert!(relay.from_usb(&response[1], T0));
+        assert!(!relay.from_usb(&response[0], T0));
     }
 
     #[test]
     fn removing_the_authenticator_answers_what_is_owed() {
         let mut relay = open();
         relay.from_link(request());
-        assert_eq!(relay.close(), [error_packet(5, ErrorCode::OTHER)]);
-        assert_eq!(relay.next_to_usb(), None);
+        assert_eq!(relay.close(), [other(5)]);
+        assert_eq!(relay.next_to_usb(T0), None);
         assert!(relay.close().is_empty());
     }
 
     #[test]
-    fn nothing_is_owed_after_a_reply_or_a_lost_link() {
-        let mut relay = open();
-        relay.from_link(request());
-        relay.from_usb(&request());
+    fn a_lost_link_cancels_cbor_and_drops_the_late_reply() {
+        let mut relay = lost(cbor(0xa));
+        assert_eq!(relay.next_to_usb(T0), Some(cancel()));
+        assert_eq!(relay.next_to_usb(T0), None);
+        assert!(!relay.from_usb(&cbor(0xa), T0));
         assert!(relay.close().is_empty());
+    }
 
-        relay.open();
-        relay.from_link(request());
-        relay.link_down();
-        assert_eq!(relay.next_to_usb(), None);
-        assert!(relay.close().is_empty());
+    #[test]
+    fn a_reused_channel_waits_for_the_cancelled_request() {
+        let mut relay = lost(cbor(0xa));
+        assert_eq!(relay.from_link(cbor(0xb)), None);
+        relay.from_link(message(6, Command::PING, &[])[0]);
+        assert_eq!(relay.next_to_usb(T0), Some(cancel()));
+        // Another channel passes the held one.
+        assert_eq!(
+            relay.next_to_usb(T0),
+            Some(message(6, Command::PING, &[])[0])
+        );
+        assert_eq!(relay.next_to_usb(T0), None);
+        // Keepalives and a long reply to A are all dropped.
+        let later = T0 + DRAIN_TIMEOUT - Duration::from_millis(1);
+        let reply = message(5, Command::CBOR, &[0xa; 100]);
+        assert!(!relay.from_usb(&reply[0], later));
+        assert_eq!(relay.next_to_usb(later + DRAIN_TIMEOUT / 2), None);
+        assert!(!relay.from_usb(&reply[1], later));
+        assert_eq!(relay.next_to_usb(later), Some(cbor(0xb)));
+        assert!(relay.from_usb(&cbor(0xb), later));
+    }
+
+    #[test]
+    fn an_unanswered_cancel_stops_holding_in_the_end() {
+        let mut relay = lost(message(5, Command::PING, &[0; 100])[0]);
+        // Only `CBOR` is cancelled.
+        assert_eq!(relay.next_to_usb(T0), None);
+        relay.from_link(cbor(0xb));
+        assert_eq!(relay.next_to_usb(T0), None);
+        assert_eq!(relay.next_to_usb(T0 + DRAIN_TIMEOUT), Some(cbor(0xb)));
+    }
+
+    #[test]
+    fn a_request_that_never_left_is_not_cancelled_or_waited_for() {
+        let mut relay = open();
+        relay.from_link(cbor(0xa));
+        relay.link_down(T0);
+        assert_eq!(relay.next_to_usb(T0), None);
+        relay.from_link(cbor(0xb));
+        assert_eq!(relay.next_to_usb(T0), Some(cbor(0xb)));
+    }
+
+    #[test]
+    fn a_channel_too_many_gives_up_the_oldest_out_loud() {
+        let mut relay = open();
+        let ping = |c| message(c, Command::PING, &[])[0];
+        for channel in 1..=CHANNELS as u32 {
+            assert_eq!(relay.from_link(ping(channel)), None);
+        }
+        assert_eq!(relay.from_link(ping(100)), Some(other(1)));
+        assert!(!relay.from_usb(&ping(1), T0));
+        assert!(relay.from_usb(&ping(2), T0));
+        assert!(relay.from_usb(&ping(100), T0));
+    }
+
+    /// The reviewer's sequence, through both boards.
+    #[test]
+    fn a_reply_from_before_a_reconnect_never_reaches_the_computer() {
+        let (a, b) = (cbor(0xa), cbor(0xb));
+        let (mut dongle, mut key) = (DongleRelay::new(), open());
+        dongle.link_up();
+        assert_eq!(dongle.from_host(&a), FromHost::Forward(None));
+        key.from_link(a);
+        assert_eq!(key.next_to_usb(T0), Some(a));
+
+        assert_eq!(dongle.link_down().count(), 1);
+        key.link_down(T0);
+        assert_eq!(key.next_to_usb(T0), Some(cancel()));
+
+        dongle.link_up();
+        assert_eq!(dongle.from_host(&b), FromHost::Forward(None));
+        key.from_link(b);
+        assert_eq!(key.next_to_usb(T0), None);
+        assert!(!key.from_usb(&a, T0));
+        assert_eq!(key.next_to_usb(T0), Some(b));
+
+        let reply_b = cbor(0xbb);
+        assert!(key.from_usb(&reply_b, T0));
+        assert!(dongle.from_key(&reply_b));
+        let mut host: Exchange = Exchange::new(5, Command::CBOR);
+        assert!(host.on_report(&reply_b).is_ok());
     }
 }

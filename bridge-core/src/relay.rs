@@ -3,13 +3,17 @@
 //! Neither board reassembles or answers anything that the authenticator can
 //! answer. What it cannot, because it is out of reach, is answered with
 //! `CTAPHID_ERROR` here, so that the computer does not wait for a timeout.
+//!
+//! A reply is passed on only on a channel that is owed one
+//! ([`Outstanding`]): a late answer to a request that was given up must not be
+//! taken for the answer to the next one.
 
 use crate::ctaphid::{
-    error_packet, Command, ErrorCode, Packet, Report, CONT_DATA_LEN, INIT_DATA_LEN,
+    error_packet, Command, ErrorCode, Packet, Report, BROADCAST_CID, CONT_DATA_LEN, INIT_DATA_LEN,
 };
 
 /// Channels with a request in flight that are remembered.
-const CHANNELS: usize = 4;
+pub const CHANNELS: usize = 8;
 
 /// The answer to a report that cannot be passed on: an error for the start of
 /// a message, nothing for the rest of it or for `CANCEL` and `ERROR`, which are
@@ -28,8 +32,11 @@ pub fn refusal(report: &Report) -> Option<Report> {
 #[derive(Clone, Copy)]
 struct Request {
     cid: u32,
+    command: Command,
     /// Response bytes still to come, once the response has started.
     left: Option<usize>,
+    /// The caller's mark, for when to stop waiting.
+    until: u64,
 }
 
 /// Which channels are owed a response. Feed it every report that passes; if the
@@ -57,34 +64,50 @@ impl Outstanding {
         found
     }
 
-    /// Adds `request` as the newest, forgetting the oldest if there is no room.
-    fn put(&mut self, request: Request) {
+    /// Adds `request` as the newest. With no room the oldest is given up and
+    /// returned.
+    fn put(&mut self, request: Request) -> Option<Request> {
+        let mut evicted = None;
         if self.requests.iter().all(Option::is_some) {
+            evicted = self.requests[0].take();
             self.requests.rotate_left(1);
-            self.requests[CHANNELS - 1] = None;
         }
         if let Some(slot) = self.requests.iter_mut().find(|r| r.is_none()) {
             *slot = Some(request);
         }
+        evicted
     }
 
-    /// A report on its way to the authenticator.
-    pub fn request(&mut self, report: &Report) {
+    /// Whether a response is owed on `cid`.
+    pub fn owes(&self, cid: u32) -> bool {
+        self.requests.iter().flatten().any(|r| r.cid == cid)
+    }
+
+    /// A report on its way to the authenticator. If there is no room to
+    /// remember one more channel, the oldest is given up: the error to send to
+    /// the computer for it is returned, and its response will not be passed on.
+    pub fn request(&mut self, report: &Report) -> Option<Report> {
         let Packet::Init { cid, command, .. } = Packet::parse(report) else {
-            return;
+            return None;
         };
         if command == Command::CANCEL || command == Command::ERROR {
-            return;
+            return None;
         }
         self.take(cid);
-        self.put(Request { cid, left: None });
+        self.put(Request {
+            cid,
+            command,
+            left: None,
+            until: 0,
+        })
+        .map(|old| error_packet(old.cid, ErrorCode::OTHER))
     }
 
-    /// A report on its way back.
-    pub fn response(&mut self, report: &Report) {
+    /// A report on its way back. Returns whether anything was owed it.
+    pub fn response(&mut self, report: &Report) -> bool {
         let packet = Packet::parse(report);
         let Some(mut request) = self.take(packet.cid()) else {
-            return;
+            return false;
         };
         match packet {
             Packet::Init { command, len, .. } if command != Command::KEEPALIVE => {
@@ -96,8 +119,10 @@ impl Outstanding {
             Packet::Init { .. } => {}
         }
         if request.left != Some(0) {
+            // It was just taken out, so there is room.
             self.put(request);
         }
+        true
     }
 
     /// Forgets every request and returns an error report for each.
@@ -107,13 +132,60 @@ impl Outstanding {
             .flatten()
             .map(|r| error_packet(r.cid, ErrorCode::OTHER))
     }
+
+    /// Moves the requests that the authenticator has seen into `cancelled`, to
+    /// be waited for until `until`, and forgets the others. Calls `cancel` for
+    /// each that `CTAPHID_CANCEL` applies to.
+    ///
+    /// Broadcast requests are forgotten: their replies carry a nonce, so a
+    /// stale one cannot be mistaken.
+    pub fn give_up(
+        &mut self,
+        cancelled: &mut Outstanding,
+        until: u64,
+        seen: impl Fn(u32) -> bool,
+        mut cancel: impl FnMut(u32),
+    ) {
+        for mut request in core::mem::take(&mut self.requests).into_iter().flatten() {
+            if request.cid == BROADCAST_CID || !seen(request.cid) {
+                continue;
+            }
+            if request.command == Command::CBOR {
+                cancel(request.cid);
+            }
+            request.until = until;
+            cancelled.take(request.cid);
+            cancelled.put(request);
+        }
+    }
+
+    /// Waits until `until` for more of `cid`'s response: it is still coming.
+    pub fn extend(&mut self, cid: u32, until: u64) {
+        for request in self.requests.iter_mut().flatten() {
+            if request.cid == cid {
+                request.until = until;
+            }
+        }
+    }
+
+    /// Stops waiting for the channels whose time is up.
+    pub fn expire(&mut self, now: u64) {
+        let mut kept = 0;
+        for i in 0..CHANNELS {
+            if let Some(request) = self.requests[i].take().filter(|r| r.until > now) {
+                self.requests[kept] = Some(request);
+                kept += 1;
+            }
+        }
+    }
 }
 
 /// What the dongle does with a report from the computer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FromHost {
-    /// Send it to the key unit.
-    Forward,
+    /// Send it to the key unit. If a report comes with it, send that to the
+    /// computer: an older request has been given up to remember this one.
+    Forward(Option<Report>),
     /// There is no key unit: send this back, if anything.
     Refuse(Option<Report>),
 }
@@ -151,12 +223,14 @@ impl DongleRelay {
         if !self.up {
             return FromHost::Refuse(refusal(report));
         }
-        self.outstanding.request(report);
-        FromHost::Forward
+        FromHost::Forward(self.outstanding.request(report))
     }
 
-    /// A report from the key unit, on its way to the computer.
-    pub fn from_key(&mut self, report: &Report) {
-        self.outstanding.response(report);
+    /// A report from the key unit: whether to pass it to the computer.
+    pub fn from_key(&mut self, report: &Report) -> bool {
+        let owed = self.outstanding.response(report);
+        // Broadcast replies carry a nonce, and several may follow one channel
+        // allocation each.
+        owed || Packet::parse(report).cid() == BROADCAST_CID
     }
 }

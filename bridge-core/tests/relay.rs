@@ -3,7 +3,7 @@ use bridge_core::ctaphid::{
     Report,
 };
 use bridge_core::link::MessageType;
-use bridge_core::relay::{refusal, DongleRelay, FromHost, Outstanding};
+use bridge_core::relay::{refusal, DongleRelay, FromHost, Outstanding, CHANNELS};
 use bridge_core::wire::{Frame, FrameError, MAX_FRAME_LEN, MIN_ATT_MTU};
 
 fn packets(cid: u32, command: Command, len: usize) -> Vec<Report> {
@@ -81,15 +81,38 @@ fn cancel_and_other_channels_do_not_settle_a_request() {
 }
 
 #[test]
-fn the_oldest_request_is_forgotten_first() {
+fn the_oldest_request_is_given_up_when_there_is_no_room() {
     let mut outstanding = Outstanding::new();
-    for cid in 1..=5 {
-        outstanding.request(&packets(cid, Command::PING, 1)[0]);
+    let ping = |cid| packets(cid, Command::PING, 1)[0];
+    for cid in 1..=CHANNELS as u32 {
+        assert_eq!(outstanding.request(&ping(cid)), None);
     }
-    assert_eq!(
-        aborted(&mut outstanding),
-        [other(2), other(3), other(4), other(5)]
-    );
+    assert_eq!(outstanding.request(&ping(100)), Some(other(1)));
+    assert!(!outstanding.response(&ping(1)));
+    assert!(outstanding.response(&ping(100)));
+}
+
+#[test]
+fn the_dongle_drops_replies_nothing_is_owed() {
+    let mut relay = DongleRelay::new();
+    let ping = packets(5, Command::PING, 1)[0];
+    relay.link_up();
+    assert!(!relay.from_key(&ping));
+    assert_eq!(relay.from_host(&ping), FromHost::Forward(None));
+    assert_eq!(relay.link_down().count(), 1);
+    relay.link_up();
+    assert!(!relay.from_key(&ping));
+    assert_eq!(relay.from_host(&ping), FromHost::Forward(None));
+    assert!(relay.from_key(&ping));
+    assert!(!relay.from_key(&ping));
+}
+
+#[test]
+fn broadcast_replies_always_pass() {
+    let mut relay = DongleRelay::new();
+    relay.link_up();
+    let reply = init_request(0xffff_ffff, &[1; 8]);
+    assert!(relay.from_key(&reply));
 }
 
 #[test]
@@ -99,12 +122,12 @@ fn the_dongle_refuses_without_a_link_and_reports_a_lost_one() {
     assert_eq!(relay.from_host(&ping), FromHost::Refuse(Some(other(5))));
 
     relay.link_up();
-    assert_eq!(relay.from_host(&ping), FromHost::Forward);
+    assert_eq!(relay.from_host(&ping), FromHost::Forward(None));
     assert_eq!(relay.link_down().collect::<Vec<_>>(), [other(5)]);
     assert!(!relay.is_up());
 
     relay.link_up();
-    assert_eq!(relay.from_host(&ping), FromHost::Forward);
+    assert_eq!(relay.from_host(&ping), FromHost::Forward(None));
     relay.from_key(&ping);
     assert_eq!(relay.link_down().count(), 0);
 }
