@@ -5,7 +5,7 @@
 use std::error::Error;
 use std::time::{Duration, Instant};
 
-use ble_peer::{Action, FakeKey, Fault};
+use ble_peer::{Action, Authenticator, FakeKey, Fault, Verification};
 use bridge_core::ctaphid::Report;
 use bridge_core::link::{Entropy, Identity, PairingRecord, PairingStore};
 use bridge_core::tunnel::{Fault as LinkFault, KeyTunnel, Step, KEY_HANDSHAKE_TIMEOUT_MS};
@@ -61,7 +61,45 @@ fn made_up() -> Result<Store> {
     Ok(store)
 }
 
-pub async fn run(fault: Fault, link: Link) -> Result<()> {
+/// What `serve` was asked for.
+pub struct Options {
+    pub fault: Fault,
+    pub link: Link,
+    pub verification: Verification,
+    /// Test sites besides `webauthn.io`.
+    pub rp_ids: Vec<String>,
+}
+
+fn banner(authenticator: &Authenticator, verification: Verification) {
+    println!("************************************************************");
+    println!("  TEST KEY: software in this process, NOT a YubiKey.");
+    println!("  It approves every request without any touch or PIN, and");
+    println!("  forgets every credential when it exits.");
+    println!("  THROWAWAY ACCOUNTS ONLY. Never type a real PIN.");
+    println!("  Serves only: {}", authenticator.rp_ids().join(", "));
+    println!(
+        "  getInfo offers: {}",
+        match verification {
+            Verification::None => "user presence only (no uv, no clientPin)",
+            Verification::Uv => "built-in user verification (uv)",
+            Verification::UvAndPin => "uv and clientPin (every PIN is refused)",
+        }
+    );
+    println!("************************************************************");
+}
+
+pub async fn run(options: Options) -> Result<()> {
+    let Options {
+        fault,
+        link,
+        verification,
+        rp_ids,
+    } = options;
+    let mut authenticator = Authenticator::new(Box::new(Urandom), verification);
+    for rp_id in &rp_ids {
+        authenticator.allow_rp(rp_id);
+    }
+    banner(&authenticator, verification);
     let store = match link {
         Link::Stranger => made_up()?,
         Link::Sealed => {
@@ -86,7 +124,7 @@ pub async fn run(fault: Fault, link: Link) -> Result<()> {
         .next()
         .ok_or("no Bluetooth adapter")?;
     // Kept across connections, for `--late`.
-    let mut key = FakeKey::new(fault);
+    let mut key = FakeKey::new(fault, authenticator);
     loop {
         let dongle = find(&adapter).await?;
         if let Err(e) = session(&dongle, &mut key, &mut tunnel).await {
