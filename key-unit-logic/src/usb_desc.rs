@@ -2,6 +2,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use alloc::{format, vec};
 
 const TYPE_INTERFACE: u8 = 4;
 const TYPE_ENDPOINT: u8 = 5;
@@ -76,6 +77,26 @@ pub fn interfaces(mut rest: &[u8]) -> Result<Vec<Interface>, Malformed> {
         rest = tail;
     }
     Ok(found)
+}
+
+/// Screen lines describing an enumerated device.
+pub fn lines(device: &Device, product: &str, interfaces: &[Interface]) -> Vec<String> {
+    let mut lines = vec![format!(
+        "{:04x}:{:04x} {product}",
+        device.vendor_id, device.product_id
+    )];
+    for interface in interfaces {
+        let endpoints: String = interface
+            .endpoints
+            .iter()
+            .map(|e| format!(" {:02x}/{}", e.address, e.max_packet_size))
+            .collect();
+        lines.push(format!(
+            "if{} class {:02x}/{:02x}/{:02x} ep{endpoints}",
+            interface.number, interface.class, interface.subclass, interface.protocol
+        ));
+    }
+    lines
 }
 
 /// Decodes a string descriptor, keeping printable ASCII only.
