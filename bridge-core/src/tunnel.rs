@@ -29,6 +29,10 @@ pub enum Step {
     /// As `Send`, and reports may flow from now on.
     Up(usize),
     Report(Report),
+    /// One report of a [`companion`](crate::companion) message. Not a
+    /// [`Step::Report`]: the relay, the approval gate and the idle count must
+    /// never see it.
+    Companion(Report),
 }
 
 /// What to do about an error.
@@ -45,18 +49,20 @@ pub enum Fault {
 fn plaintext(bytes: &[u8]) -> Step {
     match Frame::decode(bytes) {
         Ok(Frame::Report(report)) => Step::Report(report),
-        // Empty: the key unit showing that it has the new secret.
+        Ok(Frame::Companion(report)) => Step::Companion(report),
+        // Empty: the key unit showing that it has the new secret. Or a type
+        // from a newer firmware, which is ignored.
         Err(_) => Step::Nothing,
     }
 }
 
 fn seal(
-    report: &Report,
+    frame: Frame,
     out: &mut [u8; MAX_PACKET_LEN],
     seal: impl FnOnce(&[u8], &mut [u8]) -> Result<usize, LinkError>,
 ) -> Option<usize> {
-    let mut frame = [0; MAX_FRAME_LEN];
-    seal(Frame::Report(*report).encode(&mut frame), out).ok()
+    let mut plain = [0; MAX_FRAME_LEN];
+    seal(frame.encode(&mut plain), out).ok()
 }
 
 /// The key unit's end. Keep exactly one for the stored pairing.
@@ -129,8 +135,21 @@ impl<S: PairingStore> KeyTunnel<S> {
 
     /// `None` while not up, or if the session is used up.
     pub fn seal(&mut self, report: &Report, out: &mut [u8; MAX_PACKET_LEN]) -> Option<usize> {
+        self.seal_frame(Frame::Report(*report), out)
+    }
+
+    /// As [`seal`](Self::seal), for one report of a companion message.
+    pub fn seal_companion(
+        &mut self,
+        report: &Report,
+        out: &mut [u8; MAX_PACKET_LEN],
+    ) -> Option<usize> {
+        self.seal_frame(Frame::Companion(*report), out)
+    }
+
+    fn seal_frame(&mut self, frame: Frame, out: &mut [u8; MAX_PACKET_LEN]) -> Option<usize> {
         let session = self.session.as_mut()?;
-        seal(report, out, |plain, out| session.seal(plain, out))
+        seal(frame, out, |plain, out| session.seal(plain, out))
     }
 }
 
@@ -219,9 +238,39 @@ impl DongleTunnel {
 
     /// `None` while not up, or if the session is used up.
     pub fn seal(&mut self, report: &Report, out: &mut [u8; MAX_PACKET_LEN]) -> Option<usize> {
+        self.seal_frame(Frame::Report(*report), out)
+    }
+
+    /// As [`seal`](Self::seal), for one report of a companion message.
+    pub fn seal_companion(
+        &mut self,
+        report: &Report,
+        out: &mut [u8; MAX_PACKET_LEN],
+    ) -> Option<usize> {
+        self.seal_frame(Frame::Companion(*report), out)
+    }
+
+    fn seal_frame(&mut self, frame: Frame, out: &mut [u8; MAX_PACKET_LEN]) -> Option<usize> {
         let DongleState::Up(session) = &mut self.state else {
             return None;
         };
-        seal(report, out, |plain, out| session.seal(plain, out))
+        seal(frame, out, |plain, out| session.seal(plain, out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `.planning/decisions/2026-12-31-companion-channel.md`, section 3: older
+    /// firmware ignores a frame type it does not know, so that boards with
+    /// mixed versions degrade to a timeout. Keep that property.
+    #[test]
+    fn companion_channel_adr_an_unknown_frame_type_is_ignored() {
+        let mut frame = [0; MAX_FRAME_LEN];
+        for kind in [0x80, 0x83, 0xff] {
+            frame[0] = kind;
+            assert_eq!(plaintext(&frame), Step::Nothing);
+        }
     }
 }

@@ -609,7 +609,8 @@ async fn relay_over(
                             len = Some(n);
                         }
                         Ok(Step::Report(report)) => from_dongle(report),
-                        Ok(Step::Nothing) => {}
+                        // The companion channel is not wired up yet.
+                        Ok(Step::Nothing | Step::Companion(_)) => {}
                         Err(Fault::Restart) => return Err(Error::Handshake),
                         Err(Fault::Broken) => return Err(Error::Broken),
                         Err(Fault::Ignored) => warn!("message not taken"),
