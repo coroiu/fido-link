@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <!-- GitHub Pages sends no headers of ours, so the policy is here. -->
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
   <title>fido-link flasher</title>
@@ -14,10 +14,11 @@
 <body>
   <main>
     <h1>fido-link flasher</h1>
-    <p><a href="./index.html">Settings</a></p>
+    <nav><a href="./index.html">Settings</a></nav>
     <p id="message" role="status" aria-live="polite"></p>
 
     <div id="flasher">
+      <img class="art cable" src="./art/swapping.png" alt="" width="222" height="354">
       <fieldset id="choose">
         <h2>Board</h2>
         <label class="choice"><input type="radio" name="board" value="dongle"> Dongle</label>
@@ -43,7 +44,7 @@
         <label class="choice"><input type="checkbox" id="safe"> The YubiKey is unplugged and the screen says 5V off.</label>
       </section>
 
-      <p><button type="button" id="flash" disabled>Flash</button></p>
+      <p><button type="button" id="flash" class="go" disabled>Flash</button></p>
       <p id="revision" class="hint"></p>
       <p class="hint">Pairing and settings are kept. If the board had a development build, pair again.</p>
       <p class="hint">A board with other firmware needs <code>espflash erase-flash</code> once.</p>

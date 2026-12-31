@@ -19,7 +19,7 @@ import {
 
 /** Compiled into the images when set, release builds too. They are public. */
 export const SECRETS = ['WIFI_SSID', 'WIFI_PASS', 'LOG_ADDR', 'DEV_UPDATE_PUBKEY'];
-const SITE = ['index.html', 'flash.html', 'style.css', 'js', 'vendor'];
+const SITE = ['index.html', 'flash.html', 'style.css', 'art', 'js', 'vendor'];
 const CRATES = ['dongle', 'key-unit'];
 
 /** Throws if anything would build a secret or a development feature in. */
