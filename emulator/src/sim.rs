@@ -127,6 +127,8 @@ pub struct World {
     pub store_fault: bool,
     /// What the backlight is set to, in percent.
     pub backlight: u8,
+    /// What it was when 5V was last enabled.
+    pub backlight_at_5v: Option<u8>,
     pub image: Image,
     /// The network task stops making progress.
     pub net_stuck: bool,
@@ -159,6 +161,7 @@ impl Default for World {
             settings: (None, None),
             store_fault: false,
             backlight: 100,
+            backlight_at_5v: None,
             image: Image::Confirmed,
             net_stuck: false,
             boots: 0,
@@ -206,6 +209,9 @@ impl World {
         }
         if register == REG_POWER && value & OTG != 0 && self.cable {
             log::error!("HAZARD: 5V enabled while the port is powered");
+        }
+        if register == REG_POWER && value & OTG != 0 && !self.five_volts() {
+            self.backlight_at_5v = Some(self.backlight);
         }
         if let Some(slot) = self.registers.get_mut(usize::from(register)) {
             *slot = value;

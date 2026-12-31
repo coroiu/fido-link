@@ -324,6 +324,8 @@ impl App {
             screen.show_status();
             screen.set(Line::Power, "Checking the USB port...");
             screen.clear_device();
+            // A dark screen would hide that for as long as this takes.
+            self.light(board, supply(pmu, self.state), true, now);
             // Left over from the last time 5V was on.
             while board.usb_poll().is_some() {}
             match power_on(pmu, board) {
@@ -426,13 +428,12 @@ impl App {
         // to warnings and a coming reboot.
         let now = board.now();
         let supply = supply(pmu, self.state);
-        self.menu_allowed = supply == Supply::Ready
-            && self.reboot.is_none()
-            && !WARNINGS.contains(&screen.status().power.as_str());
+        let warning = WARNINGS.contains(&screen.status().power.as_str());
+        self.menu_allowed = supply == Supply::Ready && self.reboot.is_none() && !warning;
         if !self.menu_allowed {
             self.menu.close();
         }
-        self.light(board, supply, input, now);
+        self.light(board, supply, input || warning, now);
         self.menu.set_info(self.info());
         let demo = self.demo.frame(supply, now);
         if self.menu.title().is_some() {
@@ -475,9 +476,10 @@ impl App {
 
     /// Sets the backlight. The screen only goes dark with 5V confirmed off and
     /// no reboot due: a dark board looks off, and must then be safe to plug in.
-    fn light<B: Platform>(&mut self, board: &mut B, supply: Supply, input: bool, now: Duration) {
+    /// `keep_lit` is for input and for a warning, which has to stay readable.
+    fn light<B: Platform>(&mut self, board: &mut B, supply: Supply, keep_lit: bool, now: Duration) {
         let may_sleep = matches!(supply, Supply::Ready | Supply::Off) && self.reboot.is_none();
-        if input || !may_sleep {
+        if keep_lit || !may_sleep {
             self.last_input = now;
         }
         self.asleep = now.saturating_sub(self.last_input) >= self.settings.screen_off();

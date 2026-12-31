@@ -438,6 +438,41 @@ mod tests {
     }
 
     #[test]
+    fn a_warning_stays_lit_past_the_screen_timeout() {
+        for (cause, warning) in [
+            ("set cable on; press power; wait 2000", "REFUSED"),
+            ("set boost-fault on; press power; wait 2000", "5V failed"),
+            (
+                "set yubikey off; press power; set boost-fault on; wait 1100",
+                "5V FAULT",
+            ),
+        ] {
+            let mut script = script();
+            run(&mut script, cause);
+            run(
+                &mut script,
+                &format!("expect 5v off; wait 100000; expect text {warning}; expect backlight 70"),
+            );
+            // Once it is gone, the screen goes dark as usual.
+            run(
+                &mut script,
+                "set cable off; set boost-fault off; set yubikey on; press power; \
+                 expect 5v on; press demo; expect 5v off; wait 31000; expect backlight 0",
+            );
+        }
+    }
+
+    #[test]
+    fn a_dark_screen_is_lit_before_5v_goes_on() {
+        let mut script = script();
+        run(
+            &mut script,
+            "wait 31000; expect backlight 0; press power; expect 5v on",
+        );
+        assert_eq!(lock(&script.sim.world).backlight_at_5v, Some(70));
+    }
+
+    #[test]
     fn dev_mode_is_toggled_from_the_menu_after_a_confirmation() {
         run(
             &mut script(),
