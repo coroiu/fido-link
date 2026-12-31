@@ -72,6 +72,7 @@ END
 | `set dongle on\|off` | the dongle in the port, in place of the YubiKey |
 | `set dongle-button on\|off` | the dongle's BOOT button, for pairing |
 | `expect pairing SCENE\|none`, `expect paired on\|off` | the pairing screen; both boards paired |
+| `expect paired key\|dongle on\|off` | one board's record |
 | `set cbor-mute on\|off` | it takes `INIT` but answers nothing else |
 | `computer` | the computer sends `CTAPHID_INIT` through the dongle and the relay |
 | `computer register\|signin\|preflight SITE`, `computer reset`, `computer cancel` | CTAP2 requests from the computer; `preflight` is a silent one |

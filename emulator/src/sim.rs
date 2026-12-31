@@ -19,6 +19,7 @@ use bridge_core::ctaphid::{
 };
 use bridge_core::link::{Entropy, EntropyUnavailable, PairingRecord, PairingStore};
 use bridge_core::pairing::{PairingDevice, Reports, SlotStore, Slots, IMAGE_LEN, SLOTS};
+use bridge_core::relay::refusal;
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::*;
 use embedded_hal::delay::DelayNs;
@@ -139,6 +140,8 @@ pub struct World {
     pub dongle_pairing: MemorySlots,
     /// The key unit keeps the link to the dongle down.
     pub link_paused: bool,
+    /// The pairing was forgotten and none made since: there is no link.
+    pub forgotten: bool,
     /// The YubiKey does not answer.
     pub mute: bool,
     /// What is on the YubiKey.
@@ -203,6 +206,7 @@ impl Default for World {
             key_pairing: MemorySlots::default(),
             dongle_pairing: MemorySlots::default(),
             link_paused: false,
+            forgotten: false,
             mute: false,
             key: fake_key(),
             cbor_mute: false,
@@ -528,7 +532,7 @@ impl Platform for Board {
         } else if self.attached && !lock(&self.world).mute {
             if let Some(reply) = self.answer(report) {
                 // The relay sees every IN report, the key unit's own too.
-                if self.relay.from_usb(&reply, self.now()) {
+                if self.relay.from_usb(&reply, self.now()) && !self.link_down() {
                     lock(&self.world).computer_gets(reply);
                 }
                 self.events.push_back(UsbEvent::Report(reply));
@@ -627,11 +631,25 @@ impl Platform for Board {
         }
         SlotStore::new(&mut world.key_pairing)
             .save(record)
-            .map_err(|e| format!("{e:?}"))
+            .map_err(|e| format!("{e:?}"))?;
+        world.forgotten = false;
+        Ok(())
     }
 
     fn link_pause(&mut self, paused: bool) {
         lock(&self.world).link_paused = paused;
+    }
+
+    fn forget_pairing(&mut self) -> Result<(), String> {
+        let mut world = lock(&self.world);
+        if world.store_fault {
+            return Err("fake storage fault".into());
+        }
+        SlotStore::new(&mut world.key_pairing)
+            .forget()
+            .map_err(|e| format!("{e:?}"))?;
+        world.forgotten = true;
+        Ok(())
     }
 
     fn net(&self) -> Option<Net> {
@@ -682,6 +700,11 @@ impl Platform for Board {
 }
 
 impl Board {
+    fn link_down(&self) -> bool {
+        let world = lock(&self.world);
+        world.forgotten || world.link_paused
+    }
+
     fn computer_gets(&mut self, reports: impl IntoIterator<Item = Report>) {
         let mut world = lock(&self.world);
         reports.into_iter().for_each(|r| world.computer_gets(r));
@@ -710,7 +733,12 @@ impl Board {
             let Some(report) = lock(&self.world).from_computer.pop_front() else {
                 break;
             };
-            let error = self.relay.from_link(report, self.now());
+            // Without a link the dongle answers the computer itself.
+            let error = if self.link_down() {
+                refusal(&report)
+            } else {
+                self.relay.from_link(report, self.now())
+            };
             self.computer_gets(error);
         }
         let due = self.relay.poll(self.now());
@@ -818,6 +846,8 @@ impl Sim {
         let (boot, net) = {
             let mut world = lock(&world);
             world.boots += 1;
+            // RAM of the firmware.
+            world.link_paused = false;
             // What the bootloader does.
             world.image = match world.image {
                 Image::Installed => Image::Trial,

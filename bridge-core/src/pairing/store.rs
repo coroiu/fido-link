@@ -3,6 +3,8 @@
 //!
 //! Each save goes to the slot that does not hold the newest record, so the
 //! newest is never touched while its successor is written.
+//!
+//! [`SlotStore::forget`] erases both.
 
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -29,6 +31,13 @@ pub trait Slots {
     /// during the call may leave the slot holding anything, but must not touch
     /// the other one.
     fn write(&mut self, slot: usize, image: &[u8; IMAGE_LEN]) -> Result<(), Self::Error>;
+
+    /// Removes what the slot holds. Durable, as [`write`](Self::write). The
+    /// default overwrites it with zeros, which erases where `write` replaces
+    /// the bytes in place.
+    fn erase(&mut self, slot: usize) -> Result<(), Self::Error> {
+        self.write(slot, &[0; IMAGE_LEN])
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,20 +65,52 @@ impl<S: Slots + ?Sized> Slots for &mut S {
     fn write(&mut self, slot: usize, image: &[u8; IMAGE_LEN]) -> Result<(), Self::Error> {
         (**self).write(slot, image)
     }
+
+    fn erase(&mut self, slot: usize) -> Result<(), Self::Error> {
+        (**self).erase(slot)
+    }
 }
 
-pub struct SlotStore<S>(S);
+pub struct SlotStore<S> {
+    slots: S,
+    /// [`forget`](Self::forget) has been called.
+    forgotten: bool,
+}
 
 impl<S: Slots> SlotStore<S> {
     pub const fn new(slots: S) -> Self {
-        Self(slots)
+        Self {
+            slots,
+            forgotten: false,
+        }
+    }
+
+    /// Erases the pairing. From this call on, also if it fails, this store
+    /// loads nothing and saves nothing: a handshake that read the record before
+    /// must not write it back. Make a new store to pair again.
+    pub fn forget(&mut self) -> Result<(), SlotError<S::Error>> {
+        // Unreadable slots are erased too.
+        let newest = self.newest().ok().flatten().map_or(0, |found| found.slot);
+        self.forgotten = true;
+        let mut result = Ok(());
+        // The newest last: cut off in between, the pairing is still whole
+        // rather than an older one brought back.
+        for step in 1..=SLOTS {
+            let erased = self.slots.erase((newest + step) % SLOTS);
+            result = result.and(erased.map_err(SlotError::Slots));
+        }
+        result?;
+        match self.newest().map_err(SlotError::Slots)? {
+            Some(_) => Err(SlotError::Verify),
+            None => Ok(()),
+        }
     }
 
     fn newest(&mut self) -> Result<Option<Found>, S::Error> {
         let mut newest: Option<Found> = None;
         let mut image = Zeroizing::new([0; IMAGE_LEN]);
         for slot in 0..SLOTS {
-            self.0.read(slot, &mut image)?;
+            self.slots.read(slot, &mut image)?;
             let Some((sequence, record)) = parse(&image) else {
                 continue;
             };
@@ -104,11 +145,17 @@ impl<S: Slots> PairingStore for SlotStore<S> {
     type Error = SlotError<S::Error>;
 
     fn load(&mut self) -> Result<PairingRecord, Self::Error> {
+        if self.forgotten {
+            return Err(SlotError::Empty);
+        }
         let newest = self.newest().map_err(SlotError::Slots)?;
         newest.map(|found| found.record).ok_or(SlotError::Empty)
     }
 
     fn save(&mut self, record: &PairingRecord) -> Result<(), Self::Error> {
+        if self.forgotten {
+            return Err(SlotError::Empty);
+        }
         let newest = self.newest().map_err(SlotError::Slots)?;
         let (slot, sequence) = newest.map_or((0, 0), |found| {
             // 2^32 saves are beyond any flash.
@@ -120,9 +167,9 @@ impl<S: Slots> PairingStore for SlotStore<S> {
         image[8..BODY_LEN].copy_from_slice(&*record.to_bytes());
         let check = check(&image[..BODY_LEN]);
         image[BODY_LEN..BODY_LEN + CHECK_LEN].copy_from_slice(&check);
-        self.0.write(slot, &image).map_err(SlotError::Slots)?;
+        self.slots.write(slot, &image).map_err(SlotError::Slots)?;
         let mut back = Zeroizing::new([0; IMAGE_LEN]);
-        self.0.read(slot, &mut back).map_err(SlotError::Slots)?;
+        self.slots.read(slot, &mut back).map_err(SlotError::Slots)?;
         if *back != *image {
             return Err(SlotError::Verify);
         }

@@ -131,6 +131,16 @@ impl Script {
                     return Err(format!("paired (key unit, dongle) is {got:?}").into());
                 }
             }
+            ["expect", "paired", side @ ("key" | "dongle"), value] => {
+                let mut world = lock(&self.sim.world);
+                let slots = match *side {
+                    "key" => &mut world.key_pairing,
+                    _ => &mut world.dongle_pairing,
+                };
+                if slots.paired() != switch(value)? {
+                    return Err(format!("the {side} side disagrees").into());
+                }
+            }
             ["expect", "relayed", value] => {
                 let count = lock(&self.sim.world).relayed;
                 if count != value.parse()? {
@@ -1175,6 +1185,73 @@ mod tests {
             "set dongle on; set cable on; press power; wait 2000; expect 5v off; \
              expect text REFUSED; expect pairing none",
         );
+    }
+
+    /// Scrolls the device screen to its last row and holds the confirmation.
+    const TO_FORGET: &str = "tap 111 240; tap 111 81; drag 111 320 111 80; wait 500; \
+                             tap 111 393; expect menu FORGET";
+    const HOLD_FORGET: &str = "down 111 333; wait 3300; up; wait 1500";
+
+    fn paired() -> Script {
+        let mut script = script();
+        run(&mut script, PLUG_DONGLE);
+        run(&mut script, "press power; wait 200");
+        run(&mut script, DONGLE_BUTTON);
+        run(
+            &mut script,
+            "wait 2000; set yubikey on; expect 5v off; wait 500; expect paired on",
+        );
+        script
+    }
+
+    #[test]
+    fn forgetting_the_dongle_cuts_the_link_until_paired_again() {
+        let mut script = paired();
+        run(&mut script, TO_FORGET);
+        // A tap is not enough, and cancelling forgets nothing.
+        run(&mut script, "tap 111 333; expect menu FORGET; tap 111 417");
+        run(&mut script, "expect menu DEVICE; expect paired on");
+        run(&mut script, "tap 111 393; expect menu FORGET");
+        run(&mut script, HOLD_FORGET);
+        run(
+            &mut script,
+            "expect boots 2; expect paired key off; expect paired dongle on; \
+             press power; wait 500; expect 5v on; computer; expect computer error; \
+             expect computer nothing; expect relayed 0; press power; expect 5v off",
+        );
+        // Still forgotten after a restart; pairing by cable brings it back.
+        run(&mut script, "reset; wait 500; expect paired key off");
+        run(&mut script, PLUG_DONGLE);
+        run(&mut script, "press power; wait 200");
+        run(&mut script, DONGLE_BUTTON);
+        run(&mut script, "wait 2000; expect paired on");
+    }
+
+    #[test]
+    fn a_pairing_that_cannot_be_forgotten_stays() {
+        let mut script = paired();
+        run(&mut script, "set store-fault on");
+        run(&mut script, TO_FORGET);
+        run(&mut script, HOLD_FORGET);
+        run(
+            &mut script,
+            "expect menu DEVICE; expect boots 1; expect paired on; \
+             expect text Pairing not forgotten",
+        );
+        assert!(!lock(&script.sim.world).link_paused);
+    }
+
+    #[test]
+    fn an_image_on_trial_does_not_forget() {
+        let mut script = paired();
+        run(
+            &mut script,
+            "set wifi down; tap 111 240; tap 111 81; tap 111 321; tap 111 387; wait 1000; \
+             update; wait 1500; expect image trial",
+        );
+        run(&mut script, TO_FORGET);
+        run(&mut script, HOLD_FORGET);
+        run(&mut script, "expect image trial; expect paired on");
     }
 
     /// 5V on, the YubiKey open to the computer.

@@ -315,7 +315,7 @@ fn draw_busy(frame: &mut Frame, intent: &Intent, touch: bool) {
     centred(frame, "GPIO12 CANCELS", 149, Ink::Metal, 1);
 }
 
-fn draw_confirm(frame: &mut Frame, pressed: Option<Point>, progress: u8) {
+pub(crate) fn draw_confirm(frame: &mut Frame, pressed: Option<Point>, progress: u8) {
     // Held is shown by the bar, not by lighting the whole button.
     HOLD.draw(frame, "HOLD 3 SEC", None);
     let width = 66 * i32::from(progress.min(100)) / 100;
