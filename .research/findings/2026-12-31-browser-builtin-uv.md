@@ -55,6 +55,7 @@ Which backend runs (`dom/webauthn/WebAuthnService.{h,cpp}`): Windows uses `WinWe
 The core idea holds for Chromium and authenticator-rs. Gaps in `.planning/decisions/2026-12-31-pin-on-key.md`:
 
 1. **getKeyAgreement cannot be both.** The computer calls it before knowing what the bridge will see next, and uses the result for the UV token, but also for PIN fallback, PIN change and the `hmac-secret`/PRF extension, which the YubiKey must decrypt. If the bridge answers with its own key, "other requests pass through unchanged" is false for those: it must re-encrypt them (and redo `saltAuth`/`pinUvAuthParam`), or hide the feature.
+   Correction (2026-12-31): this cannot work for `hmac-secret` output, which sits in the signed authenticator data. See `.planning/decisions/2026-12-31-pin-on-key-amendment.md`.
 2. **`uv:true` without a token subcommand** must be handled: get a token from the YubiKey with the PIN, add `pinUvAuthParam`, drop `uv`. Sources: WebKit legacy path, Chromium case above.
 3. **The PIN box can still appear.** Keeping `clientPin:true` allows fallback to it. Never answer `UV_BLOCKED` or `uvRetries` 0 for recoverable cases; or omit `clientPin` in PIN mode (not `false`, which means "no PIN set"), which removes the fallback. Omitting is untested.
 4. **Status mapping.** Wrong PIN on the key: `UV_INVALID`. Deny/cancel: `OPERATION_DENIED`. Do not forward YubiKey PIN errors (`PIN_INVALID`, `PIN_BLOCKED`) as the UV token reply.
