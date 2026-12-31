@@ -1,6 +1,8 @@
 //! The dongle's rule: one request at a time, and `NoKeyUnit` when the key unit
 //! is out of reach. It enforces nothing else.
 
+use core::fmt;
+
 use super::message::header;
 use super::{Answer, Inbox, Reports, Status};
 use crate::ctaphid::Report;
@@ -22,13 +24,24 @@ struct Open {
 /// What to do with a report from the page.
 // No allocator to box the reports with.
 #[allow(clippy::large_enum_variant)]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub enum FromPage {
     Nothing,
     /// Send these to the key unit, as companion frames.
     Forward(Reports),
     /// Send these back to the page.
     Answer(Reports),
+}
+
+/// The reports may carry a `WiFi` password, so their bytes are left out.
+impl fmt::Debug for FromPage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Nothing => "Nothing",
+            Self::Forward(_) => "Forward(..)",
+            Self::Answer(_) => "Answer(..)",
+        })
+    }
 }
 
 #[derive(Default)]

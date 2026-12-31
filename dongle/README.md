@@ -6,6 +6,10 @@ unit through an encrypted session (`bridge_core::tunnel`). Without a key unit
 every request is answered with `CTAPHID_ERROR` (other), and so are requests left
 unanswered when the link drops.
 
+A second HID interface (usage page `0xFF4C`, 64-byte reports) carries the
+companion page's settings messages to the key unit, in release builds too. With
+`plaintext-link` it only answers that there is no key unit.
+
 No eFuses are written, and none may be.
 
 ## Development and release builds

@@ -16,6 +16,7 @@ mod stack;
 mod usb_host;
 mod usb_link;
 mod wifi_log;
+mod wifi_store;
 
 use std::cell::RefCell;
 use std::error::Error;
@@ -24,6 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
+use bridge_core::companion::{Reports, Wifi};
 use bridge_core::link::{Entropy, EntropyUnavailable, PairingRecord, PairingStore};
 use esp_idf_svc::hal::delay::FreeRtos;
 use esp_idf_svc::hal::gpio::{AnyIOPin, Input, Output, PinDriver, Pull};
@@ -50,6 +52,7 @@ use log::{error, info, warn};
 
 use crate::display::Backlight;
 use crate::i2c_bus::Bus;
+use crate::wifi_store::WifiStore;
 
 type Pmu = Sy6970<Bus, FreeRtos>;
 type TouchPanel = Cst226se<Bus, PinDriver<'static, Output>>;
@@ -217,9 +220,15 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
             .ok()
             .flatten()
     }));
+    let wifi = nvs.clone().and_then(WifiStore::open);
     let mut net = false;
     match nvs.filter(|_| on) {
-        Some(nvs) => match dev_net::start(peripherals.modem, nvs, running) {
+        Some(nvs) => match dev_net::start(
+            peripherals.modem,
+            wifi.as_ref().and_then(WifiStore::load).as_ref(),
+            nvs,
+            running,
+        ) {
             Ok(()) => net = true,
             Err(e) => {
                 wifi_log::discard();
@@ -290,6 +299,7 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
         usb_tx,
         usb_rx,
         settings,
+        wifi,
         backlight,
         light,
         net,
@@ -332,6 +342,7 @@ struct Board {
     usb_tx: mpsc::SyncSender<usb_host::Event>,
     usb_rx: Receiver<usb_host::Event>,
     settings: Option<EspDefaultNvs>,
+    wifi: Option<WifiStore>,
     backlight: Backlight,
     light: Ltr553<Bus>,
     /// The network thread is running.
@@ -484,6 +495,24 @@ impl Platform for Board {
             .and_then(|()| store.set_u8(AUTO_BRIGHTNESS, settings.auto_brightness().into()))
             .and_then(|()| store.set_u8(RANGE_LOCK, settings.range_lock().into()))
             .map_err(|e| e.to_string())
+    }
+
+    // Nothing comes in a `plaintext-link` build: see `session`.
+    fn companion_poll(&mut self) -> Option<Report> {
+        ble::companion_poll()
+    }
+
+    fn companion_send(&mut self, reports: Reports) {
+        ble::companion_send(reports);
+    }
+
+    fn wifi_set(&mut self) -> bool {
+        self.wifi.as_ref().and_then(WifiStore::load).is_some()
+    }
+
+    fn store_wifi(&mut self, network: Option<&Wifi>) -> Result<(), String> {
+        let store = self.wifi.as_ref().ok_or("no WiFi storage")?;
+        store.save(network).map_err(|e| e.to_string())
     }
 
     fn set_backlight(&mut self, percent: u8) {

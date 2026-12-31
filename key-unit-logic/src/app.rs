@@ -9,6 +9,9 @@ use core::fmt::{Debug, Display};
 use core::net::Ipv4Addr;
 use core::time::Duration;
 
+use bridge_core::companion::{
+    decode_request, Answer, Info as CompanionInfo, Reports, Status, Wifi,
+};
 use bridge_core::link::{Entropy, EntropyUnavailable, PairingRecord};
 use embedded_graphics::draw_target::DrawTarget;
 use embedded_graphics::pixelcolor::Rgb565;
@@ -20,15 +23,19 @@ use crate::activity::{Event as Activity, Log};
 use crate::approval::Ask;
 use crate::auto_brightness::{AutoBrightness, READ_PERIOD};
 use crate::battery::LowBattery;
+use crate::companion::{
+    rule, Change, Companion, Decided, Question, Rule, QUESTION_PAUSE, REPORTS_PER_PASS,
+    STORE_PERIOD,
+};
 use crate::demo::{self, Action, Demo, Supply};
 use crate::devmode::{self, LongPress, Trial, Verdict};
 use crate::diagnostics::Link;
 use crate::fido::{Expired, InitProbe, Outcome, Report};
 use crate::health;
 use crate::input::{Button, Touch};
-use crate::menu::{Command, Info, Menu};
+use crate::menu::{Command, Info, Menu, SETTLE_TIME};
 use crate::pairing;
-use crate::prompt::Prompt;
+use crate::prompt::{Prompt, FOLLOWS, FOLLOW_ARM};
 use crate::range::Range;
 use crate::recent::Recent;
 use crate::relay::Usage;
@@ -216,6 +223,24 @@ pub trait Platform {
     fn store_dev_mode(&mut self, on: bool) -> Result<(), String>;
     /// Stores what the menu changed.
     fn store_settings(&mut self, settings: Settings) -> Result<(), String>;
+    /// The next companion report from the dongle, without blocking. It may
+    /// carry a `WiFi` password: never log it. A build whose link is not
+    /// authenticated must give none.
+    fn companion_poll(&mut self) -> Option<Report> {
+        None
+    }
+    /// Sends an answer to the dongle, without blocking.
+    fn companion_send(&mut self, _reports: Reports) {}
+    /// Whether a `WiFi` network is stored. One built into the image does not
+    /// count ([`crate::wifi`]).
+    fn wifi_set(&mut self) -> bool {
+        false
+    }
+    /// Stores the `WiFi` network, or with `None` removes it, durably. The error
+    /// must not quote the password.
+    fn store_wifi(&mut self, _wifi: Option<&Wifi>) -> Result<(), String> {
+        Err("no WiFi store".into())
+    }
     /// In percent; 0 switches the backlight off.
     fn set_backlight(&mut self, percent: u8);
     /// The light sensor's counts, without waiting; `None` if there is no new
@@ -338,6 +363,16 @@ pub struct App {
     /// warning on screen and no reboot due.
     menu_allowed: bool,
     settings: Settings,
+    /// Requests from the computer for the key unit itself.
+    companion: Companion,
+    /// The settings as last stored.
+    saved: Settings,
+    /// When settings were last written.
+    stored_at: Option<Duration>,
+    /// The computer changed a setting that is not written yet.
+    save_due: bool,
+    /// The last write of the settings failed.
+    store_failed: bool,
     /// Chosen in the menu, not yet acted on.
     command: Option<Command>,
     /// The YubiKey job in progress.
@@ -387,6 +422,10 @@ pub struct App {
     five_volts_off: bool,
     /// The screen is dark for lack of input.
     asleep: bool,
+    /// [`App::last_input`] as the screen went dark, and when that was. It stays
+    /// dark until there is input, whatever the computer sets the time to.
+    dark_input: Duration,
+    dark_since: Duration,
     /// The current contact woke the screen, and does nothing else.
     waking: bool,
     /// Touched since the last step.
@@ -448,6 +487,11 @@ impl App {
             menu: Menu::default(),
             menu_allowed: false,
             settings: boot.settings,
+            companion: Companion::default(),
+            saved: boot.settings,
+            stored_at: None,
+            save_due: false,
+            store_failed: false,
             command: None,
             run: None,
             prompt: None,
@@ -468,6 +512,8 @@ impl App {
             version: "",
             codes: false,
             asleep: false,
+            dark_input: Duration::ZERO,
+            dark_since: Duration::ZERO,
             waking: false,
             touched: false,
             last_input: Duration::ZERO,
@@ -491,7 +537,8 @@ impl App {
     /// A touch on the screen. A tap opens the menu; like the demo, it is only
     /// there while 5V is confirmed off, and it does not cover a warning. A
     /// contact that starts on a dark screen only lights it. While a request
-    /// waits for approval, a tap answers it.
+    /// waits for approval, a tap answers it, and while the computer asks for a
+    /// change, a held finger or a tap on `DENY`.
     pub fn touch(&mut self, touch: Touch) {
         self.touched = true;
         if let Touch::Down(_) = touch {
@@ -500,6 +547,10 @@ impl App {
         // Only up with 5V on, when the screen is never dark.
         if let Some(prompt) = self.prompt.as_mut() {
             prompt.touch(touch);
+            return;
+        }
+        if let Some(question) = self.companion.question.as_mut() {
+            question.touch(touch);
             return;
         }
         if self.waking || !self.menu_allowed || self.run.is_some() {
@@ -519,6 +570,9 @@ impl App {
         if let Some(prompt) = self.prompt.as_mut() {
             prompt.touch_lost();
         }
+        if let Some(question) = self.companion.question.as_mut() {
+            question.touch_lost();
+        }
     }
 
     fn take(&mut self, command: Command) {
@@ -532,12 +586,14 @@ impl App {
 
     /// Whether the touch controller may run: only with 5V confirmed off, so
     /// that it cannot disturb the PMU's bus while 5V is on. The exception is a
-    /// request waiting for approval, which can only happen with 5V on; the PMU
+    /// request waiting for approval, which can only happen with 5V on, or a
+    /// question of the computer's asked then; the PMU
     /// driver then puts it back in reset before it switches 5V off
     /// ([`Sy6970::before_off`]).
     pub fn wants_touch<I: I2c, D: DelayNs>(&self, pmu: &Sy6970<I, D>) -> bool {
         let off = self.state == State::Off && !pmu.maybe_on() && self.run.is_none();
-        let asking = self.state != State::Off && self.prompt.is_some();
+        let question = self.prompt.is_some() || self.companion.question.is_some();
+        let asking = self.state != State::Off && question;
         (off || asking) && self.reboot.is_none() && self.sleeper.stage() != Stage::Sleep
     }
 
@@ -561,6 +617,11 @@ impl App {
     /// What is on screen waiting for approval, if anything.
     pub fn prompt(&self) -> Option<&Ask> {
         self.prompt.as_ref().map(Prompt::ask)
+    }
+
+    /// What the computer asks to change, if that is on screen.
+    pub fn question(&self) -> Option<&Change> {
+        self.companion.question.as_ref().map(|q| &q.change)
     }
 
     /// What the menu and the diagnostics screen show.
@@ -690,6 +751,15 @@ impl App {
                     board.decide(prompt.ask().id, false);
                 }
                 clicked[Button::Power as usize].then_some(Action::PowerOff)
+            }
+            // Likewise for what the computer asks for. It was on screen: it is
+            // only ever asked at the end of a pass.
+            None if self.companion.question.is_some() && (clicked[0] || clicked[1]) => {
+                if let Some(question) = self.companion.question.as_mut() {
+                    question.deny();
+                }
+                (clicked[Button::Power as usize] && self.state != State::Off)
+                    .then_some(Action::PowerOff)
             }
             // The dongle's screens have the buttons to themselves.
             None if self.pairing.is_some() => self.pairing_buttons(board, screen, clicked, now),
@@ -914,6 +984,15 @@ impl App {
                 self.auto.reading(counts);
             }
         }
+        // After all of the above, so that a question gives way to it.
+        self.serve_companion(board, screen, link_drops, link, warning, now);
+        if self.companion.question.is_some() {
+            // A sign-in that follows it arms as one that follows another does,
+            // and the menu underneath forgets a finger it will not see lifted.
+            self.asked_at = Some(now);
+            self.menu.cancel_contact();
+        }
+        self.flush_settings(board, screen, false);
         let keep_lit = input || warning || self.run.is_some() || self.prompt.is_some();
         self.light(board, supply, keep_lit, now);
         if self.asleep {
@@ -940,6 +1019,8 @@ impl App {
         .filter(|_| !warning && self.reboot.is_none());
         if let Some(prompt) = &self.prompt {
             screen.show_frame(|frame| prompt.draw(frame, now));
+        } else if let Some(question) = &self.companion.question {
+            screen.show_frame(|frame| question.draw(frame, now));
         } else if self.menu.title().is_some() {
             screen.show_frame(|frame| self.menu.draw(frame));
         } else if let Some((scene, tick)) = pairing.or(demo) {
@@ -954,14 +1035,14 @@ impl App {
             job: self.run.is_some(),
             pairing: self.pairing.is_some(),
             warning,
-            prompt: self.prompt.is_some(),
+            prompt: self.prompt.is_some() || self.companion.question.is_some(),
             reboot: self.reboot.is_some(),
             command: self.command.is_some(),
             dev_mode: self.dev_mode,
             trial: self.trial.is_pending(),
             button_down: sleep::WAKE.iter().any(|&b| pressed[b as usize]),
         };
-        self.maybe_sleep(board, pmu, conditions, now);
+        self.maybe_sleep(board, pmu, screen, conditions, now);
 
         if self.run.is_some() {
             // Reports go through this loop.
@@ -1026,19 +1107,22 @@ impl App {
 
     /// Parks the link and sleeps once the screen has been dark for long enough,
     /// if nothing is against it.
-    fn maybe_sleep<B, I, D>(
+    fn maybe_sleep<B, I, D, P>(
         &mut self,
         board: &mut B,
         pmu: &mut Sy6970<I, D>,
+        screen: &mut Screen<P>,
         mut conditions: Conditions,
         now: Duration,
     ) where
         B: Platform,
         I: I2c,
         D: DelayNs,
+        P: DrawTarget<Color = Rgb565>,
+        P::Error: Debug,
     {
         let due = self.asleep
-            && now.saturating_sub(self.last_input) >= self.settings.screen_off() + SLEEP_AFTER
+            && now.saturating_sub(self.dark_since) >= SLEEP_AFTER
             && now >= self.next_sleep;
         let mut wanted = due && conditions.allow_but_for_input();
         if wanted {
@@ -1070,6 +1154,7 @@ impl App {
                     board.link_park(false);
                     return;
                 }
+                self.flush_settings(board, screen, true);
                 board.light_standby();
                 match pmu.prepare_sleep() {
                     Ok(()) => {
@@ -1097,11 +1182,7 @@ impl App {
     {
         match self.command.take() {
             Some(Command::Set(_)) => {
-                // Already in use; a failure only means it will not last.
-                if let Err(e) = board.store_settings(self.settings) {
-                    error!("could not store the settings: {e}");
-                    screen.set(Line::Detail, &format!("Settings not saved: {e}"));
-                    self.fail("SETTINGS NOT SAVED", board.now());
+                if !self.save_settings(board, screen) {
                     self.menu.set_notice("NOT SAVED");
                 }
             }
@@ -1119,6 +1200,241 @@ impl App {
             }
             None => {}
         }
+    }
+
+    /// Writes the settings, which are in use already: a failure only means they
+    /// will not last. False if it failed.
+    fn save_settings<B, P>(&mut self, board: &mut B, screen: &mut Screen<P>) -> bool
+    where
+        B: Platform,
+        P: DrawTarget<Color = Rgb565>,
+        P::Error: Debug,
+    {
+        self.stored_at = Some(board.now());
+        let stored = board.store_settings(self.settings);
+        self.store_failed = stored.is_err();
+        match stored {
+            Ok(()) => {
+                self.saved = self.settings;
+                true
+            }
+            Err(e) => {
+                error!("could not store the settings: {e}");
+                screen.set(Line::Detail, &format!("Settings not saved: {e}"));
+                self.fail("SETTINGS NOT SAVED", board.now());
+                false
+            }
+        }
+    }
+
+    /// Writes what the computer changed, if it differs from what is stored: at
+    /// most every [`STORE_PERIOD`] to spare the flash, or at once before the
+    /// board sleeps or restarts. A failed write is tried again.
+    fn flush_settings<B, P>(&mut self, board: &mut B, screen: &mut Screen<P>, at_once: bool)
+    where
+        B: Platform,
+        P: DrawTarget<Color = Rgb565>,
+        P::Error: Debug,
+    {
+        let now = board.now();
+        let due = at_once
+            || self
+                .stored_at
+                .is_none_or(|at| now.saturating_sub(at) >= STORE_PERIOD);
+        if self.save_due && due {
+            let stored = self.settings == self.saved || self.save_settings(board, screen);
+            self.save_due = !stored;
+        }
+    }
+
+    /// Answers the computer's requests for the key unit, and ends the question
+    /// that one of them put on screen. None of this is use: it keeps neither 5V
+    /// on nor the screen lit, and does not put sleep off.
+    fn serve_companion<B, P>(
+        &mut self,
+        board: &mut B,
+        screen: &mut Screen<P>,
+        link_drops: u32,
+        link: Link,
+        warning: bool,
+        now: Duration,
+    ) where
+        B: Platform,
+        P: DrawTarget<Color = Rgb565>,
+        P::Error: Debug,
+    {
+        let down = matches!(link, Link::Down { .. });
+        if down || link_drops != self.companion.link_drops {
+            self.companion.link_drops = link_drops;
+            self.companion.inbox.reset();
+        }
+        // Nobody is left to answer: the dongle says `NoKeyUnit`.
+        let lost = self
+            .companion
+            .question
+            .as_ref()
+            .is_some_and(|q| down || q.link_drops != link_drops);
+        if lost {
+            self.companion.question = None;
+        }
+        // A sign-in always wins, as does whatever else needs the screen.
+        let busy = board.asking().is_some()
+            || self.run.is_some()
+            || self.pairing.is_some()
+            // A held confirmation must not be interrupted.
+            || self.menu.hold_to_confirm()
+            || self.trial.is_pending()
+            || self.reboot.is_some()
+            || warning;
+        if let Some(mut question) = self.companion.question.take() {
+            let ended = if busy {
+                Some(Status::Interrupted)
+            } else {
+                match question.tick(now) {
+                    None => None,
+                    Some(Decided::Allowed) => Some(self.apply(board, screen, question.change)),
+                    Some(decided) => {
+                        self.companion.quiet_until = now + QUESTION_PAUSE;
+                        Some(if decided == Decided::Denied {
+                            Status::Denied
+                        } else {
+                            Status::TimedOut
+                        })
+                    }
+                }
+            };
+            match ended {
+                Some(status) => {
+                    let answer = Answer::new(question.id, question.operation, status);
+                    board.companion_send(answer.encode().reports());
+                }
+                None => self.companion.question = Some(question),
+            }
+        }
+        for _ in 0..REPORTS_PER_PASS {
+            let Some(report) = board.companion_poll() else {
+                break;
+            };
+            if down {
+                continue;
+            }
+            let Some(message) = self.companion.inbox.push(&report) else {
+                continue;
+            };
+            let answer = match decode_request(message.as_bytes()) {
+                Err(refused) => refused.into(),
+                // One at a time.
+                Ok((id, request)) if self.companion.question.is_some() => {
+                    Answer::new(id, request.operation(), Status::Busy)
+                }
+                Ok((id, request)) => {
+                    let operation = request.operation();
+                    let status = match rule(request, self.settings, self.saved, board.wifi_set()) {
+                        Rule::Info => {
+                            let info = self.companion_info(board);
+                            board.companion_send(Answer::info(id, info).encode().reports());
+                            continue;
+                        }
+                        Rule::Answer(status) => status,
+                        Rule::Use(settings) => self.use_settings(board, screen, settings),
+                        Rule::Ask(_) if busy || now < self.companion.quiet_until => Status::Busy,
+                        Rule::Ask(change) => {
+                            // As a sign-in: one that follows another arms later.
+                            let follows = self
+                                .asked_at
+                                .is_some_and(|at| now.saturating_sub(at) < FOLLOWS);
+                            let arm = if follows { FOLLOW_ARM } else { SETTLE_TIME };
+                            self.companion.question =
+                                Some(Question::new(id, operation, change, link_drops, arm, now));
+                            Status::Asking
+                        }
+                    };
+                    Answer::new(id, operation, status)
+                }
+            };
+            board.companion_send(answer.encode().reports());
+        }
+    }
+
+    fn companion_info<B: Platform>(&self, board: &mut B) -> CompanionInfo {
+        let mut info = CompanionInfo::new(self.version);
+        info.approval = self.settings.approval();
+        info.range_lock = self.settings.range_lock();
+        info.wifi_set = board.wifi_set();
+        info.battery_percent = self.battery_mv.map(battery_percent);
+        info.rssi_dbm = match self.link {
+            Link::Up { rssi } => rssi,
+            Link::Down { .. } => None,
+        };
+        info.brightness = if self.settings.auto_brightness() {
+            0
+        } else {
+            self.settings.brightness()
+        };
+        info.screen_off_s = self.settings.screen_off_seconds();
+        info
+    }
+
+    /// A free setting from the computer: in use at once, written when due.
+    fn use_settings<B, P>(
+        &mut self,
+        board: &mut B,
+        screen: &mut Screen<P>,
+        settings: Settings,
+    ) -> Status
+    where
+        B: Platform,
+        P: DrawTarget<Color = Rgb565>,
+        P::Error: Debug,
+    {
+        if settings == self.settings && settings == self.saved {
+            return Status::Ok;
+        }
+        self.settings = settings;
+        self.save_due = true;
+        self.flush_settings(board, screen, false);
+        // Pending is `Ok`, unless the store has just failed.
+        if self.store_failed && self.settings != self.saved {
+            Status::StoreFailed
+        } else {
+            Status::Ok
+        }
+    }
+
+    /// Does what the user confirmed.
+    fn apply<B, P>(&mut self, board: &mut B, screen: &mut Screen<P>, change: Change) -> Status
+    where
+        B: Platform,
+        P: DrawTarget<Color = Rgb565>,
+        P::Error: Debug,
+    {
+        let stored = match change {
+            Change::ApprovalOn => {
+                self.settings = self.settings.with_approval_on();
+                self.save_settings(board, screen)
+            }
+            Change::RangeLockOn => {
+                self.settings = self.settings.with_range_lock_on();
+                self.save_settings(board, screen)
+            }
+            Change::SetWifi(wifi) => self.save_wifi(board, Some(&wifi)),
+            Change::ClearWifi => self.save_wifi(board, None),
+        };
+        if stored {
+            Status::Ok
+        } else {
+            Status::StoreFailed
+        }
+    }
+
+    fn save_wifi<B: Platform>(&mut self, board: &mut B, wifi: Option<&Wifi>) -> bool {
+        // The platform's words are left out, whatever they quote.
+        let stored = board.store_wifi(wifi).is_ok();
+        if !stored {
+            error!("could not store the WiFi network");
+            self.fail("WIFI NOT SAVED", board.now());
+        }
+        stored
     }
 
     /// Forgets the dongle, then restarts.
@@ -1351,16 +1667,25 @@ impl App {
         if keep_lit || !may_sleep {
             self.last_input = now;
         }
-        self.asleep = now.saturating_sub(self.last_input) >= self.settings.screen_off();
+        let stays = self.asleep && self.last_input == self.dark_input;
+        let timed_out = now.saturating_sub(self.last_input) >= self.settings.screen_off();
+        if timed_out && !stays {
+            self.dark_input = self.last_input;
+            self.dark_since = self.last_input + self.settings.screen_off();
+        }
+        self.asleep = stays || timed_out;
         // Also while dark, so that waking shows the level for the light now.
         let auto = self.auto.percent(now);
         let mut percent = auto
             .filter(|_| self.settings.auto_brightness())
             .unwrap_or(self.settings.brightness());
-        if self.prompt.is_some() {
+        // A question of the computer's shows also on a dark screen, without
+        // counting as input: the screen is dark again once it has gone.
+        let question = self.companion.question.is_some();
+        if self.prompt.is_some() || question {
             percent = percent.max(PROMPT_MIN_PERCENT);
         }
-        if self.asleep {
+        if self.asleep && !question {
             percent = 0;
         }
         if self.backlight != Some(percent) {
@@ -1429,6 +1754,7 @@ impl App {
             now + REBOOT_NOTICE
         });
         if now >= at {
+            self.flush_settings(board, screen, true);
             board.reboot();
         }
     }

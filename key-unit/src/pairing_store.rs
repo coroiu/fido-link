@@ -6,7 +6,8 @@
 //! Removing an NVS key only marks its entries: the bytes, and those of older
 //! records, stay in flash. So [`forget`] leaves a mark, removes the keys, and
 //! the next boot ([`finish_forget`]) erases the whole NVS partition and writes
-//! the settings back. The dongle keeps its record until it is paired again.
+//! the settings back, but not the `WiFi` network ([`crate::wifi_store`]). The
+//! dongle keeps its record until it is paired again.
 
 use std::sync::{Mutex, MutexGuard};
 
@@ -15,6 +16,8 @@ use bridge_core::pairing::{SlotError, SlotStore, Slots, IMAGE_LEN};
 use esp_idf_svc::nvs::{EspDefaultNvs, EspDefaultNvsPartition};
 use esp_idf_svc::sys::{esp, EspError, ESP_ERR_INVALID_STATE};
 use log::{info, warn};
+
+use crate::wifi_store;
 
 const NAMESPACE: &str = "pairing";
 /// Set while the partition has yet to be erased.
@@ -108,7 +111,8 @@ pub fn forget() -> Result<(), EspError> {
     Ok(())
 }
 
-/// Erases the NVS partition if a pairing was forgotten, keeping the settings.
+/// Erases the NVS partition if a pairing was forgotten, keeping the settings
+/// and nothing else: the `WiFi` network goes too.
 /// Call before anything else takes the partition. On failure the mark stays,
 /// [`init`] still refuses the pairing, and the next boot tries again.
 pub fn finish_forget(settings: &str, bytes: &[&str], words: &[&str]) {
@@ -127,6 +131,7 @@ fn purge(settings: &str, bytes: &[&str], words: &[&str]) -> Result<(), EspError>
     for key in KEYS {
         pairing.remove(key)?;
     }
+    EspDefaultNvs::new(partition.clone(), wifi_store::NAMESPACE, true)?.remove(wifi_store::KEY)?;
     let kept = EspDefaultNvs::new(partition.clone(), settings, true)?;
     // A setting that cannot be read falls back to its default.
     let bytes: Vec<_> = bytes

@@ -26,7 +26,7 @@ Andreas's decisions:
 - The FIDO interface cannot carry it: WebHID blocks usage page `0xF1D0` ([blocklist](https://github.com/WICG/webhid/blob/main/blocklist.txt)).
 - The two never mix. The vendor interface yields only companion frames, the FIDO interface only reports (and pairing, as now).
 - Browsers: Chrome and Edge only. Firefox and Safari have no WebHID ([caniuse](https://caniuse.com/webhid)).
-- Limits: with the development console the dongle uses 4 interfaces (embassy-usb's default maximum is 4) and 5 IN endpoints counting endpoint 0, which is all the S3 is believed to have. Nothing more fits in a development build. Unverified on hardware.
+- Limits: with the development console the dongle uses 4 interfaces (embassy-usb's default maximum is 4) and 5 IN endpoints counting endpoint 0, which is all the S3 is believed to have. Nothing more fits in a development build. Both layouts allocate on the PC with the S3's figures in `esp-hal` (5 TX FIFOs, 256 words). Unverified on hardware.
 
 ### 2. Messages: CTAPHID framing, one request at a time
 
@@ -70,6 +70,8 @@ Companion traffic is not use: it does not count for the 5V idle limit, does not 
 - Network name and password move from build-time constants to NVS, with the build-time values as fallback. This also lets one image serve every board.
 - Name 1 to 32, password empty or 8 to 63 characters, printable ASCII only: the screen must be able to show the name exactly.
 - Used from the next start of developer mode, which is still switched on only at the key unit.
+- A network built into the image is only the fallback. `WiFi set` in the answers means a **stored** one. `wifi_set` stores a network that takes precedence, name and password together. Clearing removes the stored one, so a built-in network applies again, and with nothing stored it is answered `Ok` without a question. The computer cannot remove a built-in network. Images from the flasher have none.
+- Clearing removes the NVS entry; the bytes stay in flash until the partition is erased.
 - `DEV_UPDATE_PUBKEY` stays build-time. Whoever sets it can install firmware.
 - Stored unencrypted, like the pairing record, until fido-link-931.7. Forgetting the dongle erases it too, and does not write it back.
 
