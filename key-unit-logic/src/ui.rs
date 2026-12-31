@@ -19,7 +19,10 @@ pub const TAP_SLOP: i32 = 12;
 /// List rows, in grid pixels.
 const ROW_HEIGHT: i32 = 18;
 const ROW_GAP: i32 = 2;
+#[cfg(test)]
 const ROW_PITCH: i32 = ROW_HEIGHT + ROW_GAP;
+/// Rows of a list with a note.
+const TALL_ROW_HEIGHT: i32 = 26;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gesture {
@@ -141,6 +144,8 @@ pub struct Row {
     /// A second line; empty for none.
     pub value: String,
     pub ink: Ink,
+    /// A third line with its own ink; only a [tall](List::tall) list has room.
+    pub note: Option<(String, Ink)>,
 }
 
 impl Row {
@@ -149,6 +154,7 @@ impl Row {
             label: label.into(),
             value: value.into(),
             ink: Ink::Text,
+            note: None,
         }
     }
 }
@@ -159,6 +165,7 @@ pub struct List {
     pub rows: Vec<Row>,
     top: i32,
     height: i32,
+    row_height: i32,
     /// How far down the content is scrolled, in panel pixels.
     scroll: i32,
 }
@@ -169,8 +176,21 @@ impl List {
             rows,
             top,
             height,
+            row_height: ROW_HEIGHT,
             scroll: 0,
         }
+    }
+
+    /// A list whose rows have room for a [note](Row::note).
+    pub fn tall(top: i32, height: i32, rows: Vec<Row>) -> Self {
+        Self {
+            row_height: TALL_ROW_HEIGHT,
+            ..Self::new(top, height, rows)
+        }
+    }
+
+    fn pitch(&self) -> i32 {
+        self.row_height + ROW_GAP
     }
 
     /// In panel pixels.
@@ -179,7 +199,7 @@ impl List {
     }
 
     fn content_height(&self) -> i32 {
-        (self.rows.len() as i32 * ROW_PITCH - ROW_GAP).max(0)
+        (self.rows.len() as i32 * self.pitch() - ROW_GAP).max(0)
     }
 
     fn max_scroll(&self) -> i32 {
@@ -203,8 +223,8 @@ impl List {
             return None;
         }
         let y = grid(at).y - self.top + self.scroll / SCALE as i32;
-        let index = (y / ROW_PITCH) as usize;
-        (y % ROW_PITCH < ROW_HEIGHT && index < self.rows.len()).then_some(index)
+        let index = (y / self.pitch()) as usize;
+        (y % self.pitch() < self.row_height && index < self.rows.len()).then_some(index)
     }
 
     pub fn draw(&self, frame: &mut Frame, pressed: Option<Point>) {
@@ -212,16 +232,19 @@ impl List {
         let scrolled = self.scroll / SCALE as i32;
         frame.clipped(self.top..self.top + self.height, |frame| {
             for (i, row) in self.rows.iter().enumerate() {
-                let y = self.top + i as i32 * ROW_PITCH - scrolled;
+                let y = self.top + i as i32 * self.pitch() - scrolled;
                 let fill = if held == Some(i) {
                     Ink::Star
                 } else {
                     Ink::Dark
                 };
-                frame.rect(2, y, WIDTH as i32 - 4, ROW_HEIGHT, fill);
+                frame.rect(2, y, WIDTH as i32 - 4, self.row_height, fill);
                 let label_y = if row.value.is_empty() { 7 } else { 3 };
                 frame.text_at(&row.label, 5, y + label_y, row.ink, 1);
                 frame.text_at(&row.value, 5, y + 11, Ink::Metal, 1);
+                if let Some((note, ink)) = &row.note {
+                    frame.text_at(note, 5, y + 19, *ink, 1);
+                }
             }
         });
         // A thumb in the free column, when there is more than fits.

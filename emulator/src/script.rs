@@ -11,6 +11,7 @@ use bridge_core::ctaphid::{
     init_request, Command, ErrorCode, Fragmenter, Packet, Report, BROADCAST_CID,
 };
 use embedded_graphics::geometry::Point;
+use key_unit_logic::activity::Outcome as Ended;
 use key_unit_logic::approval::Name;
 use key_unit_logic::input::{Button, Touch};
 use key_unit_logic::menu::SETTLE_TIME;
@@ -166,6 +167,41 @@ impl Script {
                 };
                 if got != wanted {
                     return Err(format!("prompt is {got}, not {wanted}").into());
+                }
+            }
+            ["expect", "activity", ..] => {
+                let wanted = words[2..].join(" ");
+                let got: Vec<String> = self
+                    .sim
+                    .activity()
+                    .map(|event| {
+                        let operation = match event.operation {
+                            Operation::Register => "register",
+                            Operation::SignIn => "signin",
+                            Operation::Reset => "reset",
+                        };
+                        let site = match &event.site {
+                            Name::Domain(site) => site.as_str(),
+                            Name::Hash(_) => "u2f",
+                            Name::Key => "key",
+                        };
+                        let outcome = match event.outcome {
+                            Ended::Allowed => "allowed",
+                            Ended::Denied => "denied",
+                            Ended::TimedOut => "timeout",
+                            Ended::Refused => "refused",
+                            Ended::Cancelled => "cancelled",
+                        };
+                        format!("{operation} {site} {outcome}")
+                    })
+                    .collect();
+                let got = if got.is_empty() {
+                    "none".into()
+                } else {
+                    got.join(" / ")
+                };
+                if got != wanted {
+                    return Err(format!("activity is {got}, not {wanted}").into());
                 }
             }
             ["expect", "touch", value] => {
@@ -1402,6 +1438,70 @@ mod tests {
         let mut script = script();
         run(&mut script, RELAYING);
         script
+    }
+
+    /// 5V off, then the menu's activity screen.
+    const TO_ACTIVITY: &str =
+        "press power; expect 5v off; tap 111 240; tap 111 261; expect menu ACTIVITY";
+
+    #[test]
+    fn the_activity_log_says_how_each_request_ended() {
+        let mut script = relaying();
+        run(
+            &mut script,
+            "expect activity none; computer signin webauthn.io",
+        );
+        run(&mut script, ALLOW);
+        run(&mut script, "computer register github.com");
+        run(&mut script, DENY);
+        run(
+            &mut script,
+            "computer register github.com; wait 3000; computer signin example.com; wait 31000; \
+             wait 3000; computer preflight webauthn.io; computer signin b.example; \
+             computer cancel",
+        );
+        run(
+            &mut script,
+            "expect activity signin b.example cancelled / signin example.com timeout / \
+             register github.com refused / register github.com denied / \
+             signin webauthn.io allowed",
+        );
+        run(&mut script, TO_ACTIVITY);
+        // Kept until the restart, and no longer.
+        run(&mut script, "reset; wait 500; expect activity none");
+    }
+
+    #[test]
+    fn a_question_cut_off_by_the_power_button_is_logged_as_denied() {
+        let mut script = relaying();
+        run(
+            &mut script,
+            "computer signin webauthn.io; press power; expect 5v off; \
+             expect activity signin webauthn.io denied",
+        );
+        let mut script = relaying();
+        run(
+            &mut script,
+            "computer signin webauthn.io; set yubikey off; wait 500; \
+             expect activity signin webauthn.io cancelled",
+        );
+    }
+
+    /// Without a restart, so that the wipe is its own.
+    #[test]
+    fn forgetting_the_dongle_wipes_the_activity_log() {
+        let mut script = paired();
+        run(&mut script, RELAYING);
+        run(&mut script, "computer signin webauthn.io");
+        run(&mut script, ALLOW);
+        run(
+            &mut script,
+            "press power; expect 5v off; expect activity signin webauthn.io allowed; \
+             set store-fault on",
+        );
+        run(&mut script, TO_FORGET);
+        run(&mut script, HOLD_FORGET);
+        run(&mut script, "expect boots 1; expect activity none");
     }
 
     #[test]

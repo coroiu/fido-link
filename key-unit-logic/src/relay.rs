@@ -26,6 +26,7 @@ use bridge_core::ctaphid::{
 };
 use bridge_core::relay::{refusal, Outstanding};
 
+use crate::activity::Event;
 use crate::approval::{Ask, Gate, Gated};
 
 /// Reports held for the authenticator. The longest CTAPHID message is 129.
@@ -146,6 +147,12 @@ impl KeyRelay {
     /// What waits for the user, if anything.
     pub fn asking(&self) -> Option<Ask> {
         self.gate.asking()
+    }
+
+    /// How the oldest request not yet taken ended, for the
+    /// [activity log](crate::activity).
+    pub fn take_event(&mut self) -> Option<Event> {
+        self.gate.take_event()
     }
 
     /// The user's answer to [`asking`](Self::asking). `id` is the one that was

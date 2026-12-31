@@ -25,6 +25,7 @@ use embedded_graphics::prelude::*;
 use embedded_hal::delay::DelayNs;
 use embedded_hal::i2c::{ErrorKind, ErrorType, I2c, Operation};
 use fake_yubikey::{cred, Fake, Pipe};
+use key_unit_logic::activity::Event;
 use key_unit_logic::app::{self, App, Net, Platform, UsbEvent};
 use key_unit_logic::approval::Ask;
 use key_unit_logic::diagnostics::{self, Link};
@@ -657,6 +658,10 @@ impl Platform for Board {
         self.relay.asking()
     }
 
+    fn take_event(&mut self) -> Option<Event> {
+        self.relay.take_event()
+    }
+
     fn decide(&mut self, id: u32, allow: bool) {
         let reply = self.relay.decide(id, allow, self.now());
         self.computer_gets(reply);
@@ -1041,6 +1046,11 @@ impl Sim {
         let lines = diagnostics::sections(&self.app.info());
         let lines: Vec<String> = lines.into_iter().flatten().map(|(l, _)| l).collect();
         lines.join(" ")
+    }
+
+    /// The activity log, newest first.
+    pub fn activity(&self) -> impl Iterator<Item = &Event> {
+        self.app.activity().entries().map(|entry| &entry.event)
     }
 
     pub fn menu_title(&self) -> Option<&'static str> {

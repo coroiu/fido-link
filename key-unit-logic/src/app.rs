@@ -16,6 +16,7 @@ use embedded_hal::delay::DelayNs;
 use embedded_hal::i2c::I2c;
 use log::{error, info, warn};
 
+use crate::activity::{Event as Activity, Log};
 use crate::approval::Ask;
 use crate::auto_brightness::{AutoBrightness, READ_PERIOD};
 use crate::battery::LowBattery;
@@ -143,6 +144,9 @@ pub trait Platform {
     fn relay_approval(&mut self, on: bool);
     /// What the relay waits for the user on, if anything.
     fn asking(&mut self) -> Option<Ask>;
+    /// How the oldest ended request not yet taken came out
+    /// ([`KeyRelay::take_event`](crate::relay::KeyRelay::take_event)).
+    fn take_event(&mut self) -> Option<Activity>;
     /// The user's answer to the request with that `id`, without blocking.
     fn decide(&mut self, id: u32, allow: bool);
     /// Random bytes to tell our replies from others. Not for keys.
@@ -286,6 +290,8 @@ pub struct App {
     prompt: Option<Prompt>,
     /// When a question was last on screen.
     asked_at: Option<Duration>,
+    /// Recent requests, in RAM only.
+    activity: Log,
     /// What the relay was last told about approval.
     approval_told: Option<bool>,
     /// A dongle is in the port.
@@ -355,6 +361,7 @@ impl App {
             run: None,
             prompt: None,
             asked_at: None,
+            activity: Log::default(),
             approval_told: None,
             pairing: None,
             cut_off: None,
@@ -434,6 +441,11 @@ impl App {
         (off || asking) && self.reboot.is_none()
     }
 
+    /// The recent requests, newest first.
+    pub fn activity(&self) -> &Log {
+        &self.activity
+    }
+
     /// What is on screen waiting for approval, if anything.
     pub fn prompt(&self) -> Option<&Ask> {
         self.prompt.as_ref().map(Prompt::ask)
@@ -508,6 +520,10 @@ impl App {
         }
         if let Some((id, allow)) = self.prompt.as_mut().and_then(Prompt::take_tap) {
             board.decide(id, allow);
+        }
+        // Before the menu's commands, so that forgetting wipes these too.
+        while let Some(event) = board.take_event() {
+            self.activity.record(event, now);
         }
         match board.net() {
             Some(net) if net.installed => self.reboot = Some("Update installed: restarting"),
@@ -749,6 +765,7 @@ impl App {
             self.menu.lock();
         }
         self.menu.set_info(self.info());
+        self.menu.set_activity(&self.activity, now);
         let demo = self.demo.frame(supply, now);
         // Like the menu, a pairing screen gives way to a warning.
         let pairing = match &self.pairing {
@@ -826,6 +843,9 @@ impl App {
     {
         // PIN mode (fido-link-81j.4): drop the cached PIN here, first, so that
         // it goes also when the rest fails.
+        //
+        // Likewise the sites visited through it.
+        self.activity.clear();
         //
         // Restarting an image on trial would roll it back.
         if self.trial.is_pending() {
