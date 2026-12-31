@@ -198,11 +198,15 @@ impl<'d> Console<'d> {
 async fn run_command(command: ConsoleCommand) {
     match command {
         ConsoleCommand::Help => log::info!("commands: help, info, reset, bootloader"),
-        ConsoleCommand::Info => log::info!(
-            "dongle {}, up {} s",
-            env!("CARGO_PKG_VERSION"),
-            Instant::now().as_secs()
-        ),
+        ConsoleCommand::Info => {
+            log::info!(
+                "dongle {}, up {} s",
+                env!("CARGO_PKG_VERSION"),
+                Instant::now().as_secs()
+            );
+            #[cfg(feature = "plaintext-link")]
+            crate::ble::log_link();
+        }
         ConsoleCommand::Reset => software_reset(),
         ConsoleCommand::Bootloader => {
             BOOT_REQUEST.store(FLASH_REQUESTED, Ordering::SeqCst);

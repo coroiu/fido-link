@@ -3,12 +3,19 @@
 //!
 //! The dongle is the peripheral; see [`bridge_core::wire`] for the service.
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
 use bridge_core::wire::{self, Frame, MAX_FRAME_LEN};
+use bt_hci::cmd::le::{LeConnUpdate, LeReadLocalSupportedFeatures};
+use bt_hci::controller::{ControllerCmdAsync, ControllerCmdSync};
+use dongle::timing::Point;
 use embassy_futures::join::join;
 use embassy_futures::select::{select, Either};
 use embassy_time::{Duration, Timer};
 use esp_hal::peripherals::BT;
 use esp_radio::ble::controller::BleConnector;
+use trouble_host::att::AttClient;
+use trouble_host::connection::RequestedConnParams;
 use trouble_host::prelude::*;
 
 use crate::relay;
@@ -19,10 +26,42 @@ const CONNECTIONS: usize = 1;
 /// Signalling and attribute protocol.
 const CHANNELS: usize = 2;
 const RETRY: Duration = Duration::from_secs(1);
+/// Part of the address. Change it with the attribute table: macOS keeps the
+/// table it has seen for an address.
+const GATT_REVISION: u8 = 1;
 /// How often a notification is retried while the packet pool is empty.
 const SEND_ATTEMPTS: u8 = 100;
 
+/// The shortest interval Apple's accessory guidelines allow.
+const INTERVAL: Duration = Duration::from_millis(15);
+
+// What the link was last seen to use, for `info`. 0: not connected, or not told.
+static INTERVAL_US: AtomicU32 = AtomicU32::new(0);
+static MTU: AtomicU32 = AtomicU32::new(0);
+static TX_OCTETS: AtomicU32 = AtomicU32::new(0);
+static RX_OCTETS: AtomicU32 = AtomicU32::new(0);
+
+/// Logs what the link is using.
+pub fn log_link() {
+    log::info!(
+        "link: interval {} us, MTU {}, data length tx {} rx {}",
+        INTERVAL_US.load(Ordering::Relaxed),
+        MTU.load(Ordering::Relaxed),
+        TX_OCTETS.load(Ordering::Relaxed),
+        RX_OCTETS.load(Ordering::Relaxed)
+    );
+}
+
+fn set_interval(interval: Duration) {
+    let us = u32::try_from(interval.as_micros()).unwrap_or(u32::MAX);
+    INTERVAL_US.store(us, Ordering::Relaxed);
+}
+
 type Bytes = heapless::Vec<u8, MAX_FRAME_LEN>;
+
+// The host drops a write that finds the queue full, so the key unit's window
+// must fit in it. The packet pool also holds the 8 outgoing packets.
+const _: () = assert!(wire::WRITE_WINDOW as usize <= trouble_host::config::L2CAP_RX_QUEUE_SIZE);
 
 #[gatt_server]
 struct Server {
@@ -31,7 +70,7 @@ struct Server {
 
 #[gatt_service(uuid = wire::SERVICE_UUID)]
 struct LinkService {
-    #[characteristic(uuid = wire::TO_DONGLE_UUID, write)]
+    #[characteristic(uuid = wire::TO_DONGLE_UUID, write, write_without_response)]
     to_dongle: Bytes,
     #[characteristic(uuid = wire::TO_KEY_UUID, notify)]
     to_key: Bytes,
@@ -47,10 +86,12 @@ pub async fn run(bt: BT<'static>) {
     };
     let controller: ExternalController<_, 1> = ExternalController::new(connector);
 
-    // A static random address made from the chip's own, so it stays the same.
+    // A static random address made from the chip's own, so it stays the same
+    // for as long as the attribute table does.
     let mut address = [0; 6];
     address.copy_from_slice(esp_hal::efuse::base_mac_address().as_bytes());
     address.reverse();
+    address[0] ^= GATT_REVISION;
     address[5] |= 0xc0;
 
     let mut resources: HostResources<DefaultPacketPool, CONNECTIONS, CHANNELS> =
@@ -85,7 +126,10 @@ pub async fn run(bt: BT<'static>) {
             match accept(&mut peripheral, &server).await {
                 Ok(connection) => {
                     log::info!("key unit connected");
-                    serve(&server, &connection).await;
+                    serve(&stack, &server, &connection).await;
+                    for value in [&INTERVAL_US, &MTU, &TX_OCTETS, &RX_OCTETS] {
+                        value.store(0, Ordering::Relaxed);
+                    }
                     relay::link_down().await;
                 }
                 Err(e) => {
@@ -132,10 +176,20 @@ async fn accept<'values, 'server, C: Controller>(
 }
 
 /// Moves reports until the connection ends.
-async fn serve(server: &Server<'_>, connection: &GattConnection<'_, '_, DefaultPacketPool>) {
+async fn serve<C>(
+    stack: &Stack<'_, C, DefaultPacketPool>,
+    server: &Server<'_>,
+    connection: &GattConnection<'_, '_, DefaultPacketPool>,
+) where
+    C: Controller
+        + ControllerCmdAsync<LeConnUpdate>
+        + ControllerCmdSync<LeReadLocalSupportedFeatures>,
+{
     let to_dongle = &server.link.to_dongle;
     let to_key = &server.link.to_key;
     let mut up = false;
+    set_interval(connection.raw().params().conn_interval);
+    log_link();
     loop {
         // Nothing is taken off the queue before the key unit listens.
         let next = async {
@@ -162,6 +216,10 @@ async fn serve(server: &Server<'_>, connection: &GattConnection<'_, '_, DefaultP
                 }
                 // Queued before the reply, so a slow computer slows the sender.
                 if let Some(report) = received {
+                    relay::record(match event.payload().incoming() {
+                        AttClient::Command(_) => Point::FromKeyCommand,
+                        _ => Point::FromKeyRequest,
+                    });
                     relay::from_key(report).await;
                 }
                 match event.accept() {
@@ -169,23 +227,69 @@ async fn serve(server: &Server<'_>, connection: &GattConnection<'_, '_, DefaultP
                     Err(e) => log::warn!("GATT reply: {:?}", e),
                 }
             }
+            Either::First(GattConnectionEvent::ConnectionParamsUpdated {
+                conn_interval, ..
+            }) => {
+                set_interval(conn_interval);
+                log_link();
+            }
+            Either::First(GattConnectionEvent::DataLengthUpdated {
+                max_tx_octets,
+                max_rx_octets,
+                ..
+            }) => {
+                TX_OCTETS.store(max_tx_octets.into(), Ordering::Relaxed);
+                RX_OCTETS.store(max_rx_octets.into(), Ordering::Relaxed);
+                log_link();
+            }
             Either::First(_) => {}
             Either::Second(report) => {
                 if !notify(server, connection, &Frame::Report(report)).await {
                     connection.raw().disconnect();
                     return;
                 }
+                relay::record(Point::ToKey);
             }
         }
         // Ready once it listens and a whole packet fits.
         let ready =
             to_key.should_notify(connection) && connection.raw().att_mtu() >= wire::MIN_ATT_MTU;
         if ready && !up {
+            MTU.store(connection.raw().att_mtu().into(), Ordering::Relaxed);
             relay::link_up();
+            request_interval(stack, connection).await;
+            log_link();
         } else if up && !ready {
             relay::link_down().await;
         }
         up = ready;
+    }
+}
+
+/// Asks the central for a short interval, which decides the latency. It may
+/// refuse; an accepted request shows as a parameter update.
+async fn request_interval<C>(
+    stack: &Stack<'_, C, DefaultPacketPool>,
+    connection: &GattConnection<'_, '_, DefaultPacketPool>,
+) where
+    C: Controller
+        + ControllerCmdAsync<LeConnUpdate>
+        + ControllerCmdSync<LeReadLocalSupportedFeatures>,
+{
+    let params = RequestedConnParams {
+        min_connection_interval: INTERVAL,
+        max_connection_interval: INTERVAL,
+        max_latency: 0,
+        min_event_length: Duration::from_ticks(0),
+        max_event_length: Duration::from_ticks(0),
+        supervision_timeout: Duration::from_secs(2),
+    };
+    if let Err(e) = connection
+        .raw()
+        .update_connection_params(stack, &params)
+        .await
+    {
+        log::warn!("connection parameters: {:?}", e);
     }
 }
 

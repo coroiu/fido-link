@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::task::{Poll, Waker};
 use std::time::Duration;
 
-use bridge_core::wire::{self, Frame, MAX_FRAME_LEN};
+use bridge_core::wire::{self, Frame, WritePacer, MAX_FRAME_LEN};
 use esp32_nimble::utilities::BleUuid;
 use esp32_nimble::{BLEClient, BLEDevice, BLEError, BLERemoteCharacteristic, BLEScan};
 use esp_idf_svc::hal::task::block_on;
@@ -33,6 +33,10 @@ const SETUP_LIMIT: Duration = Duration::from_secs(10);
 /// supervision timeout, 2 s, ends one the peer no longer answers on.
 const HANG_UP_LIMIT: Duration = Duration::from_secs(5);
 const RETRY: Duration = Duration::from_secs(1);
+/// How often, and how far apart, a write is tried while NimBLE is out of
+/// buffers.
+const SEND_ATTEMPTS: u8 = 100;
+const SEND_WAIT: Duration = Duration::from_millis(10);
 /// How often the connection is checked while there is nothing to send.
 const LIVENESS: Duration = Duration::from_millis(200);
 
@@ -163,7 +167,7 @@ async fn session(
     };
 
     let mut client = device.new_client();
-    // A 15 ms interval: every report to the dongle waits for its response.
+    // A 15 ms interval: the latency of the link is counted in intervals.
     client.set_connection_params(12, 12, 0, 200, 16, 16);
     // The client is borrowed by its characteristics while they are in use.
     let lost = Arc::new(Lost::default());
@@ -319,6 +323,9 @@ async fn relay_over(
     while queue.try_recv().is_ok() {}
     let to_dongle = lost.or_give_up(subscribe(client, service)).await?;
     limit.done();
+    // A write without response to a dongle that does not offer it is lost.
+    let unconfirmed = to_dongle.can_write_no_response();
+    let mut pacer = WritePacer::new();
     info!("BLE link to the dongle up (unencrypted), MTU {mtu}");
 
     loop {
@@ -326,7 +333,8 @@ async fn relay_over(
             Ok(report) => {
                 let mut frame = [0; MAX_FRAME_LEN];
                 let bytes = Frame::Report(report).encode(&mut frame);
-                to_dongle.write_value(bytes, true).await?;
+                let confirm = pacer.confirm_next() || !unconfirmed;
+                send(to_dongle, bytes, confirm).await?;
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
@@ -337,6 +345,24 @@ async fn relay_over(
     }
     info!("BLE link down");
     Ok(())
+}
+
+/// Writes one frame, waiting a while if NimBLE has no buffer for it.
+async fn send(
+    to_dongle: &mut BLERemoteCharacteristic,
+    bytes: &[u8],
+    confirm: bool,
+) -> Result<(), Error> {
+    let mut attempts = 1;
+    loop {
+        match to_dongle.write_value(bytes, confirm).await {
+            Err(e) if e.code() == sys::BLE_HS_ENOMEM && attempts < SEND_ATTEMPTS => {
+                attempts += 1;
+                std::thread::sleep(SEND_WAIT);
+            }
+            result => return Ok(result?),
+        }
+    }
 }
 
 /// Subscribes to the dongle's reports and returns where to write ours.
