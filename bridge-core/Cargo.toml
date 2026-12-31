@@ -21,7 +21,11 @@ x25519-dalek = { version = "2", default-features = false, features = ["static_se
 zeroize = { version = "1", default-features = false }
 
 # For the fake authenticator: `encrypt_padded_vec_mut` and a `Vec` encoder.
+# `key-unit-logic` is the other half of the full path (`tests/full_path.rs`) and
+# holds the parsers of what the YubiKey says.
 [dev-dependencies]
+key-unit-logic = { path = "../key-unit-logic" }
+proptest = { version = "1", default-features = false, features = ["std"] }
 cbc = { version = "0.1", features = ["alloc"] }
 minicbor = { version = "2", features = ["alloc"] }
 
