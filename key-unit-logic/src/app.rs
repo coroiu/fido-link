@@ -17,6 +17,7 @@ use log::{error, info, warn};
 
 use crate::demo::{self, Action, Demo, Supply};
 use crate::devmode::{self, LongPress, Trial, Verdict};
+use crate::fido::{Expired, InitProbe, Outcome, Report};
 use crate::input::{Button, Touch};
 use crate::screen::{Line, Screen};
 use crate::session::{self, Event, OffReason, State};
@@ -38,6 +39,10 @@ pub enum UsbEvent<E> {
     /// Screen lines describing the device that enumerated.
     Attached(Vec<String>),
     Gone,
+    /// The FIDO interface is open: reports can be exchanged.
+    FidoReady,
+    /// One IN report from the FIDO interface. Never log it.
+    Report(Report),
     Failed(E),
 }
 
@@ -86,6 +91,10 @@ pub trait Platform {
     fn usb_start(&mut self) -> Result<(), Self::UsbError>;
     /// The next pending event, without blocking.
     fn usb_poll(&mut self) -> Option<UsbEvent<Self::UsbError>>;
+    /// Queues one OUT report for the FIDO interface, without blocking.
+    fn fido_send(&mut self, report: &Report) -> Result<(), Self::UsbError>;
+    /// Random bytes to tell our replies from others. Not for keys.
+    fn nonce(&mut self) -> [u8; 8];
     /// `None` if the network task is not running.
     fn net(&self) -> Option<Net>;
     /// Stores the developer mode setting; it takes effect at the next boot.
@@ -140,6 +149,7 @@ pub struct App {
     reboot: Option<&'static str>,
     reboot_at: Option<Duration>,
     demo: Demo,
+    init: InitProbe,
     next_health: Duration,
     next_retry: Duration,
     warned: bool,
@@ -169,6 +179,7 @@ impl App {
             state: State::Off,
             was_pressed: [false; 3],
             demo: Demo::default(),
+            init: InitProbe::default(),
             next_health: Duration::ZERO,
             next_retry: Duration::ZERO,
             warned: false,
@@ -267,6 +278,7 @@ impl App {
         if let Some(reason) = off {
             turn_off(pmu, screen, reason);
         }
+        self.poll_init(board, screen);
 
         // Every path that leaves 5V unconfirmed or the PMU unset ends up here.
         if self.state == State::Off && !pmu.is_ready() && now >= self.next_retry {
@@ -435,6 +447,21 @@ impl App {
                     screen.set(Line::Power, "5V on. Device enumerated");
                     Event::DeviceAttached
                 }
+                UsbEvent::FidoReady => {
+                    if self.state != State::Off {
+                        let report = self.init.start(board.nonce(), board.now());
+                        screen.set(Line::Fido, "INIT sent");
+                        send(board, screen, &report);
+                    }
+                    continue;
+                }
+                UsbEvent::Report(report) => {
+                    if let Some(outcome) = self.init.on_report(&report) {
+                        info!("CTAPHID_INIT finished");
+                        screen.set(Line::Fido, &outcome.line());
+                    }
+                    continue;
+                }
                 UsbEvent::Gone => {
                     info!("device removed");
                     Event::DeviceGone
@@ -451,6 +478,40 @@ impl App {
                 turn_off(pmu, screen, reason);
             }
         }
+    }
+
+    /// Repeats an unanswered `INIT`, and drops it with the 5V session.
+    fn poll_init<B, P>(&mut self, board: &mut B, screen: &mut Screen<P>)
+    where
+        B: Platform,
+        P: DrawTarget<Color = Rgb565>,
+        P::Error: Debug,
+    {
+        if self.state == State::Off {
+            self.init.cancel();
+            return;
+        }
+        match self.init.poll(board.now()) {
+            Some(Expired::Retry(report)) => send(board, screen, &report),
+            Some(Expired::GiveUp) => {
+                warn!("CTAPHID_INIT: no reply");
+                screen.set(Line::Fido, &Outcome::NoReply.line());
+            }
+            None => {}
+        }
+    }
+}
+
+/// A report that cannot be queued is left to the timeout.
+fn send<B, P>(board: &mut B, screen: &mut Screen<P>, report: &Report)
+where
+    B: Platform,
+    P: DrawTarget<Color = Rgb565>,
+    P::Error: Debug,
+{
+    if let Err(e) = board.fido_send(report) {
+        error!("USB send: {e:?}");
+        screen.set(Line::Detail, &format!("USB send: {e:?}"));
     }
 }
 

@@ -1,7 +1,8 @@
 # Key unit (LilyGO T-Display-S3-Pro)
 
 Milestone 1: supply 5V from the battery through the SY6970 PMU, start the USB
-host and show what enumerates. **Built only; nothing here has run on a board.**
+host, show what enumerates and send `CTAPHID_INIT` to its FIDO interface.
+**Built only; nothing here has run on a board.**
 
 The control loop, screens, other hardware-independent logic and their tests are
 in `../key-unit-logic`; `../emulator` runs them on the PC.
@@ -94,7 +95,9 @@ Limits:
   are unverified.
 - The status screen and the pixel art are both portrait.
 - The screen shows boot state, reset reason, battery, 5V state and the device's
-  VID:PID, product name and interfaces.
+  VID:PID, product name and interfaces, and its `INIT` reply.
+- The FIDO interface is the HID interface whose report descriptor has usage
+  page 0xF1D0. `INIT` is sent up to 3 times, 3 s apart.
 
 ## Known gaps
 
@@ -117,7 +120,8 @@ Battery connected. Note what you see at each step.
    lines. Hold BOOT again: off. Press RESET: still off. Turn it on again.
 5. Connect the YubiKey (with a C-to-A adapter if needed), press the button.
    Expect `1050:xxxx`, a product name and a HID interface (class 03) with IN
-   and OUT endpoints of 64 bytes.
+   and OUT endpoints of 64 bytes, then `INIT ok:` with a channel, protocol 2
+   and the YubiKey's firmware version. Note the reply.
 6. Leave it for 5 minutes: 5V stays on (watchdog really disabled).
 7. Unplug the YubiKey: `5V off: device removed`, 0 V. Repeat step 5 twice.
 8. Press RESET while 5V is on: 5V goes off at boot.

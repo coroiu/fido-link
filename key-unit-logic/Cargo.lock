@@ -42,6 +42,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "bridge-core"
+version = "0.1.0"
+
+[[package]]
 name = "byteorder"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -215,6 +219,7 @@ dependencies = [
 name = "key-unit-logic"
 version = "0.1.0"
 dependencies = [
+ "bridge-core",
  "ed25519-dalek",
  "embedded-graphics",
  "embedded-hal",

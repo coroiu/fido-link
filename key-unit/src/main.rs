@@ -1,5 +1,5 @@
-//! Key unit, milestone 1: supply 5V from the battery, start the USB host and
-//! show what enumerates. A second button shows a demo of the screen design.
+//! Key unit, milestone 1: supply 5V from the battery, start the USB host, show
+//! what enumerates and send `CTAPHID_INIT` to its FIDO interface. A second button shows a demo of the screen design.
 //! Holding BOOT toggles WiFi developer mode.
 
 mod dev_net;
@@ -7,6 +7,7 @@ mod display;
 mod ota;
 mod pmu_bus;
 mod usb_host;
+mod usb_link;
 mod wifi_log;
 
 use std::error::Error;
@@ -23,6 +24,7 @@ use esp_idf_svc::hal::units::Hertz;
 use esp_idf_svc::nvs::{EspDefaultNvs, EspDefaultNvsPartition};
 use key_unit_logic::app::{self, App, Net, Platform};
 use key_unit_logic::devmode;
+use key_unit_logic::fido::Report;
 use key_unit_logic::screen::Line;
 use key_unit_logic::sy6970::Sy6970;
 use log::{error, info, warn};
@@ -229,6 +231,18 @@ impl Platform for Board {
 
     fn usb_poll(&mut self) -> Option<usb_host::Event> {
         self.usb_rx.try_recv().ok()
+    }
+
+    fn fido_send(&mut self, report: &Report) -> Result<(), usb_host::Error> {
+        self.usb.send_report(report)
+    }
+
+    fn nonce(&mut self) -> [u8; 8] {
+        let mut nonce = [0; 8];
+        // SAFETY: fills exactly the given buffer. Without a radio this is only
+        // pseudo-random, which is enough to tell replies apart.
+        unsafe { esp_idf_svc::sys::esp_fill_random(nonce.as_mut_ptr().cast(), nonce.len()) };
+        nonce
     }
 
     fn net(&self) -> Option<Net> {

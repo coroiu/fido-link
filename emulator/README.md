@@ -2,7 +2,7 @@
 
 The key unit's UI on the desktop (macOS). The control loop, PMU driver, screens
 and drawing are the firmware's own (`../key-unit-logic`). The PMU registers, USB
-host, buttons, panel, WiFi, stored setting and OTA state are fakes, so nothing here says anything about the
+host, buttons, panel, WiFi, stored setting and OTA state are fakes (the fake YubiKey answers `CTAPHID_INIT`), so nothing here says anything about the
 hardware. The panel is shown in pixels (222x480), not in physical size.
 
 ## Window
@@ -57,7 +57,7 @@ END
 | `press power\|demo\|boot [MS]` | press a button (`gpio12`, `gpio16`, `gpio0`) |
 | `update` | an update has been installed over WiFi |
 | `hold B`, `release B` | keep a button down |
-| `set cable\|yubikey\|boost-fault\|i2c-dead\|stuck-on\|net-stuck on\|off` | fake states |
+| `set cable\|yubikey\|yubikey-mute\|boost-fault\|i2c-dead\|stuck-on\|net-stuck on\|off` | fake states |
 | `set battery MV`, `set wifi off\|down\|up` | `off` is a build without WiFi credentials; `up` at start |
 | `reset` | restart the firmware |
 | `shot PATH` | write the panel as PNG |

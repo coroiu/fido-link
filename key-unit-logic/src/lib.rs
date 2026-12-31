@@ -7,6 +7,7 @@ pub mod app;
 pub mod demo;
 pub mod devmode;
 pub mod devupdate;
+pub mod fido;
 pub mod input;
 pub mod scene;
 pub mod screen;
