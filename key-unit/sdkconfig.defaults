@@ -2,8 +2,12 @@
 # irreversible.
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
-# WiFi does not fit the default 1 MB app partition.
-CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
+# Two OTA slots for updates over WiFi.
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+# A new image that does not confirm itself is replaced by the previous one at
+# the next reset. A bootloader feature: it takes a USB flash to get it.
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 # Readable only until the first 5V enable hands the USB PHY to the host driver.
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 # A hang of the main task reboots, and boot switches 5V off.

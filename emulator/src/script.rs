@@ -9,7 +9,7 @@ use embedded_graphics::geometry::Point;
 use key_unit_logic::input::{Button, Touch};
 
 use crate::png_file;
-use crate::sim::{lock, Sim, Wifi, HEIGHT, WIDTH};
+use crate::sim::{lock, Image, Sim, Wifi, HEIGHT, WIDTH};
 
 /// How long a touch or a step of a drag lasts.
 const TOUCH_STEP: Duration = Duration::from_millis(20);
@@ -64,7 +64,29 @@ impl Script {
                 png_file::write(Path::new(path), &self.sim.pixels)?;
                 println!("wrote {path}");
             }
+            ["update"] => {
+                lock(&self.sim.world).image = Image::Installed;
+                self.sim.advance(Duration::from_millis(PRESS_MS));
+            }
             ["print"] => self.print(),
+            ["expect", "dev", value] => {
+                let on = lock(&self.sim.world).dev_mode;
+                if on != switch(value)? {
+                    return Err(format!("dev mode is {}", if on { "on" } else { "off" }).into());
+                }
+            }
+            ["expect", "image", value] => {
+                let image = image_name(lock(&self.sim.world).image);
+                if image != *value {
+                    return Err(format!("image is {image}").into());
+                }
+            }
+            ["expect", "boots", value] => {
+                let boots = lock(&self.sim.world).boots;
+                if boots != value.parse()? {
+                    return Err(format!("booted {boots} times").into());
+                }
+            }
             ["expect", "5v", value] => {
                 let on = lock(&self.sim.world).five_volts();
                 if on != switch(value)? {
@@ -141,6 +163,7 @@ impl Script {
                 "boost-fault" => world.boost_fault = switch(value)?,
                 "i2c-dead" => world.i2c_dead = switch(value)?,
                 "stuck-on" => world.stuck_on = switch(value)?,
+                "net-stuck" => world.net_stuck = switch(value)?,
                 "battery" => world.battery_mv = value.parse()?,
                 "wifi" => {
                     world.wifi = match value {
@@ -167,24 +190,34 @@ impl Script {
     }
 
     fn print(&self) {
+        let (five_volts, dev, image, boots) = {
+            let world = lock(&self.sim.world);
+            (world.five_volts(), world.dev_mode, world.image, world.boots)
+        };
         println!(
-            "t={}ms 5v={} session={:?} screen={}",
+            "t={}ms 5v={} session={:?} screen={} dev={} image={} boots={boots}",
             self.sim.clock.now().as_millis(),
-            if lock(&self.sim.world).five_volts() {
-                "on"
-            } else {
-                "off"
-            },
+            if five_volts { "on" } else { "off" },
             self.sim.session(),
             if self.sim.showing_art() {
                 "art"
             } else {
                 "status"
             },
+            if dev { "on" } else { "off" },
+            image_name(image),
         );
         for row in self.sim.status_rows().filter(|row| !row.is_empty()) {
             println!("  {row}");
         }
+    }
+}
+
+fn image_name(image: Image) -> &'static str {
+    match image {
+        Image::Confirmed => "confirmed",
+        Image::Installed => "installed",
+        Image::Trial => "trial",
     }
 }
 
@@ -205,7 +238,8 @@ fn button(name: &str) -> Result<Button, Box<dyn Error>> {
     match name {
         "power" | "gpio12" => Ok(Button::Power),
         "demo" | "gpio16" => Ok(Button::Demo),
-        _ => Err(format!("no button {name}: power (gpio12) or demo (gpio16)").into()),
+        "boot" | "gpio0" => Ok(Button::Boot),
+        _ => Err(format!("no button {name}: power (gpio12), demo (gpio16) or boot (gpio0)").into()),
     }
 }
 
@@ -288,9 +322,69 @@ mod tests {
     }
 
     #[test]
+    fn a_long_press_toggles_dev_mode_and_reboots() {
+        run(
+            &mut script(),
+            "expect text Dev mode off; press boot 1000; expect dev off; expect boots 1; \
+             press boot 3100; wait 1500; expect dev on; expect boots 2; \
+             expect text Dev mode ON 192.168.1.42; \
+             press boot 3100; wait 1500; expect dev off; expect boots 3",
+        );
+    }
+
+    #[test]
+    fn an_update_switches_5v_off_reboots_and_is_kept() {
+        run(
+            &mut script(),
+            "press boot 3100; wait 1500; press power; wait 100; expect 5v on; \
+             update; expect 5v off; wait 1000; expect boots 3; expect image trial; \
+             press boot 3100; expect text New image on trial; expect dev on; \
+             wait 8000; expect image confirmed; expect boots 3",
+        );
+    }
+
+    #[test]
+    fn an_update_waits_for_5v_to_be_off() {
+        run(
+            &mut script(),
+            "press boot 3100; wait 1500; press power; set stuck-on on; update; wait 5000; \
+             expect 5v on; expect boots 2; expect text MAY BE ON; \
+             set stuck-on off; wait 3000; expect 5v off; expect boots 3",
+        );
+    }
+
+    #[test]
+    fn an_image_that_does_not_come_up_is_rolled_back() {
+        run(
+            &mut script(),
+            "press boot 3100; wait 1500; set wifi down; update; wait 1000; \
+             expect image trial; wait 118000; expect image trial; wait 3000; \
+             expect image confirmed; expect boots 4",
+        );
+    }
+
+    #[test]
+    fn a_reset_during_the_trial_rolls_back() {
+        run(
+            &mut script(),
+            "press boot 3100; wait 1500; update; wait 1000; expect image trial; reset; \
+             expect image confirmed",
+        );
+    }
+
+    #[test]
+    fn a_stuck_network_task_reboots() {
+        run(
+            &mut script(),
+            "press boot 3100; wait 1500; set net-stuck on; wait 118000; expect boots 2; \
+             wait 4000; expect boots 3",
+        );
+    }
+
+    #[test]
     fn rejects_bad_input() {
         let mut script = script();
-        for line in ["tap 222 0", "up", "move 1 1", "press boot", "frobnicate"] {
+        for line in ["tap 222 0", "up", "move 1 1", "press reset", "frobnicate"] {
             assert!(script.line(line).is_err(), "{line}");
         }
     }

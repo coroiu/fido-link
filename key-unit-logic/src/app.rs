@@ -1,11 +1,12 @@
-//! The key unit's control loop: buttons, the 5V session and what the screen
-//! says. The firmware and the emulator both run this; hardware is reached
+//! The key unit's control loop: buttons, the 5V session, WiFi developer mode
+//! and what the screen says. The firmware and the emulator both run this; hardware is reached
 //! through [`Platform`], the PMU driver's I2C bus and the panel.
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::{Debug, Display};
+use core::net::Ipv4Addr;
 use core::time::Duration;
 
 use embedded_graphics::draw_target::DrawTarget;
@@ -15,6 +16,7 @@ use embedded_hal::i2c::I2c;
 use log::{error, info, warn};
 
 use crate::demo::{self, Action, Demo, Supply};
+use crate::devmode::{self, LongPress, Trial, Verdict};
 use crate::input::{Button, Touch};
 use crate::screen::{Line, Screen};
 use crate::session::{self, Event, OffReason, State};
@@ -27,6 +29,9 @@ const HEALTH_PERIOD: Duration = Duration::from_secs(1);
 const PMU_RETRY_PERIOD: Duration = Duration::from_secs(1);
 const MAY_BE_ON: &str = "5V MAY BE ON: do not plug in USB";
 const OFF_PROMPT: &str = "5V off. Press GPIO12 for 5V";
+const DEV_OFF: &str = "Dev mode off. Hold BOOT 3 s";
+/// How long the reason for a reboot stays readable.
+const REBOOT_NOTICE: Duration = Duration::from_millis(500);
 
 /// What the USB host reports.
 pub enum UsbEvent<E> {
@@ -36,21 +41,59 @@ pub enum UsbEvent<E> {
     Failed(E),
 }
 
+/// The developer mode network task, while it runs.
+#[derive(Debug, Clone, Copy)]
+pub struct Net {
+    /// `None` while not on the network.
+    pub address: Option<Ipv4Addr>,
+    /// Able to take an update.
+    pub listening: bool,
+    /// An update is in place and waits for the reboot.
+    pub installed: bool,
+    /// When the task last made progress, on the clock of [`Platform::now`].
+    pub last_beat: Duration,
+}
+
+impl Net {
+    fn line(&self) -> String {
+        match self.address {
+            None => "Dev mode: connecting".into(),
+            Some(address) if self.listening => format!("Dev mode ON {address}"),
+            Some(address) => format!("Dev: logs only {address}"),
+        }
+    }
+}
+
+/// How developer mode stands at boot.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Boot {
+    /// The stored setting.
+    pub dev_mode: bool,
+    /// The running image came over WiFi and is not confirmed yet.
+    pub trial: bool,
+}
+
 /// The hardware other than the PMU and the panel.
 pub trait Platform {
     type UsbError: Debug;
 
-    /// Time since start.
+    /// Time since boot.
     fn now(&self) -> Duration;
     /// Which buttons are held down, indexed by [`Button`].
-    fn buttons(&mut self) -> [bool; 2];
+    fn buttons(&mut self) -> [bool; 3];
     fn usb_started(&self) -> bool;
     /// Starts the USB host. Only called once the port is known to be unpowered.
     fn usb_start(&mut self) -> Result<(), Self::UsbError>;
     /// The next pending event, without blocking.
     fn usb_poll(&mut self) -> Option<UsbEvent<Self::UsbError>>;
-    /// Screen line, or `None` to leave a start-up error showing.
-    fn wifi_status(&self) -> Option<&'static str>;
+    /// `None` if the network task is not running.
+    fn net(&self) -> Option<Net>;
+    /// Stores the developer mode setting; it takes effect at the next boot.
+    fn store_dev_mode(&mut self, on: bool) -> Result<(), String>;
+    /// Keeps the running image, which was on trial.
+    fn keep_image(&mut self) -> Result<(), String>;
+    /// Restarts the board. Only called with 5V confirmed off.
+    fn reboot(&mut self);
 }
 
 #[derive(Debug)]
@@ -89,7 +132,13 @@ pub fn show_boot<I, D, P>(
 
 pub struct App {
     state: State,
-    was_pressed: [bool; 2],
+    was_pressed: [bool; 3],
+    dev_mode: bool,
+    toggle: LongPress,
+    trial: Trial,
+    /// Why a reboot is due. It happens once 5V is confirmed off.
+    reboot: Option<&'static str>,
+    reboot_at: Option<Duration>,
     demo: Demo,
     next_health: Duration,
     next_retry: Duration,
@@ -97,7 +146,8 @@ pub struct App {
 }
 
 impl App {
-    pub fn new<I, D, P>(pmu: &Sy6970<I, D>, screen: &mut Screen<P>) -> Self
+    /// With developer mode on, a failure to start it is the caller's to show.
+    pub fn new<I, D, P>(pmu: &Sy6970<I, D>, screen: &mut Screen<P>, boot: Boot) -> Self
     where
         I: I2c,
         D: DelayNs,
@@ -107,9 +157,17 @@ impl App {
         if !pmu.maybe_on() {
             screen.set(Line::Power, OFF_PROMPT);
         }
+        if !boot.dev_mode {
+            screen.set(Line::Wifi, DEV_OFF);
+        }
         Self {
+            dev_mode: boot.dev_mode,
+            toggle: LongPress::default(),
+            trial: Trial::new(boot.trial),
+            reboot: None,
+            reboot_at: None,
             state: State::Off,
-            was_pressed: [false; 2],
+            was_pressed: [false; 3],
             demo: Demo::default(),
             next_health: Duration::ZERO,
             next_retry: Duration::ZERO,
@@ -146,12 +204,27 @@ impl App {
         let pressed = board.buttons();
         let clicked = [0, 1].map(|i| pressed[i] && !self.was_pressed[i]);
         self.was_pressed = pressed;
-        // No switching on while the last switch-off is unconfirmed.
-        let action = demo::action(
-            clicked[Button::Power as usize],
-            clicked[Button::Demo as usize],
-            supply(pmu, self.state),
-        );
+        if self.toggle.update(pressed[Button::Boot as usize], now) {
+            self.toggle_dev_mode(board, screen);
+        }
+        match board.net() {
+            Some(net) if net.installed => self.reboot = Some("Update installed: restarting"),
+            Some(net) if devmode::stalled(net.last_beat, now) => {
+                self.reboot = Some("Network stuck: restarting");
+            }
+            _ => {}
+        }
+
+        // No switching on while the last switch-off is unconfirmed, or with a
+        // reboot due.
+        let action = match self.reboot {
+            None => demo::action(
+                clicked[Button::Power as usize],
+                clicked[Button::Demo as usize],
+                supply(pmu, self.state),
+            ),
+            Some(_) => None,
+        };
 
         if action == Some(Action::PowerOn) {
             // Before the slow part: its progress and result are status text.
@@ -180,7 +253,7 @@ impl App {
                 }
             }
             // The press that started this may still be held.
-            self.was_pressed = [true; 2];
+            self.was_pressed = [true; 3];
         } else if action == Some(Action::PowerOff) {
             self.power_off(pmu, screen, "5V off (button)", now);
         } else if action == Some(Action::NextScene) {
@@ -211,10 +284,29 @@ impl App {
             self.warned = false;
         }
 
+        if let Some(why) = self.reboot {
+            self.restart(board, pmu, screen, why);
+        }
+
         if now >= self.next_health {
             self.next_health = now + HEALTH_PERIOD;
-            if let Some(status) = board.wifi_status() {
-                screen.set(Line::Wifi, status);
+            let net = board.net();
+            if let Some(net) = net {
+                screen.set(Line::Wifi, &net.line());
+            }
+            // Healthy: the next update can arrive, and the PMU works.
+            let healthy =
+                net.is_some_and(|n| n.listening) && (pmu.is_ready() || self.state != State::Off);
+            match self.trial.poll(healthy, now) {
+                Some(Verdict::Keep) => match board.keep_image() {
+                    Ok(()) => {
+                        self.trial.confirmed();
+                        info!("new image confirmed");
+                    }
+                    Err(e) => error!("could not confirm the image: {e}"),
+                },
+                Some(Verdict::RollBack) => self.reboot = Some("New image failed: rolling back"),
+                None => {}
             }
             if self.state != State::Off {
                 if let Err(e) = pmu.check_boost() {
@@ -240,6 +332,68 @@ impl App {
         self.demo
             .until_next_tick(board.now())
             .map_or(POLL, |left| left.clamp(MIN_SLEEP, POLL))
+    }
+
+    fn toggle_dev_mode<B, P>(&mut self, board: &mut B, screen: &mut Screen<P>)
+    where
+        B: Platform,
+        P: DrawTarget<Color = Rgb565>,
+        P::Error: Debug,
+    {
+        // An image on trial has to prove itself with the mode as it is.
+        if self.trial.is_pending() {
+            screen.set(Line::Detail, "New image on trial: try again shortly");
+            return;
+        }
+        match board.store_dev_mode(!self.dev_mode) {
+            Ok(()) => {
+                self.dev_mode = !self.dev_mode;
+                self.reboot = Some(if self.dev_mode {
+                    "Dev mode on: restarting"
+                } else {
+                    "Dev mode off: restarting"
+                });
+            }
+            Err(e) => {
+                error!("could not store developer mode: {e}");
+                screen.set(Line::Detail, &format!("Dev mode not saved: {e}"));
+            }
+        }
+    }
+
+    /// Switches 5V off, then reboots once that is confirmed and the reason has
+    /// been on screen for a moment.
+    fn restart<B, I, D, P>(
+        &mut self,
+        board: &mut B,
+        pmu: &mut Sy6970<I, D>,
+        screen: &mut Screen<P>,
+        why: &str,
+    ) where
+        B: Platform,
+        I: I2c,
+        D: DelayNs,
+        P: DrawTarget<Color = Rgb565>,
+        P::Error: Debug,
+    {
+        self.demo.stop();
+        if self.state != State::Off {
+            self.power_off(pmu, screen, "5V off (restarting)", board.now());
+        }
+        // The loop keeps retrying, and warning, until this is so.
+        if pmu.maybe_on() {
+            self.reboot_at = None;
+            return;
+        }
+        screen.set(Line::Power, why);
+        let now = board.now();
+        let at = *self.reboot_at.get_or_insert_with(|| {
+            info!("{why}");
+            now + REBOOT_NOTICE
+        });
+        if now >= at {
+            board.reboot();
+        }
     }
 
     /// Ends the session. If 5V cannot be confirmed off, the control loop shows

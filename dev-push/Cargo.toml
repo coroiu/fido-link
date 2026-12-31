@@ -1,0 +1,14 @@
+[package]
+name = "dev-push"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Runs on the dev machine: pushes firmware to a key unit in WiFi developer mode
+# and prints its logs.
+[dependencies]
+ed25519-dalek = "3.0.0"
+key-unit-logic = { path = "../key-unit-logic" }
+sha2 = "0.11"
+
+[workspace]
