@@ -79,6 +79,14 @@ Limits:
 ## Behaviour
 
 - Hold BOOT (GPIO0) for 3 s: toggle developer mode.
+- While 5V is off, a tap opens the device settings: screen off time (15 s to
+  5 min, default 30 s), brightness (10 to 100, default 70), pairing (there is
+  none yet), battery (percent, estimated from the voltage) and developer mode
+  (with a confirmation). Screen off time and brightness are kept in NVS.
+- The screen goes dark after that time without input, **only while 5V is
+  confirmed off**. A touch then only wakes it; a button also does its job.
+- The touch controller (CST226SE, 0x5A, reset GPIO13) shares the PMU's I2C bus.
+  It is held in reset unless 5V is confirmed off.
 - Button GPIO12: switch 5V on. GPIO12 or GPIO16 switches it off.
 - Button GPIO16 while 5V is off: demo of the screen design (there is no radio
   or pairing yet, so nothing shown is real). Each press steps through
@@ -135,6 +143,11 @@ Battery connected. Note what you see at each step.
     the previous image is running.
 13. Push again and press RESET during the first seconds of the new image: the
     previous one comes back.
+14. Backlight: brightness changes through its five steps and the screen goes
+    dark on time. A V1.0 board only switches on and off.
+15. Touch: a tap opens the menu where you touch (rows are hit under the finger,
+    not mirrored), lifting is seen, and a dark screen wakes. Press GPIO12 while
+    a finger is on the screen: 5V still comes on and goes off.
 
 ## Screens without a board
 
