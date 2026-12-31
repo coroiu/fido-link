@@ -1,0 +1,357 @@
+//! **Development only:** the link to the dongle over BLE with no pairing and no
+//! encryption. Anyone in range advertising the service gets the requests meant
+//! for the authenticator.
+//!
+//! The key unit is the central; see [`bridge_core::wire`] for the service.
+//! Reports pass straight between this module and the USB client task, not
+//! through the control loop, which is too slow for them. Payloads are never
+//! logged.
+
+use std::future::{poll_fn, Future};
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::task::{Poll, Waker};
+use std::time::Duration;
+
+use bridge_core::wire::{self, Frame, MAX_FRAME_LEN};
+use esp32_nimble::utilities::BleUuid;
+use esp32_nimble::{BLEClient, BLEDevice, BLEError, BLERemoteCharacteristic, BLEScan};
+use esp_idf_svc::hal::task::block_on;
+use esp_idf_svc::sys::{self, esp};
+use key_unit_logic::fido::Report;
+use key_unit_logic::relay::{KeyRelay, QUEUE};
+use log::{info, warn};
+
+use crate::usb_host;
+
+const SCAN_MS: i32 = 5000;
+/// Longest the discovery and subscription of a new connection may take.
+const SETUP_LIMIT: Duration = Duration::from_secs(10);
+/// Longest wait for a connection to be gone after asking for that. The
+/// supervision timeout, 2 s, ends one the peer no longer answers on.
+const HANG_UP_LIMIT: Duration = Duration::from_secs(5);
+const RETRY: Duration = Duration::from_secs(1);
+/// How often the connection is checked while there is nothing to send.
+const LIVENESS: Duration = Duration::from_millis(200);
+
+static RELAY: Mutex<KeyRelay> = Mutex::new(KeyRelay::new());
+/// Reports for the dongle.
+static TO_LINK: OnceLock<SyncSender<Report>> = OnceLock::new();
+
+fn relay() -> MutexGuard<'static, KeyRelay> {
+    // Nothing panics while holding it, and a panic restarts the board.
+    RELAY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn to_link(report: Report) {
+    if let Some(queue) = TO_LINK.get() {
+        if queue.try_send(report).is_err() {
+            warn!("BLE queue full: report dropped");
+        }
+    }
+}
+
+/// Starts the task that finds the dongle and stays connected to it.
+pub fn start() -> std::io::Result<()> {
+    let (tx, rx) = mpsc::sync_channel(QUEUE);
+    if TO_LINK.set(tx).is_err() {
+        return Ok(());
+    }
+    std::thread::Builder::new()
+        .stack_size(8192)
+        .spawn(move || run(rx))
+        .map(|_| ())
+}
+
+/// The FIDO interface is open. For the USB client task.
+pub fn opened() {
+    relay().open();
+}
+
+/// The FIDO interface is closed. For the USB client task.
+pub fn closed() {
+    let errors = relay().close();
+    errors.into_iter().for_each(to_link);
+}
+
+/// The next report for the authenticator, when the OUT endpoint is free.
+pub fn next_to_usb() -> Option<Report> {
+    relay().next_to_usb(crate::uptime())
+}
+
+/// An IN report from the authenticator.
+pub fn from_usb(report: &Report) {
+    let owed = relay().from_usb(report, crate::uptime());
+    if owed {
+        to_link(*report);
+    }
+}
+
+/// Runs on the NimBLE host task.
+fn received(message: &[u8]) {
+    match Frame::decode(message) {
+        Ok(Frame::Report(report)) => {
+            let error = relay().from_link(report);
+            if let Some(error) = error {
+                to_link(error);
+            }
+            usb_host::wake();
+        }
+        Err(e) => warn!("bad frame: {e:?}"),
+    }
+}
+
+#[derive(Debug)]
+#[allow(dead_code)] // the fields are only read through `Debug`
+enum Error {
+    Ble(BLEError),
+    SmallMtu(u16),
+    Thread,
+    Lost,
+}
+
+impl From<BLEError> for Error {
+    fn from(e: BLEError) -> Self {
+        Error::Ble(e)
+    }
+}
+
+fn run(queue: Receiver<Report>) {
+    block_on(async {
+        let device = BLEDevice::take();
+        if let Err(e) = device.set_preferred_mtu(256) {
+            warn!("BLE MTU: {e:?}");
+        }
+        // The last client, kept until the next one is done with: NimBLE's task
+        // may still be returning from its disconnect callback.
+        let mut retired = None;
+        loop {
+            if let Err(e) = session(device, &queue, &mut retired).await {
+                warn!("BLE link: {e:?}");
+            }
+            relay().link_down(crate::uptime());
+            // For the `CANCEL`s.
+            usb_host::wake();
+            std::thread::sleep(RETRY);
+        }
+    });
+}
+
+fn uuid(value: u128) -> BleUuid {
+    BleUuid::from_uuid128(value.to_le_bytes())
+}
+
+/// Finds the dongle and relays until the connection ends.
+async fn session(
+    device: &mut BLEDevice,
+    queue: &Receiver<Report>,
+    retired: &mut Option<BLEClient>,
+) -> Result<(), Error> {
+    let service = uuid(wire::SERVICE_UUID);
+    let found = BLEScan::new()
+        .active_scan(true)
+        .interval(100)
+        .window(99)
+        .start(device, SCAN_MS, |dongle, data| {
+            data.is_advertising_service(&service).then(|| dongle.addr())
+        })
+        .await?;
+    let Some(address) = found else {
+        return Ok(());
+    };
+
+    let mut client = device.new_client();
+    // A 15 ms interval: every report to the dongle waits for its response.
+    client.set_connection_params(12, 12, 0, 200, 16, 16);
+    // The client is borrowed by its characteristics while they are in use.
+    let lost = Arc::new(Lost::default());
+    let flag = lost.clone();
+    client.on_disconnect(move |_| flag.set());
+
+    // NimBLE's own timeouts bound this: 30 s to connect, 30 s for the MTU.
+    let connected = client.connect(&address).await;
+    // A failed MTU exchange leaves a connection behind.
+    let established = connected.is_ok() || client.connected();
+    let result = match connected {
+        Ok(()) => relay_over(&mut client, service, queue, &lost).await,
+        Err(e) => Err(e.into()),
+    };
+    // Whatever happened: dropping a client does not close its connection, and
+    // the dongle would stay taken.
+    if hang_up(&mut client, established, &lost) {
+        *retired = Some(client);
+    } else {
+        // A callback may still come, and it points into the client.
+        warn!("BLE connection did not close: keeping its client");
+        std::mem::forget(client);
+    }
+    result
+}
+
+/// Set by the disconnect callback.
+#[derive(Default)]
+struct Lost {
+    flag: AtomicBool,
+    waiter: Mutex<Option<Waker>>,
+}
+
+impl Lost {
+    fn waiter(&self) -> MutexGuard<'_, Option<Waker>> {
+        self.waiter.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set(&self) {
+        self.flag.store(true, Ordering::Release);
+        if let Some(waker) = self.waiter().take() {
+            waker.wake();
+        }
+    }
+
+    fn get(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+
+    /// Runs GATT procedures, dropping them if the connection goes and they do
+    /// not end by themselves: `esp32-nimble` waits for ever on a discovery it
+    /// could not start. Dropping is only safe then, as NimBLE has nothing
+    /// pending on a connection that is gone.
+    async fn or_give_up<T>(
+        &self,
+        procedures: impl Future<Output = Result<T, Error>>,
+    ) -> Result<T, Error> {
+        let mut procedures = pin!(procedures);
+        poll_fn(|cx| {
+            // Registered before looking, so that no wake is missed.
+            *self.waiter() = Some(cx.waker().clone());
+            match procedures.as_mut().poll(cx) {
+                Poll::Ready(result) => Poll::Ready(result),
+                Poll::Pending if self.get() => Poll::Ready(Err(Error::Lost)),
+                Poll::Pending => Poll::Pending,
+            }
+        })
+        .await
+    }
+}
+
+/// Disconnects. False if the end of an established connection was not seen in
+/// time, so the client must never be freed. Only the disconnect callback says
+/// that: `connected` turns false before NimBLE has called it.
+fn hang_up(client: &mut BLEClient, established: bool, lost: &Lost) -> bool {
+    if let Err(e) = client.disconnect() {
+        // Already being closed, by the setup limit or the other end.
+        info!("BLE disconnect: {e:?}");
+    }
+    let deadline = crate::uptime() + HANG_UP_LIMIT;
+    while established && !lost.get() {
+        if crate::uptime() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
+/// Ends a connection that is not [`done`](Self::done) in time, which fails
+/// whatever is waiting on it. Dropping the waiting future instead would leave
+/// NimBLE's callbacks pointing into it.
+struct SetupLimit {
+    done: Option<mpsc::Sender<()>>,
+    watcher: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SetupLimit {
+    fn start(connection: u16) -> std::io::Result<Self> {
+        let (done, finished) = mpsc::channel();
+        let watcher = std::thread::Builder::new()
+            .stack_size(4096)
+            .spawn(move || {
+                if finished.recv_timeout(SETUP_LIMIT) == Err(RecvTimeoutError::Timeout) {
+                    warn!("BLE setup took too long: disconnecting");
+                    // SAFETY: takes any handle value and reports a stale one.
+                    let result = esp!(unsafe {
+                        sys::ble_gap_terminate(
+                            connection,
+                            sys::ble_error_codes_BLE_ERR_REM_USER_CONN_TERM as u8,
+                        )
+                    });
+                    if let Err(e) = result {
+                        warn!("ble_gap_terminate: {e}");
+                    }
+                }
+            })?;
+        Ok(Self {
+            done: Some(done),
+            watcher: Some(watcher),
+        })
+    }
+
+    fn done(self) {}
+}
+
+impl Drop for SetupLimit {
+    fn drop(&mut self) {
+        // Closing the channel stops the watcher; wait so that it cannot act on
+        // a later connection with the same handle.
+        self.done = None;
+        if let Some(watcher) = self.watcher.take() {
+            let _ = watcher.join();
+        }
+    }
+}
+
+/// Sets the connection up and moves reports until it ends.
+async fn relay_over(
+    client: &mut BLEClient,
+    service: BleUuid,
+    queue: &Receiver<Report>,
+    lost: &Lost,
+) -> Result<(), Error> {
+    let desc = client.desc()?;
+    let mtu = desc.mtu();
+    if mtu < wire::MIN_ATT_MTU {
+        return Err(Error::SmallMtu(mtu));
+    }
+    let limit = SetupLimit::start(desc.conn_handle()).map_err(|_| Error::Thread)?;
+
+    // Left over from an earlier connection.
+    while queue.try_recv().is_ok() {}
+    let to_dongle = lost.or_give_up(subscribe(client, service)).await?;
+    limit.done();
+    info!("BLE link to the dongle up (unencrypted), MTU {mtu}");
+
+    loop {
+        match queue.recv_timeout(LIVENESS) {
+            Ok(report) => {
+                let mut frame = [0; MAX_FRAME_LEN];
+                let bytes = Frame::Report(report).encode(&mut frame);
+                to_dongle.write_value(bytes, true).await?;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if lost.get() {
+            break;
+        }
+    }
+    info!("BLE link down");
+    Ok(())
+}
+
+/// Subscribes to the dongle's reports and returns where to write ours.
+async fn subscribe(
+    client: &mut BLEClient,
+    service: BleUuid,
+) -> Result<&mut BLERemoteCharacteristic, Error> {
+    let remote = client.get_service(service).await?;
+    remote
+        .get_characteristic(uuid(wire::TO_KEY_UUID))
+        .await?
+        .on_notify(received)
+        .subscribe_notify(true)
+        .await?;
+    Ok(remote
+        .get_characteristic(uuid(wire::TO_DONGLE_UUID))
+        .await?)
+}

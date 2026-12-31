@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build, flash and push the key unit firmware with the developer settings.
 # WIFI_SSID, WIFI_PASS and optionally LOG_ADDR are read from the environment or
-# from ~/.config/fido-link/dev.env; neither they nor the signing key belong in
+# from ~/.config/fido-link/dev.env (FEATURES adds cargo features); neither they nor the signing key belong in
 # the repository.
 set -eu
 
@@ -25,16 +25,25 @@ build() {
     : "${WIFI_SSID:?set it in $env_file}" "${WIFI_PASS?set it in $env_file}"
     DEV_UPDATE_PUBKEY=$(dev_push pubkey)
     export WIFI_SSID WIFI_PASS DEV_UPDATE_PUBKEY
+    case "${FEATURES:-}" in
+        *plaintext-link*)
+            cat >&2 <<'WARNING'
+!!! WARNING: plaintext-link: the BLE link has NO pairing and NO encryption.
+!!! Anyone in range can receive the requests meant for your YubiKey.
+!!! Development only, throwaway accounts only.
+WARNING
+            ;;
+    esac
     cd "$here"
     . "$HOME/export-esp.sh"
-    cargo build --release
+    cargo build --release ${FEATURES:+--features "$FEATURES"}
 }
 
 case "${1:-}" in
     build) build ;;
     flash)
         build
-        cargo run --release
+        cargo run --release ${FEATURES:+--features "$FEATURES"}
         ;;
     push)
         host=${2:?$usage}

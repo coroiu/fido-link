@@ -12,6 +12,7 @@ pub mod fido;
 pub mod input;
 mod key_menu;
 pub mod menu;
+pub mod relay;
 pub mod scene;
 pub mod screen;
 pub mod session;

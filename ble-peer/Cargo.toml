@@ -1,0 +1,18 @@
+[package]
+name = "ble-peer"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# macOS test tool for the BLE link: plays the key unit (`serve`), or checks the
+# dongle from the computer's side (`check`).
+[dependencies]
+bridge-core = { path = "../bridge-core" }
+btleplug = "0.13"
+futures = "0.3"
+# Shared, so that the check does not take the device away from the system.
+hidapi = { version = "2.6", features = ["macos-shared-device"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+uuid = "1"
+
+[workspace]

@@ -5,6 +5,8 @@
 //! and stays installed; it notices 5V going away as a disconnect.
 
 use core::ffi::c_void;
+#[cfg(feature = "plaintext-link")]
+use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::time::Duration;
 
@@ -47,6 +49,23 @@ impl From<EspError> for Error {
 }
 
 pub type Event = UsbEvent<Error>;
+
+/// The registered client, for [`wake`].
+#[cfg(feature = "plaintext-link")]
+static CLIENT: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Makes the client task look for reports from the radio now.
+#[cfg(feature = "plaintext-link")]
+pub fn wake() {
+    let client = CLIENT.load(Ordering::Acquire);
+    if client.is_null() {
+        return;
+    }
+    // SAFETY: a stored client is registered and never deregistered.
+    if let Err(e) = esp!(unsafe { sys::usb_host_client_unblock(client.cast()) }) {
+        warn!("usb_host_client_unblock: {e}");
+    }
+}
 
 /// Filled by the client callback, drained by the client thread.
 #[derive(Default)]
@@ -240,6 +259,8 @@ fn client(
     if failed {
         return;
     }
+    #[cfg(feature = "plaintext-link")]
+    CLIENT.store(handle.cast(), Ordering::Release);
 
     let mut device: Option<Device> = None;
     // A new device, to be opened once the old one is closed.

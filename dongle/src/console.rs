@@ -1,6 +1,8 @@
 //! Commands typed into the development serial port.
 
-use heapless::Vec;
+use core::fmt::{self, Write};
+
+use heapless::{String, Vec};
 
 /// Starts every line the dongle prints. Lines starting with it are ignored on
 /// input, so a terminal that echoes cannot loop the output back as commands.
@@ -16,6 +18,22 @@ pub enum ConsoleCommand {
     /// Restart without starting USB OTG, so the flasher can take over.
     Bootloader,
     Unknown,
+}
+
+/// Writes into a fixed line, cutting what does not fit instead of dropping the
+/// whole fragment, as `heapless::String` does.
+pub struct Cut<'a, const N: usize>(pub &'a mut String<N>);
+
+impl<const N: usize> Write for Cut<'_, N> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for c in s.chars() {
+            if self.0.push(c).is_err() {
+                // Full: whatever follows is dropped too.
+                return Err(fmt::Error);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Collects bytes into lines.
@@ -98,6 +116,14 @@ mod tests {
             run(&input),
             [ConsoleCommand::Unknown, ConsoleCommand::Reset]
         );
+    }
+
+    #[test]
+    fn long_text_is_cut_not_dropped() {
+        let mut line = heapless::String::<8>::new();
+        let (first, second, third) = ("abcd", "efghij", "k");
+        let _ = write!(Cut(&mut line), "{first}{second}{third}");
+        assert_eq!(line.as_str(), "abcdefgh");
     }
 
     #[test]

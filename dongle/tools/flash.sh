@@ -4,12 +4,19 @@
 #   tools/flash.sh                 the running firmware hands USB to the flasher
 #   tools/flash.sh /dev/cu.xxx     flash a board already on serial/JTAG or in
 #                                  download mode (first flash)
+#   tools/flash.sh --features plaintext-link [/dev/cu.xxx]
+#                                  with the unencrypted BLE link (see README.md)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 gcc_bin=$(echo "$HOME"/.rustup/toolchains/esp-1.100/xtensa-esp-elf/*/xtensa-esp-elf/bin)
 export PATH="$gcc_bin:$PATH"
-cargo build --release --features dev
+features=dev
+if [[ ${1:-} == --features ]]; then
+    features=dev,${2:?feature name}
+    shift 2
+fi
+cargo build --release --features "$features"
 
 ports() { ls /dev/cu.usbmodem* 2>/dev/null | sort || true; }
 

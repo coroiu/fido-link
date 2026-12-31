@@ -7,4 +7,4 @@ runner = "espflash flash --chip esp32s3"
 rustflags = ["-C", "link-arg=-nostartfiles"]
 
 [unstable]
-build-std = ["core"]
+build-std = ["alloc", "core"]

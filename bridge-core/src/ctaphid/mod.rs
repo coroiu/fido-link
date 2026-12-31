@@ -9,6 +9,7 @@
 //! - [`Exchange`]: the host side of one request and its response (the key unit
 //!   talking to the YubiKey).
 //! - [`InitResponse`] and [`init_request`]: channel allocation and resync.
+//! - [`Responder`]: a minimal authenticator, for when there is none.
 //!
 //! Nothing here reads a clock. The caller owns the timeouts, using
 //! [`FRAME_TIMEOUT_MS`] and [`TRANSACTION_TIMEOUT_MS`], and calls `reset` when
@@ -18,6 +19,7 @@ mod exchange;
 mod init;
 mod packet;
 mod reassembly;
+mod responder;
 
 pub use exchange::{Event, Exchange, ExchangeError};
 pub use init::{init_request, Capabilities, InitResponse, INIT_NONCE_LEN, INIT_RESPONSE_LEN};
@@ -26,6 +28,7 @@ pub use packet::{
     MessageTooLong, Packet,
 };
 pub use reassembly::{Message, Reassembler, ReassemblyError};
+pub use responder::{Reply, Responder};
 
 /// Size of every HID report, on a full-speed device.
 pub const REPORT_LEN: usize = 64;
