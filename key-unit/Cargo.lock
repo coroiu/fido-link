@@ -896,8 +896,10 @@ dependencies = [
 name = "key-unit-logic"
 version = "0.1.0"
 dependencies = [
+ "embedded-graphics",
  "embedded-hal 1.0.0",
  "libm",
+ "log",
 ]
 
 [[package]]

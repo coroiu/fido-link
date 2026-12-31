@@ -1,0 +1,16 @@
+[package]
+name = "emulator"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# The key unit's UI on the desktop, with the hardware faked.
+[dependencies]
+embedded-graphics = "0.8.2"
+embedded-hal = "1.0"
+key-unit-logic = { path = "../key-unit-logic" }
+log = "0.4"
+minifb = "0.29"
+png = "0.18"
+
+[workspace]

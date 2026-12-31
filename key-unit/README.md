@@ -3,7 +3,8 @@
 Milestone 1: supply 5V from the battery through the SY6970 PMU, start the USB
 host and show what enumerates. **Built only; nothing here has run on a board.**
 
-Hardware-independent logic and its tests are in `../key-unit-logic`.
+The control loop, screens, other hardware-independent logic and their tests are
+in `../key-unit-logic`; `../emulator` runs them on the PC.
 
 ## Safety
 
@@ -86,3 +87,4 @@ Battery connected. Note what you see at each step.
 
 From `../key-unit-logic`, `cargo run --example render` writes each screen and an
 overview (`all.png`) to `target/screens/`.
+To click through the UI with faked hardware, see `../emulator`.

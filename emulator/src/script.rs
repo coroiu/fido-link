@@ -1,0 +1,297 @@
+//! Headless mode: one command per line, on simulated time. The commands are
+//! listed in the README.
+
+use std::error::Error;
+use std::path::Path;
+use std::time::Duration;
+
+use embedded_graphics::geometry::Point;
+use key_unit_logic::input::{Button, Touch};
+
+use crate::png_file;
+use crate::sim::{lock, Sim, Wifi, HEIGHT, WIDTH};
+
+/// How long a touch or a step of a drag lasts.
+const TOUCH_STEP: Duration = Duration::from_millis(20);
+/// Long enough for the control loop to see a button go down or up.
+const PRESS_MS: u64 = 100;
+
+pub struct Script {
+    sim: Sim,
+    /// Where the finger is, while it is down.
+    finger: Option<Point>,
+}
+
+impl Script {
+    pub fn new(mut sim: Sim) -> Self {
+        sim.advance(Duration::ZERO);
+        Self { sim, finger: None }
+    }
+
+    /// Runs one line. Empty lines and `#` comments do nothing.
+    pub fn line(&mut self, line: &str) -> Result<(), Box<dyn Error>> {
+        let line = line.trim();
+        if line.starts_with('#') {
+            return Ok(());
+        }
+        let words: Vec<&str> = line.split_whitespace().collect();
+        match words.as_slice() {
+            [] => {}
+            ["wait", ms] => self.sim.advance(millis(ms)?),
+            ["tap", x, y] => {
+                self.down(point(x, y)?)?;
+                self.sim.advance(Duration::from_millis(50));
+                self.up(None)?;
+            }
+            ["down", x, y] => self.down(point(x, y)?)?,
+            ["move", x, y] => self.moved(point(x, y)?)?,
+            ["up"] => self.up(None)?,
+            ["up", x, y] => self.up(Some(point(x, y)?))?,
+            ["drag", x1, y1, x2, y2] => self.drag(point(x1, y1)?, point(x2, y2)?, 200)?,
+            ["drag", x1, y1, x2, y2, ms] => {
+                self.drag(point(x1, y1)?, point(x2, y2)?, ms.parse()?)?
+            }
+            ["press", name] => self.press(button(name)?, PRESS_MS)?,
+            ["press", name, ms] => self.press(button(name)?, ms.parse()?)?,
+            ["hold", name] => self.button_level(button(name)?, true),
+            ["release", name] => self.button_level(button(name)?, false),
+            ["set", what, value] => self.set(what, value)?,
+            ["reset"] => {
+                lock(&self.sim.world).reset = true;
+                self.sim.advance(Duration::ZERO);
+            }
+            ["shot", path] => {
+                png_file::write(Path::new(path), &self.sim.pixels)?;
+                println!("wrote {path}");
+            }
+            ["print"] => self.print(),
+            ["expect", "5v", value] => {
+                let on = lock(&self.sim.world).five_volts();
+                if on != switch(value)? {
+                    return Err(format!("5V is {}", if on { "on" } else { "off" }).into());
+                }
+            }
+            ["expect", "text", ..] => {
+                let wanted = words[2..].join(" ");
+                let text = self.text();
+                if !text.contains(&wanted) {
+                    return Err(format!("status text does not contain {wanted:?}: {text}").into());
+                }
+            }
+            _ => return Err(format!("unknown command: {line}").into()),
+        }
+        Ok(())
+    }
+
+    fn down(&mut self, at: Point) -> Result<(), Box<dyn Error>> {
+        if self.finger.is_some() {
+            return Err("the finger is already down".into());
+        }
+        self.finger = Some(at);
+        self.touch(Touch::Down(at));
+        Ok(())
+    }
+
+    fn moved(&mut self, at: Point) -> Result<(), Box<dyn Error>> {
+        self.finger.ok_or("the finger is not down")?;
+        self.finger = Some(at);
+        self.touch(Touch::Move(at));
+        Ok(())
+    }
+
+    fn up(&mut self, at: Option<Point>) -> Result<(), Box<dyn Error>> {
+        let last = self.finger.take().ok_or("the finger is not down")?;
+        self.touch(Touch::Up(at.unwrap_or(last)));
+        Ok(())
+    }
+
+    fn touch(&mut self, touch: Touch) {
+        lock(&self.sim.world).touches.push_back(touch);
+        self.sim.advance(TOUCH_STEP);
+    }
+
+    fn drag(&mut self, from: Point, to: Point, ms: u64) -> Result<(), Box<dyn Error>> {
+        let step = TOUCH_STEP.as_millis() as u64;
+        let steps = i32::try_from((ms / step).clamp(1, 10_000))?;
+        self.down(from)?;
+        for i in 1..=steps {
+            self.moved(from + (to - from) * i / steps)?;
+        }
+        self.up(None)
+    }
+
+    fn button_level(&mut self, button: Button, pressed: bool) {
+        lock(&self.sim.world).buttons[button as usize] = pressed;
+        self.sim.advance(Duration::from_millis(PRESS_MS));
+    }
+
+    fn press(&mut self, button: Button, ms: u64) -> Result<(), Box<dyn Error>> {
+        lock(&self.sim.world).buttons[button as usize] = true;
+        self.sim.advance(Duration::from_millis(ms));
+        self.button_level(button, false);
+        Ok(())
+    }
+
+    fn set(&mut self, what: &str, value: &str) -> Result<(), Box<dyn Error>> {
+        {
+            let mut world = lock(&self.sim.world);
+            match what {
+                "cable" => world.cable = switch(value)?,
+                "yubikey" => world.yubikey = switch(value)?,
+                "boost-fault" => world.boost_fault = switch(value)?,
+                "i2c-dead" => world.i2c_dead = switch(value)?,
+                "stuck-on" => world.stuck_on = switch(value)?,
+                "battery" => world.battery_mv = value.parse()?,
+                "wifi" => {
+                    world.wifi = match value {
+                        "off" => Wifi::Off,
+                        "down" => Wifi::Down,
+                        "up" => Wifi::Up,
+                        _ => return Err("wifi is off, down or up".into()),
+                    }
+                }
+                _ => return Err(format!("unknown state: {what}").into()),
+            }
+        }
+        self.sim.advance(Duration::from_millis(PRESS_MS));
+        Ok(())
+    }
+
+    /// The status rows as one line of words.
+    fn text(&self) -> String {
+        let rows: Vec<String> = self.sim.status_rows().collect();
+        rows.join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn print(&self) {
+        println!(
+            "t={}ms 5v={} session={:?} screen={}",
+            self.sim.clock.now().as_millis(),
+            if lock(&self.sim.world).five_volts() {
+                "on"
+            } else {
+                "off"
+            },
+            self.sim.session(),
+            if self.sim.showing_art() {
+                "art"
+            } else {
+                "status"
+            },
+        );
+        for row in self.sim.status_rows().filter(|row| !row.is_empty()) {
+            println!("  {row}");
+        }
+    }
+}
+
+fn millis(text: &str) -> Result<Duration, Box<dyn Error>> {
+    Ok(Duration::from_millis(text.parse()?))
+}
+
+fn point(x: &str, y: &str) -> Result<Point, Box<dyn Error>> {
+    let point = Point::new(x.parse()?, y.parse()?);
+    let inside = |v: i32, max: usize| usize::try_from(v).is_ok_and(|v| v < max);
+    if !inside(point.x, WIDTH) || !inside(point.y, HEIGHT) {
+        return Err(format!("{x} {y} is off the {WIDTH}x{HEIGHT} panel").into());
+    }
+    Ok(point)
+}
+
+fn button(name: &str) -> Result<Button, Box<dyn Error>> {
+    match name {
+        "power" | "gpio12" => Ok(Button::Power),
+        "demo" | "gpio16" => Ok(Button::Demo),
+        _ => Err(format!("no button {name}: power (gpio12) or demo (gpio16)").into()),
+    }
+}
+
+fn switch(value: &str) -> Result<bool, Box<dyn Error>> {
+    match value {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(format!("{value}: expected on or off").into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::sim::{blank_pixels, Clock};
+
+    fn script() -> Script {
+        Script::new(Sim::new(Arc::default(), blank_pixels(), Clock::simulated()))
+    }
+
+    fn run(script: &mut Script, lines: &str) {
+        for line in lines.split(';') {
+            script
+                .line(line)
+                .unwrap_or_else(|e| panic!("{line}: {e}\n{}", script.text()));
+        }
+    }
+
+    #[test]
+    fn five_volts_on_then_off_when_the_key_goes() {
+        run(
+            &mut script(),
+            "expect 5v off; press power; wait 100; expect 5v on; \
+             expect text 5V on. Device enumerated; expect text 1050:0407; \
+             set yubikey off; expect 5v off; expect text 5V off: device removed",
+        );
+    }
+
+    #[test]
+    fn refuses_5v_while_a_cable_powers_the_port() {
+        run(
+            &mut script(),
+            "set cable on; press power; wait 2000; expect 5v off; expect text REFUSED",
+        );
+    }
+
+    #[test]
+    fn switches_off_without_a_device() {
+        run(
+            &mut script(),
+            "set yubikey off; press power; expect 5v on; wait 31000; expect 5v off; \
+             expect text no device",
+        );
+    }
+
+    #[test]
+    fn warns_while_5v_cannot_be_switched_off() {
+        run(
+            &mut script(),
+            "press power; set stuck-on on; press demo; expect 5v on; expect text MAY BE ON; \
+             set stuck-on off; wait 1100; expect 5v off; expect text 5V off. Press GPIO12",
+        );
+    }
+
+    #[test]
+    fn a_reset_switches_5v_off() {
+        run(
+            &mut script(),
+            "press power; expect 5v on; reset; expect 5v off",
+        );
+    }
+
+    #[test]
+    fn the_demo_button_shows_art() {
+        let mut script = script();
+        run(&mut script, "press demo");
+        assert!(script.sim.showing_art());
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        let mut script = script();
+        for line in ["tap 222 0", "up", "move 1 1", "press boot", "frobnicate"] {
+            assert!(script.line(line).is_err(), "{line}");
+        }
+    }
+}

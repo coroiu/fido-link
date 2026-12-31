@@ -7,8 +7,10 @@ publish = false
 # Hardware-independent parts of the key unit, kept out of `key-unit/` so they
 # build and test on the PC (that directory's cargo config targets the ESP32-S3).
 [dependencies]
+embedded-graphics = "0.8.2"
 embedded-hal = "1.0"
 libm = "0.2"
+log = "0.4"
 
 [dev-dependencies]
 png = "0.18"
