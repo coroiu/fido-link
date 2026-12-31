@@ -36,20 +36,34 @@ bootloader without rollback and another partition table: do not use it.
 Flashing after 5V has been used once: unplug the YubiKey, wait for `5V off`,
 hold BOOT, press RESET, release BOOT, then connect the cable and flash.
 
-## BLE link to the dongle (development only)
+## Link to the dongle
+
+BLE with our own encrypted session on top (`bridge_core::tunnel`), no BLE
+bonding. **Built only; nothing here has run on a board.** Once paired, the key
+unit looks for the dongle from boot and relays raw reports once 5V is on and the
+YubiKey's FIDO interface is open. Before that it answers `CTAPHID_ERROR`.
+
+### Pairing
+
+1. Unplug the YubiKey, press GPIO12 and plug the dongle into the port.
+2. `PRESS TO PAIR`: press GPIO12.
+3. `NOW PRESS DONGLE`: press the dongle's BOOT button (30 s).
+4. `PAIRED`: unplug the dongle; 5V goes off.
+
+GPIO16, or GPIO12 on the last screen, switches 5V off. After a failure GPIO12
+tries again. The record is kept unencrypted in NVS; a new pairing replaces it.
+The link is down while a dongle is in the port.
+
+### Plaintext link (development only)
 
 **No pairing, no encryption:** whoever advertises the dongle's service gets the
-requests meant for the YubiKey. Throwaway accounts only. **Built only; nothing
-here has run on a board.**
+requests meant for the YubiKey. Throwaway accounts only. No other build has a
+plaintext path.
 
 ```sh
 cargo build --release --features plaintext-link
 FEATURES=plaintext-link ./dev.sh build         # with WiFi developer mode
 ```
-
-The key unit scans for the dongle from boot and relays raw reports once 5V is on
-and the YubiKey's FIDO interface is open. Before that it answers
-`CTAPHID_ERROR`.
 
 ## WiFi developer mode
 
@@ -105,16 +119,16 @@ Limits:
   cancels. Delete and reset need a 3 s hold; reset also a touch on the YubiKey.
   PINs are not cached. A lost answer is reported as unknown, never resent.
 - Device: screen off time (15 s to
-  5 min, default 30 s), brightness (10 to 100, default 70), pairing (there is
-  none yet), battery (percent, estimated from the voltage) and developer mode
+  5 min, default 30 s), brightness (10 to 100, default 70), pairing (whether
+  one is stored), battery (percent, estimated from the voltage) and developer mode
   (with a confirmation). Screen off time and brightness are kept in NVS.
 - The screen goes dark after that time without input, **only while 5V is
   confirmed off**. A touch then only wakes it; a button also does its job.
 - The touch controller (CST226SE, 0x5A, reset GPIO13) shares the PMU's I2C bus.
   It is held in reset unless 5V is confirmed off.
 - Button GPIO12: switch 5V on. GPIO12 or GPIO16 switches it off.
-- Button GPIO16 while 5V is off: demo of the screen design (there is no radio
-  or pairing yet, so nothing shown is real). Each press steps through
+- Button GPIO16 while 5V is off: demo of the screen design (nothing shown is
+  real; only the pairing screens are also driven by real events). Each press steps through
   searching, idle, request/reply, touch, done, then pairing (confirm, dongle,
   swapping keys, paired, failed) and back to the status screen. GPIO12 leaves
   the demo and switches 5V on, also on the screens that say to press. The demo

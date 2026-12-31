@@ -10,14 +10,15 @@ harness = false # no host tests; they live in ../key-unit-logic
 
 [features]
 # Development only: relays the dongle's reports to the authenticator over BLE
-# with no pairing and no encryption. Without it there is no radio link.
-plaintext-link = ["dep:esp32-nimble"]
+# with no pairing and no encryption. Without it the link is sealed and needs the
+# cable pairing.
+plaintext-link = []
 
 [dependencies]
 bridge-core = { path = "../bridge-core" }
 embedded-graphics = "0.8.2"
 embedded-hal = "1.0"
-esp32-nimble = { version = "0.14.0", optional = true }
+esp32-nimble = "0.14.0"
 esp-idf-svc = { version = "0.54.2", features = ["binstart", "std"] }
 esp-idf-sys = { version = "0.39.0", features = ["binstart", "std"] }
 key-unit-logic = { path = "../key-unit-logic" }

@@ -5,7 +5,6 @@
 //! and stays installed; it notices 5V going away as a disconnect.
 
 use core::ffi::c_void;
-#[cfg(feature = "plaintext-link")]
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::time::Duration;
@@ -51,11 +50,9 @@ impl From<EspError> for Error {
 pub type Event = UsbEvent<Error>;
 
 /// The registered client, for [`wake`].
-#[cfg(feature = "plaintext-link")]
 static CLIENT: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 
 /// Makes the client task look for reports from the radio now.
-#[cfg(feature = "plaintext-link")]
 pub fn wake() {
     let client = CLIENT.load(Ordering::Acquire);
     if client.is_null() {
@@ -259,7 +256,6 @@ fn client(
     if failed {
         return;
     }
-    #[cfg(feature = "plaintext-link")]
     CLIENT.store(handle.cast(), Ordering::Release);
 
     let mut device: Option<Device> = None;
@@ -336,9 +332,9 @@ fn attach(
         closing: false,
     });
     match described {
-        Ok((lines, pairs)) => {
+        Ok((lines, pairs, dongle)) => {
             send(events, Event::Attached(lines));
-            match Link::new(client, handle, pairs) {
+            match Link::new(client, handle, pairs, dongle) {
                 Ok(link) => {
                     if let Some(device) = device.as_mut() {
                         device.link = Some(link);
@@ -368,13 +364,16 @@ fn close(client: sys::usb_host_client_handle_t, device: sys::usb_device_handle_t
     }
 }
 
+/// The dongle's test identifiers and product name.
+const DONGLE: (u16, u16, &str) = (0x1209, 0x0001, "fido-link dongle");
+
 /// Opens the device and describes it from the descriptors the library read
-/// during enumeration.
+/// during enumeration. The flag says that it is the dongle.
 fn open(
     client: sys::usb_host_client_handle_t,
     address: u8,
     device: &mut sys::usb_device_handle_t,
-) -> Result<(Vec<String>, Vec<HidPair>), Error> {
+) -> Result<(Vec<String>, Vec<HidPair>, bool), Error> {
     // SAFETY: `client` is registered and `device` is a valid out pointer.
     esp!(unsafe { sys::usb_host_device_open(client, address, device) })?;
 
@@ -422,5 +421,8 @@ fn open(
     for line in &lines {
         info!("{line}");
     }
-    Ok((lines, usb_desc::hid_pairs(&interfaces)))
+    // Names alone only choose the screen: pairing proves nothing about what is
+    // in the port, and the user's two buttons are what grant it.
+    let dongle = (summary.vendor_id, summary.product_id, product.as_str()) == DONGLE;
+    Ok((lines, usb_desc::hid_pairs(&interfaces), dongle))
 }
