@@ -1,0 +1,4 @@
+[toolchain]
+# esp-hal 1.3.0 needs Rust 1.100, newer than the `esp` toolchain the key unit uses.
+# Install: see README.md.
+channel = "esp-1.100"

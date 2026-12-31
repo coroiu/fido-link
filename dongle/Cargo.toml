@@ -1,0 +1,44 @@
+[package]
+name = "dongle"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+# Development builds only: adds a USB serial port with logs and commands,
+# including handing USB back to the flasher.
+dev = ["dep:embassy-sync", "dep:log", "dep:portable-atomic"]
+
+[dependencies]
+bridge-core = { path = "../bridge-core" }
+heapless = "0.9"
+
+# Hardware crates are only built for the chip, so the library tests run on the PC.
+[target.'cfg(target_arch = "xtensa")'.dependencies]
+embassy-executor = "0.10.0"
+embassy-futures = "0.1.2"
+embassy-sync = { version = "0.9.0", optional = true }
+embassy-time = "0.5.2"
+embassy-usb = { version = "0.7.0", default-features = false, features = ["device"] }
+esp-bootloader-esp-idf = { version = "0.7.0", features = ["esp32s3"] }
+esp-hal = { version = "1.3.0", features = ["esp32s3", "unstable"] }
+esp-rtos = { version = "0.5.0", features = ["embassy", "esp32s3"] }
+log = { version = "0.4", optional = true }
+portable-atomic = { version = "1.15", optional = true }
+static_cell = "2.1"
+
+[[bin]]
+name = "dongle"
+test = false
+bench = false
+
+[profile.dev]
+opt-level = "s"
+
+[profile.release]
+debug = 2
+lto = "fat"
+codegen-units = 1
+opt-level = "s"
+
+[workspace]
