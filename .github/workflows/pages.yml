@@ -5,7 +5,7 @@ name: Pages
 # fails if WIFI_SSID, WIFI_PASS, LOG_ADDR or DEV_UPDATE_PUBKEY is set.
 on:
   push:
-    branches: [main, bd-fido-link-81j.31]
+    branches: [main]
     paths:
       - "companion-web/**"
       - "dongle/**"
