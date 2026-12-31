@@ -25,6 +25,7 @@ const MANUFACTURER: u8 = 0x05;
 const MEAS_RATE: u8 = 0x03;
 /// Gain 8 (up to about 8k lux), active.
 const CONTR_ACTIVE: u8 = 0b011 << 2 | 1;
+const CONTR_STANDBY: u8 = 0;
 const STATUS_INVALID: u8 = 1 << 7;
 
 /// Wake-up (10 ms) and the first integration.
@@ -82,6 +83,15 @@ impl<I: I2c> Ltr553<I> {
             },
             State::Unset(_) | State::Active(_) => None,
         }
+    }
+
+    /// Stops measuring, for sleep. The next [`Ltr553::read`] sets the sensor up
+    /// again.
+    pub fn standby(&mut self, now: Duration) {
+        if let Err(e) = self.i2c.write(ADDRESS, &[REG_CONTR, CONTR_STANDBY]) {
+            warn!("light sensor: {e:?}");
+        }
+        self.state = State::Unset(now);
     }
 
     fn set_up(&mut self) -> Result<bool, I::Error> {
@@ -176,6 +186,17 @@ mod tests {
         assert_eq!(sensor.read(ms(200)), Some(0x3344));
         sensor.i2c.regs[usize::from(REG_STATUS)] = STATUS_INVALID;
         assert_eq!(sensor.read(ms(700)), None);
+    }
+
+    #[test]
+    fn standby_stops_it_until_the_next_read() {
+        let mut sensor = Ltr553::new(Fake::new());
+        sensor.read(ms(0));
+        sensor.standby(ms(500));
+        assert_eq!(sensor.i2c.writes.last(), Some(&(REG_CONTR, 0)));
+        assert_eq!(sensor.read(ms(600)), None);
+        assert_eq!(sensor.i2c.writes.last(), Some(&(REG_CONTR, CONTR_ACTIVE)));
+        assert_eq!(sensor.read(ms(800)), Some(0x3344));
     }
 
     #[test]

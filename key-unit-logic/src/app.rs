@@ -34,6 +34,7 @@ use crate::scene::{Scene, TICK_MS};
 use crate::screen::{Line, Screen};
 use crate::session::{self, Event, OffReason, State};
 use crate::settings::{battery_percent, Settings};
+use crate::sleep::{self, Conditions, Sleeper, Stage, SLEEP_AFTER};
 use crate::sy6970::{self, Sy6970};
 use crate::yubikey::{Failure, Job, Outcome as KeyOutcome, Progress};
 
@@ -42,6 +43,10 @@ pub const POLL: Duration = Duration::from_millis(50);
 const MIN_SLEEP: Duration = Duration::from_millis(10);
 const HEALTH_PERIOD: Duration = Duration::from_secs(1);
 const PMU_RETRY_PERIOD: Duration = Duration::from_secs(1);
+/// How often a powered port is looked at again before sleeping.
+const PORT_RETRY_PERIOD: Duration = Duration::from_secs(1);
+/// After a sleep that the PMU would not allow.
+const SLEEP_RETRY_PERIOD: Duration = Duration::from_secs(10);
 const MAY_BE_ON: &str = "5V MAY BE ON: do not plug in USB";
 const OFF_PROMPT: &str = "5V off. Press GPIO12 for 5V";
 const REFUSED: &str = "REFUSED: unplug USB, then press GPIO12";
@@ -123,6 +128,8 @@ pub struct Boot {
     pub trial: bool,
     /// The stored settings.
     pub settings: Settings,
+    /// The button that woke the board from deep sleep.
+    pub woken_by: Option<Button>,
 }
 
 /// The hardware other than the PMU and the panel.
@@ -200,6 +207,17 @@ pub trait Platform {
     /// reading. It shares the PMU's bus, so this is only called with 5V
     /// confirmed off.
     fn ambient_light(&mut self) -> Option<u16>;
+    /// Puts the light sensor in standby. Only called with 5V confirmed off.
+    fn light_standby(&mut self);
+    /// Shuts the link to the dongle and its radio down (`true`), without
+    /// blocking, or brings them back.
+    fn link_park(&mut self, park: bool);
+    /// Whether that shutting down is complete.
+    fn link_parked(&mut self) -> bool;
+    /// Shuts the panel down and puts the board into deep sleep until one of the
+    /// `wake` buttons is pressed, which boots it afresh. It may return first:
+    /// the control loop does nothing more.
+    fn deep_sleep(&mut self, wake: &[Button]);
     /// Keeps the running image, which was on trial.
     fn keep_image(&mut self) -> Result<(), String>;
     /// Restarts the board. Only called with 5V confirmed off.
@@ -358,6 +376,11 @@ pub struct App {
     next_health: Duration,
     next_retry: Duration,
     warned: bool,
+    sleeper: Sleeper,
+    /// No attempt to sleep before this.
+    next_sleep: Duration,
+    /// The button that woke the board, until the first step has acted on it.
+    woken_by: Option<Button>,
 }
 
 impl App {
@@ -394,7 +417,8 @@ impl App {
             reboot: None,
             reboot_at: None,
             state: State::Off,
-            was_pressed: [false; 3],
+            // A button held through boot is not a click.
+            was_pressed: [true; 3],
             demo: Demo::default(),
             init: InitProbe::default(),
             menu: Menu::default(),
@@ -426,6 +450,9 @@ impl App {
             next_health: Duration::ZERO,
             next_retry: Duration::ZERO,
             warned: false,
+            sleeper: Sleeper::default(),
+            next_sleep: Duration::ZERO,
+            woken_by: boot.woken_by,
         }
     }
 
@@ -484,7 +511,7 @@ impl App {
     pub fn wants_touch<I: I2c, D: DelayNs>(&self, pmu: &Sy6970<I, D>) -> bool {
         let off = self.state == State::Off && !pmu.maybe_on() && self.run.is_none();
         let asking = self.state != State::Off && self.prompt.is_some();
-        (off || asking) && self.reboot.is_none()
+        (off || asking) && self.reboot.is_none() && self.sleeper.stage() != Stage::Sleep
     }
 
     /// The recent requests, newest first.
@@ -556,9 +583,16 @@ impl App {
         P: DrawTarget<Color = Rgb565>,
         P::Error: Debug,
     {
+        if self.sleeper.stage() == Stage::Sleep {
+            return POLL;
+        }
         let now = board.now();
         let pressed = board.buttons();
-        let clicked = [0, 1].map(|i| pressed[i] && !self.was_pressed[i]);
+        let mut clicked = [0, 1].map(|i| pressed[i] && !self.was_pressed[i]);
+        // The press that woke the board: GPIO12 also switches 5V on.
+        if self.woken_by.take() == Some(Button::Power) {
+            clicked[Button::Power as usize] = true;
+        }
         self.was_pressed = pressed;
         let input = core::mem::take(&mut self.touched) || pressed.contains(&true);
         if self.paired.is_none() {
@@ -871,6 +905,21 @@ impl App {
             screen.show_status();
         }
 
+        let conditions = Conditions {
+            supply,
+            input_present: false,
+            job: self.run.is_some(),
+            pairing: self.pairing.is_some(),
+            warning,
+            prompt: self.prompt.is_some(),
+            reboot: self.reboot.is_some(),
+            command: self.command.is_some(),
+            dev_mode: self.dev_mode,
+            trial: self.trial.is_pending(),
+            button_down: sleep::WAKE.iter().any(|&b| pressed[b as usize]),
+        };
+        self.maybe_sleep(board, pmu, conditions, now);
+
         if self.run.is_some() {
             // Reports go through this loop.
             return MIN_SLEEP;
@@ -878,6 +927,70 @@ impl App {
         self.demo
             .until_next_tick(board.now())
             .map_or(POLL, |left| left.clamp(MIN_SLEEP, POLL))
+    }
+
+    /// Parks the link and sleeps once the screen has been dark for long enough,
+    /// if nothing is against it.
+    fn maybe_sleep<B, I, D>(
+        &mut self,
+        board: &mut B,
+        pmu: &mut Sy6970<I, D>,
+        mut conditions: Conditions,
+        now: Duration,
+    ) where
+        B: Platform,
+        I: I2c,
+        D: DelayNs,
+    {
+        let due = self.asleep
+            && now.saturating_sub(self.last_input) >= self.settings.screen_off() + SLEEP_AFTER
+            && now >= self.next_sleep;
+        let mut wanted = due && conditions.allow_but_for_input();
+        if wanted {
+            conditions.input_present = pmu.input_present();
+            wanted = conditions.allow();
+            if !wanted {
+                self.next_sleep = now + PORT_RETRY_PERIOD;
+            }
+        }
+        let parked = matches!(self.sleeper.stage(), Stage::Parking { .. }) && board.link_parked();
+        match self.sleeper.poll(wanted, parked, now) {
+            sleep::Do::Nothing => {}
+            sleep::Do::Park => {
+                info!("going to sleep: parking the link");
+                board.link_park(true);
+            }
+            sleep::Do::Unpark => {
+                info!("staying awake");
+                board.link_park(false);
+            }
+            sleep::Do::Sleep => {
+                if !parked {
+                    warn!("the link did not park");
+                }
+                // Read again: the pass may have taken a while.
+                let buttons = board.buttons();
+                if sleep::WAKE.iter().any(|&b| buttons[b as usize]) {
+                    self.sleeper.abort();
+                    board.link_park(false);
+                    return;
+                }
+                board.light_standby();
+                match pmu.prepare_sleep() {
+                    Ok(()) => {
+                        info!("deep sleep");
+                        board.deep_sleep(&sleep::WAKE);
+                    }
+                    Err(e) => {
+                        error!("not sleeping: {e:?}");
+                        self.fail("NOT SLEEPING", now);
+                        self.next_sleep = now + SLEEP_RETRY_PERIOD;
+                        self.sleeper.abort();
+                        board.link_park(false);
+                    }
+                }
+            }
+        }
     }
 
     /// Acts on what was chosen in the menu.

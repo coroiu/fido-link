@@ -67,6 +67,9 @@ END
 | `update` | an update has been installed over WiFi |
 | `hold B`, `release B` | keep a button down |
 | `set cable\|yubikey\|yubikey-mute\|boost-fault\|adc-fault\|i2c-dead\|stuck-on\|net-stuck on\|off` | fake states |
+| `expect sleep awake\|parking\|asleep` | deep sleep: 2 min after the screen goes dark |
+| `set park-hang on\|off` | the link never finishes shutting down before sleep |
+| `expect adc on\|off`, `expect light active\|standby` | the PMU's ADC, the light sensor |
 | `set store-fault on\|off` | settings cannot be stored |
 | `set pin DIGITS\|none`, `set retries N` | the fake YubiKey's PIN |
 | `set touch on` | touch the YubiKey |
@@ -110,6 +113,9 @@ Put screens and behaviour in `key-unit-logic` so the firmware gets them too.
 Buttons arrive as levels through `app::Platform`, touches as
 `input::Touch::{Down, Move, Up}` through `App::touch`; on the board they come
 from the `cst226se` driver, which the emulator does not run.
+
+Asleep, the panel is black, only GPIO12, GPIO16 and RESET do anything (a button
+boots the firmware afresh) and the dongle refuses the computer's requests.
 
 The YubiKey menu switches 5V on for each job and off again, so that the touchscreen
 never runs while 5V is on; GPIO12 or GPIO16 cancels a job. The PIN pad is digits only.

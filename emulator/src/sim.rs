@@ -29,7 +29,7 @@ use key_unit_logic::activity::Event;
 use key_unit_logic::app::{self, App, Net, Platform, UsbEvent};
 use key_unit_logic::approval::Ask;
 use key_unit_logic::diagnostics::{self, Link};
-use key_unit_logic::input::Touch;
+use key_unit_logic::input::{Button, Touch};
 use key_unit_logic::ltr553::{self, Ltr553};
 use key_unit_logic::relay::KeyRelay;
 use key_unit_logic::scene::Scene;
@@ -44,6 +44,7 @@ pub const WIDTH: usize = PANEL_WIDTH as usize;
 pub const HEIGHT: usize = PANEL_HEIGHT as usize;
 
 // SY6970 registers and bits, as the datasheet numbers them.
+const REG_ADC: u8 = 0x02;
 const REG_POWER: u8 = 0x03;
 const REG_CHARGE_CURRENT: u8 = 0x04;
 const REG_TIMERS: u8 = 0x07;
@@ -53,6 +54,8 @@ const REG_VBAT: u8 = 0x0E;
 const REG_VBUS: u8 = 0x11;
 const REGISTERS: usize = 0x15;
 const OTG: u8 = 1 << 5;
+/// How long the link takes to shut down before sleep.
+const PARK_TIME: Duration = Duration::from_millis(300);
 
 /// The PIN of the fake YubiKey at start.
 pub const PIN: &str = "1234";
@@ -208,6 +211,14 @@ pub struct World {
     pub relayed: usize,
     /// Restart the firmware, as the RESET button does.
     pub reset: bool,
+    /// In deep sleep: only GPIO12, GPIO16 and RESET do anything.
+    pub asleep: bool,
+    /// The link is shutting down, or has.
+    pub parking: bool,
+    /// The link never finishes shutting down.
+    pub park_hang: bool,
+    /// The light sensor is measuring.
+    pub light_active: bool,
 }
 
 impl Default for World {
@@ -262,11 +273,19 @@ impl Default for World {
             keepalives: 0,
             relayed: 0,
             reset: false,
+            asleep: false,
+            parking: false,
+            park_hang: false,
+            light_active: false,
         }
     }
 }
 
 impl World {
+    pub fn adc_on(&self) -> bool {
+        self.registers[usize::from(REG_ADC)] & 0xC0 != 0
+    }
+
     /// Whether the PMU's 5V output is enabled.
     pub fn five_volts(&self) -> bool {
         self.registers[usize::from(REG_POWER)] & OTG != 0
@@ -443,7 +462,12 @@ impl I2c for FakeLight {
                     .ok_or(ErrorKind::Other)?;
                 out.copy_from_slice(values);
             }
-            [Operation::Write([_, _])] => {}
+            [Operation::Write([register, value])] => {
+                // `ALS_CONTR`, its active bit.
+                if *register == 0x80 {
+                    world.light_active = *value & 1 != 0;
+                }
+            }
             _ => return Err(ErrorKind::Other),
         }
         Ok(())
@@ -533,6 +557,8 @@ struct Board {
     net: bool,
     job: Option<Running>,
     last_beat: Duration,
+    /// Since when the link has been asked to shut down.
+    parked_since: Option<Duration>,
 }
 
 impl Platform for Board {
@@ -793,8 +819,34 @@ impl Platform for Board {
     }
 
     fn ambient_light(&mut self) -> Option<u16> {
-        let now = self.now().saturating_sub(self.booted);
+        let now = self.now();
         self.light.read(now)
+    }
+
+    fn light_standby(&mut self) {
+        let now = self.now();
+        self.light.standby(now);
+    }
+
+    fn link_park(&mut self, park: bool) {
+        self.parked_since = park.then(|| self.now());
+        lock(&self.world).parking = park;
+        if park {
+            self.relay.link_down(self.now());
+        }
+    }
+
+    fn link_parked(&mut self) -> bool {
+        let done = self
+            .parked_since
+            .is_some_and(|since| self.now().saturating_sub(since) >= PARK_TIME);
+        done && !lock(&self.world).park_hang
+    }
+
+    fn deep_sleep(&mut self, _wake: &[Button]) {
+        let mut world = lock(&self.world);
+        world.asleep = true;
+        world.backlight = 0;
     }
 
     fn keep_image(&mut self) -> Result<(), String> {
@@ -810,7 +862,7 @@ impl Platform for Board {
 impl Board {
     fn link_down(&self) -> bool {
         let world = lock(&self.world);
-        world.forgotten || world.link_paused
+        world.forgotten || world.link_paused || world.parking
     }
 
     fn computer_gets(&mut self, reports: impl IntoIterator<Item = Report>) {
@@ -947,6 +999,15 @@ pub struct Sim {
 
 impl Sim {
     pub fn new(world: Arc<Mutex<World>>, pixels: Pixels, clock: Clock) -> Self {
+        Self::boot(world, pixels, clock, None)
+    }
+
+    fn boot(
+        world: Arc<Mutex<World>>,
+        pixels: Pixels,
+        clock: Clock,
+        woken_by: Option<Button>,
+    ) -> Self {
         let mut pmu = Sy6970::new(FakePmu(world.clone()), clock.clone());
         // What the firmware does to the touch controller's reset pin.
         let held = world.clone();
@@ -959,6 +1020,8 @@ impl Sim {
             world.boots += 1;
             // RAM of the firmware.
             world.link_paused = false;
+            world.asleep = false;
+            world.parking = false;
             // What the bootloader does.
             world.image = match world.image {
                 Image::Installed => Image::Trial,
@@ -978,6 +1041,7 @@ impl Sim {
                     world.auto_brightness,
                     world.range_lock,
                 ),
+                woken_by,
             };
             (boot, world.dev_mode && world.wifi != Wifi::Off)
         };
@@ -1003,6 +1067,7 @@ impl Sim {
             net,
             job: None,
             last_beat: Duration::ZERO,
+            parked_since: None,
         };
         Self {
             world,
@@ -1021,6 +1086,9 @@ impl Sim {
             // The PMU keeps its registers, the rest starts over.
             *self = Sim::new(self.world.clone(), self.pixels.clone(), self.clock.clone());
         }
+        if lock(&self.world).asleep {
+            return self.sleep();
+        }
         loop {
             // Not in the condition: that would hold the lock over `touch`.
             let touch = lock(&self.world).touches.pop_front();
@@ -1035,6 +1103,32 @@ impl Sim {
         self.board.dongle_tick();
         self.app
             .step(&mut self.board, &mut self.pmu, &mut self.screen)
+    }
+
+    /// The board in deep sleep: the dongle, with no link, refuses what the
+    /// computer sends, and a button boots the board.
+    fn sleep(&mut self) -> Duration {
+        lock(&self.world).touches.clear();
+        self.board.relay_reports();
+        let buttons = lock(&self.world).buttons;
+        let woken_by = [Button::Power, Button::Demo]
+            .into_iter()
+            .find(|&b| buttons[b as usize]);
+        if woken_by.is_some() {
+            let (world, pixels) = (self.world.clone(), self.pixels.clone());
+            *self = Sim::boot(world, pixels, self.clock.clone(), woken_by);
+        }
+        app::POLL
+    }
+
+    /// `awake`, `parking` or `asleep`.
+    pub fn sleep_stage(&self) -> &'static str {
+        let world = lock(&self.world);
+        match (world.asleep, world.parking) {
+            (true, _) => "asleep",
+            (false, true) => "parking",
+            (false, false) => "awake",
+        }
     }
 
     /// Runs the loop for `duration`.

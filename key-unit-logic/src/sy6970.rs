@@ -190,6 +190,27 @@ impl<I: I2c, D: DelayNs> Sy6970<I, D> {
         Ok(())
     }
 
+    /// Whether something powers the port, read now, with 5V off. A failed read
+    /// counts as yes.
+    pub fn input_present(&mut self) -> bool {
+        self.status().map_or(true, |status| status.has_input())
+    }
+
+    /// The last thing before the board sleeps: confirms 5V off again, fails if
+    /// the port is powered, and stops the ADC. [`Sy6970::init`] starts it again.
+    pub fn prepare_sleep(&mut self) -> Result<(), Error<I::Error>> {
+        self.disable_5v()?;
+        let status = self.status()?;
+        if status.has_input() {
+            return Err(Error::InputPresent(status));
+        }
+        // Only costs current: not a reason to stay awake.
+        if self.update(REG_ADC, ADC_CONTINUOUS, 0).is_err() {
+            log::warn!("PMU: the ADC was not stopped");
+        }
+        Ok(())
+    }
+
     /// Supplies 5V on the port, only if nothing else is powering it.
     pub fn enable_5v(&mut self) -> Result<(), Error<I::Error>> {
         self.init()?;
@@ -490,5 +511,43 @@ mod tests {
         let mut fake = Fake::new();
         fake.regs[REG_VBAT as usize] = 0x80 | 75;
         assert_eq!(pmu(fake).battery_mv(), Ok(3804));
+    }
+
+    #[test]
+    fn prepare_sleep_stops_the_adc_until_init() {
+        let mut pmu = Sy6970::new(Fake::new(), NoDelay);
+        pmu.init().unwrap();
+        assert!(!pmu.input_present());
+        pmu.prepare_sleep().unwrap();
+        assert_eq!(pmu.i2c.regs[REG_ADC as usize] & ADC_CONTINUOUS, 0);
+        pmu.init().unwrap();
+        assert_eq!(
+            pmu.i2c.regs[REG_ADC as usize] & ADC_CONTINUOUS,
+            ADC_CONTINUOUS
+        );
+    }
+
+    #[test]
+    fn a_powered_or_silent_port_does_not_sleep() {
+        let mut pmu = Sy6970::new(Fake::new(), NoDelay);
+        pmu.init().unwrap();
+        pmu.i2c.regs[REG_STATUS as usize] = STATUS_POWER_GOOD;
+        assert!(pmu.input_present());
+        assert!(matches!(pmu.prepare_sleep(), Err(Error::InputPresent(_))));
+        assert_ne!(pmu.i2c.regs[REG_ADC as usize] & ADC_CONTINUOUS, 0);
+        pmu.i2c.regs[REG_STATUS as usize] = 0;
+        pmu.i2c.fail_reads_of = Some(REG_STATUS);
+        assert!(pmu.input_present());
+        assert!(pmu.prepare_sleep().is_err());
+    }
+
+    #[test]
+    fn a_5v_that_stays_on_does_not_sleep() {
+        let mut pmu = Sy6970::new(Fake::new(), NoDelay);
+        pmu.init().unwrap();
+        pmu.enable_5v().unwrap();
+        pmu.i2c.stuck_on = true;
+        assert!(matches!(pmu.prepare_sleep(), Err(Error::StillOn)));
+        assert!(pmu.maybe_on());
     }
 }

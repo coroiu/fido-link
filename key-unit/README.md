@@ -194,6 +194,23 @@ Diagnostics says `OUT OF RANGE` under `LINK`, and `LOG` records the changes. A
 signal is easy to strengthen with a better antenna or a relay: this guards
 against leaving the key unit behind, not against an attacker's radio.
 
+## Sleep
+
+**Built and run in the emulator only.** 2 minutes after the screen goes dark the
+board goes into deep sleep, but only with 5V confirmed off and the PMU set up, no
+USB input, no YubiKey menu job, pairing, power warning, question or pending
+restart, developer mode off, no update on trial and GPIO12 and GPIO16 let go. A
+warning (`REFUSED`, `5V failed`, `5V FAULT`) keeps the screen lit and so the
+board awake until 5V is switched on again or the board is reset.
+
+- The link to the dongle is shut down first, so the dongle sees it go at once; a
+  button or a touch during that keeps the board awake. A link that has not shut
+  down after 60 s is slept through.
+- GPIO16 wakes. GPIO12 wakes and switches 5V on, after the usual check of the
+  port. Touch and BOOT do not wake. Waking is a fresh boot.
+- Asleep, the computer's requests get an error from the dongle.
+- The activity log and the diagnostics log are in RAM: each sleep clears them.
+
 ## Behaviour
 
 - Hold BOOT (GPIO0) for 3 s: toggle developer mode.
@@ -217,7 +234,7 @@ against leaving the key unit behind, not against an attacker's radio.
   PMU's bus), 20 to 100 % in steps. The sensor is only read while 5V is
   confirmed off; while 5V is on the level stays as it was. An approval prompt is
   never below 30 %. The sensor stays measuring while the screen is dark (about
-  0.25 mA); put it in standby once the board sleeps.
+  0.25 mA) and goes to standby when the board sleeps.
 - The screen goes dark after that time without input, **only while 5V is
   confirmed off**. A touch then only wakes it; a button also does its job.
 - The touch controller (CST226SE, 0x5A, reset GPIO13) shares the PMU's I2C bus.
@@ -411,6 +428,31 @@ After all of the above, note the last `stack` line for `main`, `ble`,
 `ble-setup`, `dev-net`, `usb-client`, `usb-daemon` and `yubikey-job`. The
 `dev-net` mark only counts after an update has been pushed. NimBLE's own host
 task is not logged.
+
+### I. Sleep
+
+After parts A and D. Battery connected, meter on VBUS, developer mode off (so
+there is no log; watch the screen and the dongle). A dark screen looks the same
+awake and asleep: a tap wakes it only while awake.
+
+42. Unplug USB, 5V off, leave it alone for screen-off time plus 2 minutes and a
+    bit: a tap does nothing. The dongle shows the link lost.
+43. Measure the battery current asleep (board version noted), and before sleeping
+    with the screen dark. 5V stays at 0 V throughout, also while waking.
+44. GPIO16 wakes: screen on, 5V off, the reset reason says deep sleep. Sleep
+    again, then GPIO12: 5V comes on. Hold GPIO12 for a few seconds through the
+    wake: 5V stays on. A short press wakes it too. BOOT does nothing.
+45. Asleep, try a sign-in: an error at once. Wake with GPIO12 and try again; note
+    whether the browser picks the key up by itself or needs a retry. Note the
+    time from the press to `LINK UP` and to the YubiKey answering.
+46. Asleep, the screen and backlight stay dark (V1.0 and V1.1 differ) and touch
+    stays in reset (GPIO13 low). After waking both work.
+47. Asleep, plug in USB: it charges; press GPIO12: `REFUSED`, VBUS at the
+    computer's voltage. Awake with USB in: it never sleeps.
+48. Sleep and wake ten times, some with the dongle off: no hang while the link
+    shuts down (no restart by the watchdog, and it does not take 60 s), and the
+    link and touch come back each time. Press GPIO16 just as it goes to sleep.
+49. Brightness automatic after waking: the light sensor works again.
 
 ## Screens without a board
 
