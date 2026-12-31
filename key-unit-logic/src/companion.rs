@@ -66,17 +66,22 @@ pub(crate) enum Rule {
     Answer(Status),
 }
 
-pub(crate) fn rule(request: Request, settings: Settings, wifi_set: bool) -> Rule {
+/// `settings` are in use, `saved` stored: they differ while a write is pending
+/// or after one failed.
+pub(crate) fn rule(request: Request, settings: Settings, saved: Settings, wifi_set: bool) -> Rule {
     let choice =
         |settings: Option<Settings>| settings.map_or(Rule::Answer(Status::BadRequest), Rule::Use);
     match request {
         Request::GetInfo => Rule::Info,
         Request::SetBrightness(percent) => choice(settings.with_brightness(percent)),
         Request::SetScreenOff(seconds) => choice(settings.with_screen_off(seconds)),
-        // What is so already needs no question.
-        Request::ApprovalOn if settings.approval() => Rule::Answer(Status::Ok),
+        // What is so already, and stays so, needs no question. One that could
+        // not be stored is asked again, to write it.
+        Request::ApprovalOn if settings.approval() && saved.approval() => Rule::Answer(Status::Ok),
         Request::ApprovalOn => Rule::Ask(Change::ApprovalOn),
-        Request::RangeLockOn if settings.range_lock() => Rule::Answer(Status::Ok),
+        Request::RangeLockOn if settings.range_lock() && saved.range_lock() => {
+            Rule::Answer(Status::Ok)
+        }
         Request::RangeLockOn => Rule::Ask(Change::RangeLockOn),
         // Always asked, also for what is stored: anything else would tell the
         // computer whether it guessed the password.
@@ -343,45 +348,54 @@ mod tests {
         let off = Settings::default().toggle_approval();
         let network = Wifi::new(b"home", b"").unwrap();
         let no = Rule::Answer(Status::NotAllowed);
-        assert_eq!(rule(Request::GetInfo, on, false), Rule::Info);
+        assert_eq!(rule(Request::GetInfo, on, on, false), Rule::Info);
         assert!(matches!(
-            rule(Request::SetBrightness(10), on, false),
+            rule(Request::SetBrightness(10), on, on, false),
             Rule::Use(_)
         ));
         assert!(matches!(
-            rule(Request::SetScreenOff(300), on, false),
+            rule(Request::SetScreenOff(300), on, on, false),
             Rule::Use(_)
         ));
         // Only the menu's choices.
         let bad = Rule::Answer(Status::BadRequest);
-        assert_eq!(rule(Request::SetBrightness(11), on, false), bad);
-        assert_eq!(rule(Request::SetScreenOff(0), on, false), bad);
-        assert_eq!(rule(Request::SetScreenOff(3600), on, false), bad);
+        assert_eq!(rule(Request::SetBrightness(11), on, on, false), bad);
+        assert_eq!(rule(Request::SetScreenOff(0), on, on, false), bad);
+        assert_eq!(rule(Request::SetScreenOff(3600), on, on, false), bad);
         assert_eq!(
-            rule(Request::ApprovalOn, off, false),
+            rule(Request::ApprovalOn, off, off, false),
             Rule::Ask(Change::ApprovalOn)
         );
         assert_eq!(
-            rule(Request::RangeLockOn, off, false),
+            rule(Request::RangeLockOn, off, off, false),
             Rule::Ask(Change::RangeLockOn)
         );
         assert_eq!(
-            rule(Request::SetWifi(network), on, true),
+            rule(Request::SetWifi(network), on, on, true),
             Rule::Ask(Change::SetWifi(network))
         );
         assert_eq!(
-            rule(Request::ClearWifi, on, true),
+            rule(Request::ClearWifi, on, on, true),
             Rule::Ask(Change::ClearWifi)
         );
         // Off is for the menu alone, whatever is set now.
         for settings in [on, off] {
-            assert_eq!(rule(Request::ApprovalOff, settings, true), no);
-            assert_eq!(rule(Request::RangeLockOff, settings, true), no);
+            assert_eq!(rule(Request::ApprovalOff, settings, settings, true), no);
+            assert_eq!(rule(Request::RangeLockOff, settings, settings, true), no);
         }
         let done = Rule::Answer(Status::Ok);
-        assert_eq!(rule(Request::ApprovalOn, on, false), done);
-        assert_eq!(rule(Request::RangeLockOn, on, false), done);
-        assert_eq!(rule(Request::ClearWifi, on, false), done);
+        assert_eq!(rule(Request::ApprovalOn, on, on, false), done);
+        assert_eq!(rule(Request::RangeLockOn, on, on, false), done);
+        assert_eq!(rule(Request::ClearWifi, on, on, false), done);
+        // On, but not stored as that: asked, so that it is written.
+        assert_eq!(
+            rule(Request::ApprovalOn, on, off, false),
+            Rule::Ask(Change::ApprovalOn)
+        );
+        assert_eq!(
+            rule(Request::RangeLockOn, on, off, false),
+            Rule::Ask(Change::RangeLockOn)
+        );
     }
 
     #[test]

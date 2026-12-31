@@ -87,6 +87,9 @@ END
 | `companion approval off`, `companion range-lock off` | refused: only the menu switches them off |
 | `expect companion ok\|asking\|denied\|timeout\|interrupted\|busy\|not-allowed\|bad-request\|unsupported\|store-failed\|no-key-unit\|nothing` | the oldest answer the page got, which is then dropped |
 | `expect info WORDS` | the last `info` answer taken, such as `approval=on brightness=auto` |
+| `past-dongle REQUEST`, `expect key-unit STATUS` | a request past the dongle's one-at-a-time rule; the key unit's latest answer |
+| `set link-lags on\|off` | the link stays up for a while after the key unit pauses it for pairing |
+| `touch-lost` | the finger is gone without being lifted |
 | `expect question approval\|range-lock\|wifi NAME\|wifi-clear\|none` | the question on screen |
 | `expect wifi NAME [PASSWORD]\|none` | the stored network; without a password, an open one |
 | `expect stored N` | times the menu settings have been written |

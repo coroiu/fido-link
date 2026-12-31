@@ -370,6 +370,8 @@ pub struct App {
     stored_at: Option<Duration>,
     /// The computer changed a setting that is not written yet.
     save_due: bool,
+    /// The last write of the settings failed.
+    store_failed: bool,
     /// Chosen in the menu, not yet acted on.
     command: Option<Command>,
     /// The YubiKey job in progress.
@@ -488,6 +490,7 @@ impl App {
             saved: boot.settings,
             stored_at: None,
             save_due: false,
+            store_failed: false,
             command: None,
             run: None,
             prompt: None,
@@ -984,7 +987,7 @@ impl App {
         self.serve_companion(board, screen, link_drops, link, warning, now);
         if self.companion.question.is_some() {
             // A sign-in that follows it arms as one that follows another does,
-            // and a held confirmation in the menu underneath stops counting.
+            // and the menu underneath forgets a finger it will not see lifted.
             self.asked_at = Some(now);
             self.menu.cancel_contact();
         }
@@ -1207,7 +1210,9 @@ impl App {
         P::Error: Debug,
     {
         self.stored_at = Some(board.now());
-        match board.store_settings(self.settings) {
+        let stored = board.store_settings(self.settings);
+        self.store_failed = stored.is_err();
+        match stored {
             Ok(()) => {
                 self.saved = self.settings;
                 true
@@ -1223,8 +1228,8 @@ impl App {
 
     /// Writes what the computer changed, if it differs from what is stored: at
     /// most every [`STORE_PERIOD`] to spare the flash, or at once before the
-    /// board sleeps or restarts. False if it was tried and failed.
-    fn flush_settings<B, P>(&mut self, board: &mut B, screen: &mut Screen<P>, at_once: bool) -> bool
+    /// board sleeps or restarts. A failed write is tried again.
+    fn flush_settings<B, P>(&mut self, board: &mut B, screen: &mut Screen<P>, at_once: bool)
     where
         B: Platform,
         P: DrawTarget<Color = Rgb565>,
@@ -1235,11 +1240,10 @@ impl App {
             || self
                 .stored_at
                 .is_none_or(|at| now.saturating_sub(at) >= STORE_PERIOD);
-        if !(self.save_due && due) {
-            return true;
+        if self.save_due && due {
+            let stored = self.settings == self.saved || self.save_settings(board, screen);
+            self.save_due = !stored;
         }
-        self.save_due = false;
-        self.settings == self.saved || self.save_settings(board, screen)
     }
 
     /// Answers the computer's requests for the key unit, and ends the question
@@ -1276,6 +1280,8 @@ impl App {
         let busy = board.asking().is_some()
             || self.run.is_some()
             || self.pairing.is_some()
+            // A held confirmation must not be interrupted.
+            || self.menu.hold_to_confirm()
             || self.trial.is_pending()
             || self.reboot.is_some()
             || warning;
@@ -1322,7 +1328,7 @@ impl App {
                 }
                 Ok((id, request)) => {
                     let operation = request.operation();
-                    let status = match rule(request, self.settings, board.wifi_set()) {
+                    let status = match rule(request, self.settings, self.saved, board.wifi_set()) {
                         Rule::Info => {
                             let info = self.companion_info(board);
                             board.companion_send(Answer::info(id, info).encode().reports());
@@ -1380,15 +1386,17 @@ impl App {
         P: DrawTarget<Color = Rgb565>,
         P::Error: Debug,
     {
-        if settings == self.settings {
+        if settings == self.settings && settings == self.saved {
             return Status::Ok;
         }
         self.settings = settings;
         self.save_due = true;
-        if self.flush_settings(board, screen, false) {
-            Status::Ok
-        } else {
+        self.flush_settings(board, screen, false);
+        // Pending is `Ok`, unless the store has just failed.
+        if self.store_failed && self.settings != self.saved {
             Status::StoreFailed
+        } else {
+            Status::Ok
         }
     }
 

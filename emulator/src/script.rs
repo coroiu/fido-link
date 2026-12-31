@@ -95,7 +95,28 @@ impl Script {
             }
             ["computer", "reset"] => self.computer_cbor(&[0x07])?,
             ["computer", "cancel"] => self.computer_message(Command::CANCEL, &[])?,
-            ["companion", request @ ..] => self.companion(request)?,
+            ["companion", request @ ..] => {
+                let reports = self.request(request)?;
+                lock(&self.sim.world).from_page.extend(reports);
+                self.sim.advance(Duration::from_millis(PRESS_MS));
+            }
+            ["past-dongle", request @ ..] => {
+                let reports = self.request(request)?;
+                lock(&self.sim.world).past_dongle.extend(reports);
+                self.sim.advance(Duration::from_millis(PRESS_MS));
+            }
+            ["expect", "key-unit", value] => {
+                let answer = lock(&self.sim.world).key_unit_sent.pop_back();
+                let got = answer.map_or("nothing", |a| status_name(a.status));
+                if got != *value {
+                    return Err(format!("the key unit last sent {got}").into());
+                }
+            }
+            ["touch-lost"] => {
+                self.finger.take().ok_or("the finger is not down")?;
+                lock(&self.sim.world).touch_lost = true;
+                self.sim.advance(TOUCH_STEP);
+            }
             ["expect", "companion", value] => {
                 let answer = lock(&self.sim.world).to_page.pop_front();
                 if let Some(info) = answer.and_then(|a| a.info) {
@@ -401,8 +422,8 @@ impl Script {
         self.computer_message(Command::CBOR, data)
     }
 
-    /// A request from the page, through the dongle.
-    fn companion(&mut self, words: &[&str]) -> Result<(), Box<dyn Error>> {
+    /// The reports of a request from the page.
+    fn request(&mut self, words: &[&str]) -> Result<Vec<Report>, Box<dyn Error>> {
         let request = match words {
             ["info"] => Request::GetInfo,
             ["brightness", percent] => Request::SetBrightness(percent.parse()?),
@@ -418,11 +439,7 @@ impl Script {
         };
         self.id += 1;
         let reports = request.encode(self.id).reports();
-        lock(&self.sim.world)
-            .from_page
-            .extend(reports.into_iter().flatten());
-        self.sim.advance(Duration::from_millis(PRESS_MS));
-        Ok(())
+        Ok(reports.into_iter().flatten().collect())
     }
 
     fn down(&mut self, at: Point) -> Result<(), Box<dyn Error>> {
@@ -502,6 +519,7 @@ impl Script {
                 "boost-fault" => world.boost_fault = switch(value)?,
                 "i2c-dead" => world.i2c_dead = switch(value)?,
                 "adc-fault" => world.adc_fault = switch(value)?,
+                "link-lags" => world.link_lags = switch(value)?,
                 "stuck-on" => world.stuck_on = switch(value)?,
                 "watchdog-dead" => world.watchdog_dead = switch(value)?,
                 "park-hang" => world.park_hang = switch(value)?,
@@ -1779,7 +1797,8 @@ mod tests {
              expect companion ok; expect info wifi=on; \
              companion wifi clear; expect companion asking; expect question wifi-clear",
         );
-        // It follows another, so a finger landing this soon does not count.
+        // It follows another, so it arms after 1 s and not 0.3 s.
+        run(&mut script, "wait 400");
         run(&mut script, HOLD);
         run(
             &mut script,
@@ -1961,13 +1980,144 @@ mod tests {
     }
 
     #[test]
-    fn a_question_stops_a_confirmation_held_in_the_menu_underneath() {
+    fn nothing_is_asked_over_a_confirmation_that_is_held() {
         let mut script = paired();
         run(&mut script, TO_FORGET);
         run(
             &mut script,
-            "down 111 333; wait 1500; companion wifi home; expect companion asking; \
-             wait 3000; up; expect paired on; expect boots 1",
+            "down 111 333; wait 1500; companion wifi home; expect companion busy; \
+             expect question none; wait 2000; up; wait 1500; expect boots 2",
+        );
+        // The same for the YubiKey's reset.
+        let mut script = yubikey();
+        run(&mut script, RESET_ROW);
+        run(
+            &mut script,
+            "expect menu RESET; companion wifi home; expect companion busy",
+        );
+    }
+
+    #[test]
+    fn the_key_unit_takes_one_request_while_it_asks() {
+        companion(
+            "companion wifi home; expect key-unit asking; past-dongle wifi evil; \
+             expect key-unit busy; past-dongle brightness 10; expect key-unit busy; \
+             past-dongle info; expect key-unit busy; expect question wifi home; \
+             expect backlight 70",
+        );
+    }
+
+    #[test]
+    fn a_question_that_follows_another_arms_later() {
+        let mut script = companion("companion wifi home; expect companion asking; wait 500");
+        run(&mut script, HOLD);
+        run(
+            &mut script,
+            "expect companion ok; companion range-lock on; expect companion asking; wait 400",
+        );
+        run(&mut script, HOLD);
+        run(
+            &mut script,
+            "expect question range-lock; expect companion nothing",
+        );
+        run(&mut script, HOLD);
+        run(&mut script, "expect companion ok");
+    }
+
+    #[test]
+    fn a_sign_in_that_follows_a_question_arms_later() {
+        // The tap lands 0.4 s after the sign-in appears: late enough for a
+        // first question, not for one that follows.
+        companion(
+            "press power; wait 500; companion range-lock on; expect companion asking; \
+             computer signin webauthn.io; expect companion interrupted; tap 111 320; \
+             expect prompt signin webauthn.io; expect relayed 0; wait 500; tap 111 320; \
+             expect relayed 1",
+        );
+    }
+
+    #[test]
+    fn a_hold_whose_finger_is_lost_does_not_count() {
+        companion(
+            "companion wifi home; wait 500; down 111 333; wait 1000; touch-lost; wait 3000; \
+             expect question wifi home; expect wifi none",
+        );
+    }
+
+    #[test]
+    fn a_setting_not_yet_written_is_written_before_sleep() {
+        companion(
+            "wait 148000; companion brightness 10; companion brightness 30; expect stored 1; \
+             wait 3000; expect sleep asleep; expect stored 2",
+        );
+    }
+
+    #[test]
+    fn a_question_keeps_the_board_up() {
+        companion(
+            "wait 145000; companion wifi home; expect companion asking; wait 10000; \
+             expect sleep awake; expect question wifi home",
+        );
+    }
+
+    #[test]
+    fn a_pairing_refuses_and_interrupts_while_the_link_is_still_up() {
+        companion(
+            "set link-lags on; set dongle on; press power; wait 500; expect pairing confirm; \
+             companion wifi home; expect companion busy",
+        );
+        companion(
+            "set link-lags on; set yubikey off; press power; wait 500; companion wifi home; \
+             expect companion asking; set dongle on; wait 500; expect pairing confirm; \
+             expect companion interrupted",
+        );
+    }
+
+    #[test]
+    fn a_change_that_could_not_be_stored_is_asked_again() {
+        for change in ["approval", "range-lock"] {
+            let mut script = script();
+            lock(&script.sim.world).settings.2 = Some(0);
+            let ask = format!("companion {change} on; expect companion asking; wait 1500");
+            run(&mut script, "reset; set store-fault on");
+            run(&mut script, &ask);
+            run(&mut script, HOLD);
+            run(
+                &mut script,
+                "expect companion store-failed; set store-fault off",
+            );
+            run(&mut script, &ask);
+            run(&mut script, HOLD);
+            run(
+                &mut script,
+                &format!(
+                    "expect companion ok; reset; companion info; expect companion ok; \
+                     expect info {change}=on"
+                ),
+            );
+        }
+    }
+
+    #[test]
+    fn a_free_setting_that_could_not_be_stored_is_not_called_stored() {
+        let mut script = companion(
+            "set store-fault on; companion brightness 10; expect companion store-failed; \
+             companion brightness 10; expect companion store-failed; wait 6000; \
+             companion brightness 10; expect companion store-failed",
+        );
+        run(
+            &mut script,
+            "set store-fault off; wait 6000; expect stored 1; companion brightness 10; \
+             expect companion ok; expect stored 1; reset; expect backlight 10",
+        );
+    }
+
+    #[test]
+    fn a_failed_deferred_write_is_tried_again() {
+        companion(
+            "companion brightness 10; companion brightness 30; expect stored 1; \
+             set store-fault on; wait 6000; expect diag LAST ERROR SETTINGS NOT SAVED; \
+             set store-fault off; wait 6000; expect stored 2; reset; expect backlight 30",
         );
     }
 

@@ -268,6 +268,14 @@ impl Menu {
         })
     }
 
+    /// Whether the showing screen has a button that acts when held.
+    pub fn hold_to_confirm(&self) -> bool {
+        matches!(
+            self.pages.top(),
+            Some(Page::Key(KeyPage::Delete(_) | KeyPage::Reset) | Page::ConfirmForget)
+        )
+    }
+
     /// The OATH accounts read from the YubiKey, one line each, for tests.
     pub fn code_lines(&self) -> Vec<String> {
         self.key.code_lines(self.now)
@@ -448,11 +456,7 @@ impl Menu {
             self.quiet_until = None;
         }
         let on_button = self.gestures.pressed().is_some_and(|at| HOLD.hit(at));
-        let holdable = matches!(
-            self.pages.top(),
-            Some(Page::Key(KeyPage::Delete(_) | KeyPage::Reset) | Page::ConfirmForget)
-        );
-        if !(on_button && holdable) {
+        if !(on_button && self.hold_to_confirm()) {
             self.held_since = None;
             self.progress = 0;
             return None;

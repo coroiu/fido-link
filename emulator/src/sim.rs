@@ -237,6 +237,14 @@ pub struct World {
     /// Requests the page has made of the dongle's vendor interface, not yet
     /// taken by the dongle.
     pub from_page: VecDeque<Report>,
+    /// Requests that reach the key unit past the dongle's one-at-a-time rule,
+    /// and everything the key unit has answered.
+    pub past_dongle: VecDeque<Report>,
+    pub key_unit_sent: VecDeque<Answer>,
+    /// The link takes its time to go down when the key unit pauses it.
+    pub link_lags: bool,
+    /// The touch controller lost the finger.
+    pub touch_lost: bool,
     /// What the dongle has answered the page.
     pub to_page: VecDeque<Answer>,
     /// The `WiFi` network the key unit has stored.
@@ -311,6 +319,10 @@ impl Default for World {
             drop_link: false,
             from_page: VecDeque::new(),
             to_page: VecDeque::new(),
+            past_dongle: VecDeque::new(),
+            key_unit_sent: VecDeque::new(),
+            link_lags: false,
+            touch_lost: false,
             network: None,
             settings_stored: 0,
             to_computer: VecDeque::new(),
@@ -663,6 +675,7 @@ struct Board {
     companion: DongleCompanion,
     to_key: VecDeque<Report>,
     page: Inbox,
+    key_unit: Inbox,
     /// The relay the firmware runs next to the control loop, as in a build with
     /// the BLE link.
     relay: KeyRelay,
@@ -774,12 +787,17 @@ impl Platform for Board {
     }
 
     fn companion_poll(&mut self) -> Option<Report> {
-        self.to_key.pop_front()
+        let past = lock(&self.world).past_dongle.pop_front();
+        past.or_else(|| self.to_key.pop_front())
     }
 
     fn companion_send(&mut self, reports: CompanionReports) {
         let now = millis(self.now());
         for report in reports.iter().flatten() {
+            let sent = self.key_unit.push(report);
+            if let Some(answer) = sent.and_then(|m| decode_answer(m.as_bytes())) {
+                lock(&self.world).key_unit_sent.push_back(answer);
+            }
             if let Some(answer) = self.companion.from_key(report, now) {
                 self.page_gets(answer);
             }
@@ -1050,7 +1068,8 @@ impl Platform for Board {
 impl Board {
     fn link_down(&self) -> bool {
         let world = lock(&self.world);
-        world.forgotten || world.link_paused || world.parking || self.radio != Radio::Up
+        let paused = world.link_paused && !world.link_lags;
+        world.forgotten || paused || world.parking || self.radio != Radio::Up
     }
 
     /// The USB host's tasks, which run while the control loop sleeps.
@@ -1319,6 +1338,7 @@ impl Sim {
             companion: DongleCompanion::new(),
             to_key: VecDeque::new(),
             page: Inbox::new(),
+            key_unit: Inbox::new(),
             channels: 0,
             requests: Reassembler::new(),
             booted,
@@ -1359,6 +1379,9 @@ impl Sim {
                 Some(touch) => self.app.touch(touch),
                 None => break,
             }
+        }
+        if std::mem::take(&mut lock(&self.world).touch_lost) {
+            self.app.touch_lost();
         }
         let wanted = self.wants_touch();
         lock(&self.world).touch_live = wanted;
