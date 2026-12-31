@@ -11,7 +11,7 @@ use key_unit_logic::input::{Button, Touch};
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Scale, Window, WindowOptions};
 
 use crate::png_file;
-use crate::sim::{blank_pixels, lock, Clock, Image, Sim, Wifi, World, HEIGHT, WIDTH};
+use crate::sim::{blank_pixels, lit, lock, Clock, Image, Sim, Wifi, World, HEIGHT, WIDTH};
 
 pub const KEYS: &str = "\
 mouse     touch
@@ -109,7 +109,8 @@ pub fn run(double: bool) -> Result<(), Box<dyn Error>> {
         if keys.contains(&Key::P) {
             shots += 1;
             let path = PathBuf::from(format!("target/screenshot-{shots}.png"));
-            png_file::write(&path, &pixels)?;
+            let percent = lock(&world).backlight;
+            png_file::write(&path, &pixels, percent)?;
             println!("wrote {}", path.display());
         }
 
@@ -119,7 +120,8 @@ pub fn run(double: bool) -> Result<(), Box<dyn Error>> {
             title = now;
         }
         // Copied, so that the firmware is not held up while the window draws.
-        let frame = lock(&pixels).clone();
+        let percent = lock(&world).backlight;
+        let frame: Vec<u32> = lock(&pixels).iter().map(|&p| lit(p, percent)).collect();
         window.update_with_buffer(&frame, WIDTH, HEIGHT)?;
     }
     Ok(())

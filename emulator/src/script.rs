@@ -61,7 +61,8 @@ impl Script {
                 self.sim.advance(Duration::ZERO);
             }
             ["shot", path] => {
-                png_file::write(Path::new(path), &self.sim.pixels)?;
+                let percent = lock(&self.sim.world).backlight;
+                png_file::write(Path::new(path), &self.sim.pixels, percent)?;
                 println!("wrote {path}");
             }
             ["update"] => {
@@ -91,6 +92,12 @@ impl Script {
                 let on = lock(&self.sim.world).five_volts();
                 if on != switch(value)? {
                     return Err(format!("5V is {}", if on { "on" } else { "off" }).into());
+                }
+            }
+            ["expect", "backlight", value] => {
+                let percent = lock(&self.sim.world).backlight;
+                if percent != value.parse()? {
+                    return Err(format!("backlight is {percent}").into());
                 }
             }
             ["expect", "menu", ..] => {
@@ -173,6 +180,7 @@ impl Script {
                 "stuck-on" => world.stuck_on = switch(value)?,
                 "net-stuck" => world.net_stuck = switch(value)?,
                 "battery" => world.battery_mv = value.parse()?,
+                "store-fault" => world.store_fault = switch(value)?,
                 "wifi" => {
                     world.wifi = match value {
                         "off" => Wifi::Off,
@@ -356,15 +364,14 @@ mod tests {
         assert!(script.sim.showing_art());
     }
 
-    const OPEN_LIST: &str = "tap 111 240; expect menu MENU; tap 111 81; expect menu LIST DEMO";
+    const OPEN_MENU: &str = "tap 111 240; expect menu DEVICE";
 
     #[test]
     fn taps_navigate_the_menu() {
-        run(&mut script(), OPEN_LIST);
         run(
             &mut script(),
-            "tap 111 240; tap 111 81; tap 111 450; expect menu MENU; \
-             tap 111 450; expect menu closed",
+            "tap 111 240; tap 111 321; expect menu DEV MODE; tap 111 450; \
+             expect menu DEVICE; tap 111 450; expect menu closed",
         );
     }
 
@@ -372,11 +379,71 @@ mod tests {
     fn a_drag_is_not_a_tap() {
         let mut script = script();
         run(&mut script, "drag 111 300 111 100; expect menu closed");
-        run(&mut script, OPEN_LIST);
-        // Released over the back button, and a drag that started on it.
+        run(&mut script, OPEN_MENU);
+        // Released over the back button, a drag that started on it, and one
+        // from the brightness row.
         run(
             &mut script,
-            "drag 111 300 111 450; drag 111 450 111 300; expect menu LIST DEMO",
+            "drag 111 300 111 450; drag 111 450 111 300; drag 111 141 111 101; \
+             expect menu DEVICE; expect backlight 70",
+        );
+    }
+
+    #[test]
+    fn brightness_is_applied_and_survives_a_reset() {
+        run(
+            &mut script(),
+            "expect backlight 70; tap 111 240; tap 111 141; expect backlight 100; \
+             tap 111 141; expect backlight 10; reset; expect backlight 10",
+        );
+    }
+
+    #[test]
+    fn a_failed_store_is_reported_and_not_kept() {
+        run(
+            &mut script(),
+            "set store-fault on; tap 111 240; tap 111 141; expect backlight 100; \
+             expect text Settings not saved; reset; expect backlight 70",
+        );
+    }
+
+    #[test]
+    fn the_screen_goes_dark_and_a_touch_only_wakes_it() {
+        run(
+            &mut script(),
+            "tap 111 240; wait 29000; expect backlight 70; wait 2000; expect backlight 0; \
+             tap 111 141; expect backlight 70; tap 111 450; expect menu closed; \
+             wait 31000; tap 111 240; expect menu closed; tap 111 240; expect menu DEVICE",
+        );
+    }
+
+    #[test]
+    fn the_chosen_idle_time_counts() {
+        run(
+            &mut script(),
+            "tap 111 240; tap 111 81; wait 59000; expect backlight 70; wait 2000; \
+             expect backlight 0; press demo; expect backlight 70",
+        );
+    }
+
+    #[test]
+    fn the_screen_stays_on_while_5v_is_on_or_unconfirmed() {
+        run(
+            &mut script(),
+            "press power; wait 100000; expect 5v on; expect backlight 70; \
+             press demo; expect 5v off; wait 29000; expect backlight 70; wait 2000; \
+             expect backlight 0; press power; set stuck-on on; press demo; wait 100000; \
+             expect text MAY BE ON; expect backlight 70",
+        );
+    }
+
+    #[test]
+    fn dev_mode_is_toggled_from_the_menu_after_a_confirmation() {
+        run(
+            &mut script(),
+            "tap 111 240; tap 111 321; expect menu DEV MODE; expect dev off; \
+             tap 111 387; wait 1500; expect dev on; expect boots 2; \
+             tap 111 240; tap 111 321; tap 111 387; wait 1500; expect dev off; expect boots 3",
         );
     }
 
@@ -386,7 +453,7 @@ mod tests {
             &mut script(),
             "tap 111 240; press power; expect 5v on; expect menu closed; \
              tap 111 240; expect menu closed; press demo; expect 5v off; expect menu closed; \
-             tap 111 240; expect menu MENU",
+             tap 111 240; expect menu DEVICE",
         );
     }
 
@@ -418,7 +485,7 @@ mod tests {
         // Gone with the message.
         run(
             &mut refused,
-            "press power; expect 5v on; press demo; tap 111 240; expect menu MENU",
+            "press power; expect 5v on; press demo; tap 111 240; expect menu DEVICE",
         );
 
         run(
@@ -433,7 +500,7 @@ mod tests {
         let mut script = script();
         run(&mut script, "tap 111 240; press demo; expect menu closed");
         assert!(script.sim.showing_art());
-        run(&mut script, "tap 111 240; expect menu MENU");
+        run(&mut script, "tap 111 240; expect menu DEVICE");
     }
 
     #[test]

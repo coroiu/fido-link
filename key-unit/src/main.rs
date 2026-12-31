@@ -4,8 +4,8 @@
 
 mod dev_net;
 mod display;
+mod i2c_bus;
 mod ota;
-mod pmu_bus;
 mod usb_host;
 mod usb_link;
 mod wifi_log;
@@ -16,22 +16,26 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 use esp_idf_svc::hal::delay::FreeRtos;
-use esp_idf_svc::hal::gpio::{AnyIOPin, Input, PinDriver, Pull};
+use esp_idf_svc::hal::gpio::{AnyIOPin, Input, Output, PinDriver, Pull};
 use esp_idf_svc::hal::i2c::{I2cConfig, I2cDriver};
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::hal::task::watchdog::{TWDTConfig, TWDTDriver};
 use esp_idf_svc::hal::units::Hertz;
 use esp_idf_svc::nvs::{EspDefaultNvs, EspDefaultNvsPartition};
 use key_unit_logic::app::{self, App, Net, Platform};
+use key_unit_logic::cst226se::{self, Cst226se};
 use key_unit_logic::devmode;
 use key_unit_logic::fido::Report;
 use key_unit_logic::screen::Line;
+use key_unit_logic::settings::Settings;
 use key_unit_logic::sy6970::Sy6970;
 use log::{error, info, warn};
 
-use crate::pmu_bus::PmuBus;
+use crate::display::Backlight;
+use crate::i2c_bus::Bus;
 
-type Pmu = Sy6970<PmuBus<'static>, FreeRtos>;
+type Pmu = Sy6970<Bus, FreeRtos>;
+type TouchPanel = Cst226se<Bus, PinDriver<'static, Output>>;
 
 /// Switches 5V off when `run` gives up, before `main` waits to restart.
 struct OffOnDrop(Pmu);
@@ -48,6 +52,11 @@ impl Drop for OffOnDrop {
 const WATCHDOG_TIMEOUT: Duration = Duration::from_secs(10);
 const SETTINGS: &str = "devmode";
 const SETTING: &str = "on";
+const BRIGHTNESS: &str = "bright";
+const SCREEN_OFF: &str = "screen_off";
+const PMU_TIMEOUT: Duration = Duration::from_millis(100);
+/// Short, so that a stuck touch controller does not hold up the loop.
+const TOUCH_TIMEOUT: Duration = Duration::from_millis(30);
 /// A hung image on trial is reset after the control loop's own deadline.
 const TRIAL_BACKSTOP: Duration = Duration::from_secs(60);
 
@@ -114,7 +123,13 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
         pins.gpio6,
         &I2cConfig::new().baudrate(Hertz(100_000)),
     )?;
-    let mut guard = OffOnDrop(Sy6970::new(PmuBus(i2c), FreeRtos));
+    let bus = Bus::new(i2c, PMU_TIMEOUT);
+    // In reset, off the bus, before the PMU is touched.
+    let mut touch: TouchPanel = Cst226se::new(
+        bus.with_timeout(TOUCH_TIMEOUT),
+        PinDriver::output(AnyIOPin::from(pins.gpio13))?,
+    );
+    let mut guard = OffOnDrop(Sy6970::new(bus, FreeRtos));
     let pmu = &mut guard.0;
     let pmu_init = pmu.init();
 
@@ -127,7 +142,7 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
     let mut twdt = TWDTDriver::new(peripherals.twdt, &config)?;
     let mut watchdog = twdt.watch_current_task()?;
 
-    let (mut screen, _backlight) = display::new(
+    let (mut screen, backlight) = display::new(
         peripherals.spi2,
         pins.gpio18.into(),
         pins.gpio17.into(),
@@ -169,9 +184,25 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
         },
         None => wifi_log::discard(),
     }
+    let stored = settings.as_ref();
+    let menu_settings = Settings::from_stored(
+        stored.and_then(|s| {
+            s.get_u8(BRIGHTNESS)
+                .map_err(|e| warn!("settings: {e}"))
+                .ok()
+                .flatten()
+        }),
+        stored.and_then(|s| {
+            s.get_u16(SCREEN_OFF)
+                .map_err(|e| warn!("settings: {e}"))
+                .ok()
+                .flatten()
+        }),
+    );
     let boot = app::Boot {
         dev_mode: on,
         trial: running.trial,
+        settings: menu_settings,
     };
 
     // 5V on GPIO12, demo on GPIO16 (both switch 5V off), developer mode on BOOT,
@@ -189,13 +220,22 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
         usb_tx,
         usb_rx,
         settings,
+        backlight,
         net,
     };
     let mut app = App::new(pmu, &mut screen, boot);
 
     loop {
         watchdog.feed()?;
-        let wait = app.step(&mut hardware, pmu, &mut screen);
+        let now = uptime();
+        touch.set_enabled(app.wants_touch(pmu), now);
+        if let Some(event) = touch.poll(now) {
+            app.touch(event);
+        }
+        let mut wait = app.step(&mut hardware, pmu, &mut screen);
+        if touch.is_enabled() {
+            wait = wait.min(cst226se::POLL);
+        }
         std::thread::sleep(wait);
     }
 }
@@ -206,6 +246,7 @@ struct Board {
     usb_tx: mpsc::SyncSender<usb_host::Event>,
     usb_rx: Receiver<usb_host::Event>,
     settings: Option<EspDefaultNvs>,
+    backlight: Backlight,
     /// The network thread is running.
     net: bool,
 }
@@ -254,6 +295,20 @@ impl Platform for Board {
         settings
             .set_u8(SETTING, devmode::stored(on))
             .map_err(|e| e.to_string())
+    }
+
+    fn store_settings(&mut self, settings: Settings) -> Result<(), String> {
+        let store = self.settings.as_ref().ok_or("no settings storage")?;
+        store
+            .set_u8(BRIGHTNESS, settings.brightness())
+            .and_then(|()| store.set_u16(SCREEN_OFF, settings.screen_off_seconds()))
+            .map_err(|e| e.to_string())
+    }
+
+    fn set_backlight(&mut self, percent: u8) {
+        if let Err(e) = self.backlight.set(percent) {
+            warn!("backlight: {e}");
+        }
     }
 
     fn keep_image(&mut self) -> Result<(), String> {

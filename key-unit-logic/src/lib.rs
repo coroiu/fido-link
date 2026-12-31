@@ -4,6 +4,7 @@
 extern crate alloc;
 
 pub mod app;
+pub mod cst226se;
 pub mod demo;
 pub mod devmode;
 pub mod devupdate;
@@ -13,6 +14,7 @@ pub mod menu;
 pub mod scene;
 pub mod screen;
 pub mod session;
+pub mod settings;
 pub mod status;
 pub mod sy6970;
 pub mod ui;
