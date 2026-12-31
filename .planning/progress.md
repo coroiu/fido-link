@@ -31,7 +31,7 @@ As of 2026-12-31. The beads board (`bd list`) is the live status.
 
 ## Waits on the owner
 - Say when the dongle is available.
-- [PIN on key, amendment 1](decisions/2026-12-31-pin-on-key-amendment.md): proposed, not accepted. Its profiles A and B also need `ble-peer serve --no-token`, not built.
+- [PIN on key, amendment 1](decisions/2026-12-31-pin-on-key-amendment.md): proposed, not accepted. Its profiles A and B are tested with `ble-peer serve --no-token` (81j.35), not run with a browser.
 - Time source for TOTP codes (fido-link-81j.8, deferred).
 - Secure boot and flash encryption (fido-link-931.7): irreversible, needs approval, spare boards first.
 

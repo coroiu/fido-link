@@ -87,6 +87,9 @@ pub enum Verification {
 pub struct Handled {
     /// The subcommand, to log. Never anything from the request.
     pub name: &'static str,
+    /// A `makeCredential` or `getAssertion` asked for built-in verification:
+    /// `uv:true` and no `pinUvAuthParam`.
+    pub asked_uv: bool,
     /// Status byte first.
     pub response: Vec<u8>,
 }
@@ -146,6 +149,7 @@ pub struct Authenticator {
     verification: Verification,
     uv_blocked: bool,
     prf: bool,
+    no_token: bool,
     rp_ids: Vec<String>,
     credentials: Vec<Credential>,
     token: Option<Token>,
@@ -162,6 +166,7 @@ impl Authenticator {
             verification,
             uv_blocked: false,
             prf: false,
+            no_token: false,
             rp_ids: vec![TEST_RP.into()],
             credentials: Vec::new(),
             token: None,
@@ -183,6 +188,16 @@ impl Authenticator {
         self.prf = true;
     }
 
+    /// Act as the bridge in PIN mode would, verifying inside the request
+    /// (profiles A and B of the PIN on key amendment): `uv` without
+    /// `pinUvAuthToken` and without `FIDO_2_1`, and no token to be had. `uv`
+    /// is offered whatever [`Verification`] says, which then only decides
+    /// whether `clientPin` is listed: the authenticator behind has a PIN
+    /// either way.
+    pub fn withdraw_token(&mut self) {
+        self.no_token = true;
+    }
+
     /// Another test site to serve.
     pub fn allow_rp(&mut self, rp_id: &str) {
         self.rp_ids.push(rp_id.into());
@@ -197,6 +212,7 @@ impl Authenticator {
         let Some((&command, body)) = request.split_first() else {
             return Handled {
                 name: "empty request",
+                asked_uv: false,
                 response: vec![status::INVALID_LENGTH],
             };
         };
@@ -234,22 +250,33 @@ impl Authenticator {
             }
             Err(Refused(code)) => vec![code],
         };
-        Handled { name, response }
+        Handled {
+            name,
+            asked_uv: asks_uv(command, body),
+            response,
+        }
     }
 
     fn get_info(&self) -> Answer {
-        let uv = self.verification != Verification::None;
+        let uv = self.offers_uv();
         let pin = self.verification == Verification::UvAndPin;
+        let token = uv && !self.no_token;
         cbor(|e| {
             e.map(8 + u64::from(uv) + u64::from(self.prf))?;
-            e.u8(1)?.array(2)?.str("FIDO_2_0")?.str("FIDO_2_1")?;
+            // FIDO_2_1 requires `pinUvAuthToken` where there is `uv`.
+            e.u8(1)?
+                .array(1 + u64::from(!self.no_token))?
+                .str("FIDO_2_0")?;
+            if !self.no_token {
+                e.str("FIDO_2_1")?;
+            }
             if self.prf {
                 e.u8(2)?.array(1)?.str(HMAC_SECRET)?;
             }
             e.u8(3)?.bytes(&AAGUID)?;
             // Text keys in canonical order: shorter first.
             e.u8(4)?
-                .map(2 + u64::from(uv) * 3 + u64::from(pin))?
+                .map(2 + u64::from(uv) * 2 + u64::from(token) + u64::from(pin))?
                 .str("rk")?
                 .bool(true)?
                 .str("up")?
@@ -259,7 +286,9 @@ impl Authenticator {
                 if pin {
                     e.str("clientPin")?.bool(true)?;
                 }
-                e.str("pinUvAuthToken")?.bool(true)?;
+                if token {
+                    e.str("pinUvAuthToken")?.bool(true)?;
+                }
                 e.str("makeCredUvNotRqd")?.bool(true)?;
             }
             e.u8(5)?.u32(MAX_MSG_SIZE)?;
@@ -273,6 +302,15 @@ impl Authenticator {
             e.str("alg")?.i64(ES256)?.str("type")?.str("public-key")?;
             Ok(())
         })
+    }
+
+    fn offers_uv(&self) -> bool {
+        self.no_token || self.verification != Verification::None
+    }
+
+    /// Whether PINs exist here at all, listed in `getInfo` or not.
+    fn has_pin(&self) -> bool {
+        self.no_token || self.verification == Verification::UvAndPin
     }
 
     fn check_rp(&self, rp_id: &str) -> Result<(), Refused> {
@@ -293,7 +331,7 @@ impl Authenticator {
         rp_id: &str,
         permission: u8,
     ) -> Result<bool, Refused> {
-        let uv = self.verification != Verification::None;
+        let uv = self.offers_uv();
         let Some(auth) = auth else {
             return match (uv_option, uv) {
                 (false, _) => Ok(false),
@@ -304,7 +342,7 @@ impl Authenticator {
         };
         // A platform asking which key the user means (section 6.1.2).
         if auth.is_empty() {
-            return Err(Refused(if self.verification == Verification::UvAndPin {
+            return Err(Refused(if self.has_pin() {
                 status::PIN_INVALID
             } else {
                 status::PIN_NOT_SET
@@ -423,7 +461,10 @@ impl Authenticator {
             &rp_id,
             PERMISSION_MC,
         )?;
-        if rk && !verified && self.verification != Verification::None {
+        // The bridge verifies a discoverable credential unasked (amendment
+        // section 5): the authenticator behind it would refuse it otherwise.
+        let verified = verified || (self.no_token && rk && auth.is_none());
+        if rk && !verified && self.offers_uv() {
             return Err(Refused(status::PUAT_REQUIRED));
         }
         if !es256 {
@@ -648,10 +689,15 @@ impl Authenticator {
 
     fn pin_command(&mut self, request: PinRequest) -> Answer {
         // Without user verification there is nothing to get a token with.
-        if self.verification == Verification::None {
+        if !self.offers_uv() {
             return Err(Refused(status::INVALID_COMMAND));
         }
-        let pin = self.verification == Verification::UvAndPin;
+        // No token from built-in verification: the authenticator behind the
+        // bridge has none.
+        if self.no_token && matches!(request.sub_command, 6 | 7) {
+            return Err(Refused(status::INVALID_COMMAND));
+        }
+        let pin = self.has_pin();
         match request.sub_command {
             1 if pin => cbor(|e| {
                 e.map(1)?.u8(3)?.u8(RETRIES)?;
@@ -805,6 +851,32 @@ fn asks_hmac_secret(command: u8, body: &[u8]) -> bool {
         })
     });
     parsed.is_ok() && asked
+}
+
+/// Whether a `makeCredential` or `getAssertion` has `uv:true` in its options
+/// and no `pinUvAuthParam`.
+fn asks_uv(command: u8, body: &[u8]) -> bool {
+    let (options, auth) = match command {
+        0x01 => (7, 8),
+        0x02 => (5, 6),
+        _ => return false,
+    };
+    let (mut uv, mut token) = (false, false);
+    let parsed = for_each(body, |key, d| {
+        if key == options {
+            return text_map(d, |name, d| {
+                if name == "uv" {
+                    uv = d.bool()?;
+                } else {
+                    d.skip()?;
+                }
+                Ok(())
+            });
+        }
+        token |= key == auth;
+        Ok(d.skip()?)
+    });
+    parsed.is_ok() && uv && !token
 }
 
 /// Indefinite lengths are not CTAP2 canonical CBOR.

@@ -109,7 +109,9 @@ The fake has no screen and no 30 s pause after a denial: those need the key unit
 `pair` must have been run (part B). For each run: `$P check` once in a second
 terminal, then https://webauthn.io with "security key", a made-up user name and
 User Verification set to **Required**. Register, then Authenticate. Do it in
-Chrome, Safari and Firefox.
+Chrome, Safari and Firefox. Runs 5 to 7 are profiles A and B of section 7 of the
+[PIN on key amendment](decisions/2026-12-31-pin-on-key-amendment.md) (Proposed);
+runs 1 to 4 are profile C.
 
 | Run | `serve` | Record |
 |---|---|---|
@@ -117,12 +119,22 @@ Chrome, Safari and Firefox.
 | 2 | `$P serve --uv --with-pin` | the same. Type a made-up PIN if asked: it is refused |
 | 3 | `$P serve --uv --with-pin --uv-blocked` | whether the PIN box appears |
 | 4 | `$P serve --uv --prf` | see below |
+| 5 | `$P serve --no-token` (A) | built-in verification, PIN box or failure |
+| 6 | `$P serve --no-token --with-pin` (B) | the same. Type a made-up PIN if asked: it is refused |
+| 7 | `$P serve --no-token --prf`, and with `--with-pin` | as run 4 |
+
+Repeat runs 5 and 6 with User Verification **Preferred** and **Discouraged**.
+The section 7 table decides the branch from these results. If a browser rejects
+the `getInfo` of A or B outright, record it: `ble-peer` has no switch for
+repeating with `FIDO_2_1` left in.
 
 In `serve`'s output,
 `clientPIN/getPinUvAuthTokenUsingUvWithPermissions` means built-in verification
 was used; `clientPIN/getPINRetries` or a PIN box means the browser chose the PIN.
+In runs 5 to 7 there is no token: `makeCredential (uv:true)` or
+`getAssertion (uv:true)` means built-in verification.
 
-Run 4: register with a discoverable credential, then in the browser's console on
+Runs 4 and 7: register with a discoverable credential, then in the browser's console on
 webauthn.io:
 
 ```js
@@ -133,11 +145,6 @@ await navigator.credentials.get({publicKey: {challenge: new Uint8Array(32),
 
 `serve` should print `clientPIN/getKeyAgreement`, then
 `getAssertion with hmac-secret (PRF)`. The result holds no PRF output.
-
-**What this does not cover:** these runs test only profile C of section 7 of the
-[PIN on key amendment](decisions/2026-12-31-pin-on-key-amendment.md) (Proposed).
-Profiles A and B need `ble-peer serve --no-token`, which is not built. Build it
-first if the amendment's branch is to be picked from this session.
 
 ## F. FIDO beside the second interface
 

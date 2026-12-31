@@ -151,10 +151,12 @@ impl Device {
             Command::PING => message(cid, Command::PING, request.data),
             Command::CBOR => {
                 let handled = self.authenticator.handle(request.data);
-                // The name and the status only: nothing from the request.
+                // The name, the status and whether it said `uv:true`: nothing
+                // else from the request.
+                let uv = if handled.asked_uv { " (uv:true)" } else { "" };
                 match handled.response.first() {
-                    Some(0) => println!("CTAP {}: ok (test key)", handled.name),
-                    Some(code) => println!("CTAP {}: refused {code:#04x}", handled.name),
+                    Some(0) => println!("CTAP {}{uv}: ok (test key)", handled.name),
+                    Some(code) => println!("CTAP {}{uv}: refused {code:#04x}", handled.name),
                     None => {}
                 }
                 message(cid, Command::CBOR, &handled.response)

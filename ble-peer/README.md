@@ -58,7 +58,17 @@ subcommand name and its status, never what a request holds.
 | `--uv` | `uv` (built-in user verification) |
 | `--uv --with-pin` | `uv` and `clientPin`; every PIN is refused |
 | `--uv --uv-blocked` | as above, but built-in verification answers `UV_BLOCKED` |
+| `--no-token` | `uv` without `pinUvAuthToken` and `FIDO_2_1`; verifies on `uv:true` |
+| `--no-token --with-pin` | as above, and `clientPin`; every PIN is refused |
 | `--prf` | also `hmac-secret`: PRF requests are logged, **no output returned** |
+
+`--no-token` and `--no-token --with-pin` are profiles A and B of the
+[PIN on key amendment](../.planning/decisions/2026-12-31-pin-on-key-amendment.md)
+(section 7); `--uv` is C. Under A and B it plays the bridge in front of a key
+with a PIN: it also verifies a discoverable registration that does not say
+`uv:true`, and answers the `clientPIN` requests that would pass through, except
+the ones for a token from built-in verification. `serve` marks a request that
+says `uv:true` with `(uv:true)`.
 
 ## Settings page without a key unit
 
@@ -98,7 +108,8 @@ Which box browsers show (fido-link-81j.3): run `serve --uv`, then
 `serve --uv --with-pin`, with User Verification set to Required.
 `clientPIN/getPinUvAuthTokenUsingUvWithPermissions` means the browser used
 built-in verification; `clientPIN/getPINRetries` or a PIN box means it chose the
-PIN. **Type a made-up PIN**, never a real one: it is refused either way.
+PIN. Under `--no-token` there is no token to ask for: `makeCredential (uv:true)`
+or `getAssertion (uv:true)` means built-in verification. **Type a made-up PIN**, never a real one: it is refused either way.
 Repeat with `--uv --with-pin --uv-blocked` to see whether the PIN box appears.
 
 For a PRF request, run `serve --uv --prf`, register with a discoverable
@@ -111,4 +122,5 @@ await navigator.credentials.get({publicKey: {challenge: new Uint8Array(32),
 ```
 
 `serve` should print `getAssertion with hmac-secret (PRF)`, after
-`clientPIN/getKeyAgreement`. The result holds no PRF output.
+`clientPIN/getKeyAgreement`. The result holds no PRF output. The same with
+`--no-token --prf`.
