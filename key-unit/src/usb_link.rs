@@ -148,6 +148,20 @@ enum Stage {
     },
 }
 
+/// Hands on one IN report.
+#[cfg(not(feature = "plaintext-link"))]
+fn report_in(events: &SyncSender<Event>, report: Report) {
+    send(events, Event::Report(report));
+}
+
+/// Hands on one IN report: to the dongle, and to the control loop only if it
+/// has room. The loop wants it for its own `INIT`, and must not slow the relay.
+#[cfg(feature = "plaintext-link")]
+fn report_in(events: &SyncSender<Event>, report: Report) {
+    crate::ble::from_usb(&report);
+    let _ = events.try_send(Event::Report(report));
+}
+
 pub struct Link {
     client: sys::usb_host_client_handle_t,
     device: sys::usb_device_handle_t,
@@ -212,6 +226,8 @@ impl Link {
     }
 
     fn fail(&mut self, events: &SyncSender<Event>, error: Error) {
+        #[cfg(feature = "plaintext-link")]
+        crate::ble::closed();
         let empty = Stage::Failed {
             pair: None,
             transfers: Vec::new(),
@@ -255,6 +271,8 @@ impl Link {
                     // Reports queued for an earlier device.
                     while out.try_recv().is_ok() {}
                     info!("FIDO interface {} open", pair.interface);
+                    #[cfg(feature = "plaintext-link")]
+                    crate::ble::opened();
                     send(events, Event::FidoReady);
                 } else if !is_teardown(status) {
                     self.probe_next()?;
@@ -270,7 +288,7 @@ impl Link {
                     }
                     match input.buffer().and_then(|b| b.get(..len)) {
                         Some(bytes) => match Report::try_from(bytes) {
-                            Ok(report) => send(events, Event::Report(report)),
+                            Ok(report) => report_in(events, report),
                             Err(_) => warn!("short IN report: {len} bytes"),
                         },
                         None => return Err(Error::Malformed),
@@ -283,7 +301,10 @@ impl Link {
                     }
                 }
                 if let Some(buffer) = output.buffer() {
-                    if let Ok(report) = out.try_recv() {
+                    let next = out.try_recv().ok();
+                    #[cfg(feature = "plaintext-link")]
+                    let next = next.or_else(crate::ble::next_to_usb);
+                    if let Some(report) = next {
                         buffer
                             .get_mut(..REPORT_LEN)
                             .ok_or(Error::Malformed)?
@@ -300,6 +321,8 @@ impl Link {
     /// Makes the library give the transfers back, for a device that is being
     /// closed. After a removal it has usually done so already.
     pub fn cancel(&mut self) {
+        #[cfg(feature = "plaintext-link")]
+        crate::ble::closed();
         let pair = match &self.stage {
             Stage::Open { pair, .. } => Some(*pair),
             Stage::Failed { pair, .. } => *pair,

@@ -1,10 +1,26 @@
 # Dongle
 
 ESP32-S3 Mini firmware: the computer sees a FIDO HID device (usage page
-`0xF1D0`, 64-byte reports). Until reports are relayed to the key unit, it
-answers `CTAPHID_INIT` and `PING` itself and refuses other commands.
+`0xF1D0`, 64-byte reports). On its own it answers `CTAPHID_INIT` and `PING` and
+refuses other commands. With `plaintext-link` it relays raw reports to the key
+unit instead.
 
 No eFuses are written, and none may be.
+
+## BLE test link (development only)
+
+**No pairing, no encryption:** anyone in range can be the key unit or read what
+passes. Throwaway accounts only. Without the feature there is no radio code.
+
+```sh
+tools/flash.sh --features plaintext-link                        # running dev build
+tools/flash.sh --features plaintext-link /dev/cu.usbmodem1101   # serial/JTAG port
+```
+
+The dongle advertises as `fido-link dongle`. While no key unit is connected it
+answers every request with `CTAPHID_ERROR` (other), and it does the same for
+requests left unanswered when the link drops. To test it without a key unit
+board, see `../ble-peer`.
 
 ## Toolchain (once)
 
@@ -77,4 +93,5 @@ hidutil list | grep -i 1209
 
 ```sh
 cargo +stable test --lib --features dev --target aarch64-apple-darwin
+(cd ../bridge-core && cargo +stable test)
 ```

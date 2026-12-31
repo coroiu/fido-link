@@ -2,6 +2,8 @@
 //! what enumerates and send `CTAPHID_INIT` to its FIDO interface. A second button shows a demo of the screen design.
 //! Holding BOOT toggles WiFi developer mode.
 
+#[cfg(feature = "plaintext-link")]
+mod ble;
 mod dev_net;
 mod display;
 mod ota;
@@ -173,6 +175,12 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
         dev_mode: on,
         trial: running.trial,
     };
+
+    // Not fatal: the key unit's own functions work without the radio.
+    #[cfg(feature = "plaintext-link")]
+    if let Err(e) = ble::start() {
+        error!("BLE task not started: {e}");
+    }
 
     // 5V on GPIO12, demo on GPIO16 (both switch 5V off), developer mode on BOOT,
     // which only selects download mode while the chip is being reset.
