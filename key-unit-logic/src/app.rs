@@ -17,8 +17,10 @@ use embedded_hal::i2c::I2c;
 use log::{error, info, warn};
 
 use crate::approval::Ask;
+use crate::battery::LowBattery;
 use crate::demo::{self, Action, Demo, Supply};
 use crate::devmode::{self, LongPress, Trial, Verdict};
+use crate::diagnostics::Link;
 use crate::fido::{Expired, InitProbe, Outcome, Report};
 use crate::input::{Button, Touch};
 use crate::menu::{Command, Info, Menu};
@@ -41,6 +43,8 @@ const OFF_PROMPT: &str = "5V off. Press GPIO12 for 5V";
 const REFUSED: &str = "REFUSED: unplug USB, then press GPIO12";
 const FAILED: &str = "5V failed. Press GPIO12 to retry";
 const FAULT: &str = "5V FAULT. Press GPIO12 to retry";
+const ERROR_REFUSED: &str = "5V REFUSED: USB IN";
+const ERROR_5V_ON: &str = "5V ON FAILED";
 /// Power lines that a tap must not cover with the menu.
 const WARNINGS: [&str; 3] = [REFUSED, FAILED, FAULT];
 const DEV_OFF: &str = "Dev mode off. Hold BOOT 3 s";
@@ -142,6 +146,10 @@ pub trait Platform {
     fn nonce(&mut self) -> [u8; 8];
     /// Random bytes for keys, or an error while none can be made.
     fn secure_random(&mut self, out: &mut [u8]) -> Result<(), EntropyUnavailable>;
+    /// How the link to the dongle is, without blocking.
+    fn link(&mut self) -> Link;
+    /// The firmware's version, for the diagnostics screen.
+    fn version(&self) -> &'static str;
     /// Whether a pairing is stored.
     fn paired(&mut self) -> bool;
     /// Stores a new pairing, durably.
@@ -279,8 +287,16 @@ pub struct App {
     cut_off: Option<Duration>,
     /// Whether a pairing is stored; `None` until asked.
     paired: Option<bool>,
-    /// Percent, from the last health check.
-    battery: Option<u8>,
+    /// Millivolts, from the last health check.
+    battery_mv: Option<u16>,
+    low_battery: LowBattery,
+    link: Link,
+    version: &'static str,
+    /// The last thing that went wrong since boot, for the diagnostics screen.
+    /// Only fixed texts: an error's own may quote what came from outside.
+    last_error: Option<&'static str>,
+    /// 5V is confirmed off.
+    five_volts_off: bool,
     /// The screen is dark for lack of input.
     asleep: bool,
     /// The current contact woke the screen, and does nothing else.
@@ -311,6 +327,8 @@ impl App {
             screen.set(Line::Wifi, DEV_OFF);
         }
         Self {
+            last_error: (!pmu.is_ready()).then_some("PMU SETUP FAILED"),
+            five_volts_off: !pmu.maybe_on(),
             dev_mode: boot.dev_mode,
             toggle: LongPress::default(),
             trial: Trial::new(boot.trial),
@@ -331,7 +349,10 @@ impl App {
             pairing: None,
             cut_off: None,
             paired: None,
-            battery: None,
+            battery_mv: None,
+            low_battery: LowBattery::default(),
+            link: Link::default(),
+            version: "",
             asleep: false,
             waking: false,
             touched: false,
@@ -406,12 +427,19 @@ impl App {
         self.prompt.as_ref().map(Prompt::ask)
     }
 
-    fn info(&self) -> Info {
+    /// What the menu and the diagnostics screen show.
+    pub fn info(&self) -> Info {
         Info {
             settings: self.settings,
             dev_mode: self.dev_mode,
-            battery: self.battery,
+            battery: self.battery_mv.map(battery_percent),
             paired: self.paired == Some(true),
+            low_battery: self.low_battery.is_low(),
+            battery_mv: self.battery_mv,
+            link: self.link,
+            five_volts_off: self.five_volts_off,
+            last_error: self.last_error,
+            version: self.version,
         }
     }
 
@@ -453,6 +481,8 @@ impl App {
         if self.paired.is_none() {
             self.paired = Some(board.paired());
         }
+        self.link = board.link();
+        self.version = board.version();
         if let Some(command) = self.menu.tick(now) {
             self.take(command);
         }
@@ -532,11 +562,13 @@ impl App {
                 Err(PowerOnError::Pmu(sy6970::Error::InputPresent(status))) => {
                     warn!("refusing 5V, port is powered: {status:?}");
                     screen.set(Line::Power, REFUSED);
+                    self.last_error = Some(ERROR_REFUSED);
                     screen.set(Line::Detail, &format!("VBUS {} mV", status.vbus_mv));
                 }
                 Err(e) => {
                     error!("5V on failed: {e:?}");
                     screen.set(Line::Power, FAILED);
+                    self.last_error = Some(ERROR_5V_ON);
                     screen.set(Line::Detail, &format!("{e:?}"));
                 }
             }
@@ -559,6 +591,9 @@ impl App {
         let (next, off) = session::step(self.state, Event::Tick, board.now());
         self.state = next;
         if let Some(reason) = off {
+            if reason == OffReason::NoDevice {
+                self.last_error = Some("NO DEVICE FOUND");
+            }
             turn_off(pmu, screen, reason);
         }
         self.poll_init(board, pmu, screen);
@@ -570,9 +605,11 @@ impl App {
             if let Err(e) = pmu.init() {
                 error!("PMU init: {e:?}");
                 screen.set(Line::Detail, &format!("PMU init: {e:?}"));
+                self.last_error = Some("PMU SETUP FAILED");
             }
         }
         if self.state == State::Off && pmu.maybe_on() {
+            self.last_error = Some("5V NOT CONFIRMED");
             screen.set(Line::Power, MAY_BE_ON);
             self.warned = true;
         } else if self.warned {
@@ -599,7 +636,10 @@ impl App {
                         self.trial.confirmed();
                         info!("new image confirmed");
                     }
-                    Err(e) => error!("could not confirm the image: {e}"),
+                    Err(e) => {
+                        error!("could not confirm the image: {e}");
+                        self.last_error = Some("IMAGE NOT KEPT");
+                    }
                 },
                 Some(Verdict::RollBack) => self.reboot = Some("New image failed: rolling back"),
                 None => {}
@@ -608,16 +648,31 @@ impl App {
                 if let Err(e) = pmu.check_boost() {
                     error!("5V lost: {e:?}");
                     self.power_off(pmu, screen, FAULT, now);
+                    self.last_error = Some("5V FAULT");
                     screen.set(Line::Detail, &format!("{e:?}"));
                 }
             }
-            match pmu.battery_mv() {
-                Ok(mv) => {
-                    self.battery = Some(battery_percent(mv));
-                    screen.set(Line::Battery, &format!("battery {mv} mV"));
+            // The ADC only converts once the PMU is set up.
+            let converting = pmu.is_ready() || self.state != State::Off;
+            let read = pmu.battery_mv();
+            self.battery_mv = read.as_ref().ok().copied();
+            if self
+                .low_battery
+                .update(self.battery_mv.filter(|_| converting))
+            {
+                warn!("battery low");
+                // Once: light the screen for one timeout. It may go dark again,
+                // as keeping it lit would drain what is left.
+                self.last_input = now;
+            }
+            screen.set_low_battery(self.low_battery.is_low());
+            match read {
+                Ok(mv) if self.low_battery.is_low() => {
+                    screen.set(Line::Battery, &format!("LOW BATTERY: {mv} mV, charge soon"));
                 }
+                Ok(mv) => screen.set(Line::Battery, &format!("battery {mv} mV")),
                 Err(e) => {
-                    self.battery = None;
+                    self.last_error = Some("PMU READ FAILED");
                     screen.set(Line::Battery, &format!("battery ?: {e:?}"));
                 }
             }
@@ -633,6 +688,7 @@ impl App {
         // to warnings and a coming reboot.
         let now = board.now();
         let supply = supply(pmu, self.state);
+        self.five_volts_off = self.state == State::Off && !pmu.maybe_on();
         let warning = WARNINGS.contains(&screen.status().power.as_str());
         if self.run.is_some() && (self.reboot.is_some() || warning) {
             let unknown = self.run.as_ref().is_some_and(Run::unknown);
@@ -717,6 +773,7 @@ impl App {
                 if let Err(e) = board.store_settings(self.settings) {
                     error!("could not store the settings: {e}");
                     screen.set(Line::Detail, &format!("Settings not saved: {e}"));
+                    self.last_error = Some("SETTINGS NOT SAVED");
                     self.menu.set_notice("NOT SAVED");
                 }
             }
@@ -765,6 +822,7 @@ impl App {
                 board.link_pause(false);
                 error!("could not forget the pairing: {e}");
                 screen.set(Line::Detail, &format!("Pairing not forgotten: {e}"));
+                self.last_error = Some("NOT FORGOTTEN");
                 self.menu.set_notice("NOT FORGOTTEN");
             }
         }
@@ -803,10 +861,13 @@ impl App {
                     }
                     Err(e) => {
                         warn!("5V on for the YubiKey menu: {e:?}");
-                        let failure = match e {
-                            PowerOnError::Pmu(sy6970::Error::InputPresent(_)) => Failure::Cabled,
-                            _ => Failure::PowerFailed,
+                        let (failure, what) = match e {
+                            PowerOnError::Pmu(sy6970::Error::InputPresent(_)) => {
+                                (Failure::Cabled, ERROR_REFUSED)
+                            }
+                            _ => (Failure::PowerFailed, ERROR_5V_ON),
                         };
+                        self.last_error = Some(what);
                         self.finish_job(board, pmu, screen, KeyOutcome::Failed(failure));
                     }
                 }
@@ -928,6 +989,7 @@ impl App {
             Err(e) => {
                 error!("could not store developer mode: {e}");
                 screen.set(Line::Detail, &format!("Dev mode not saved: {e}"));
+                self.last_error = Some("DEV MODE NOT SAVED");
             }
         }
     }
@@ -1010,7 +1072,7 @@ impl App {
                     if self.state != State::Off {
                         let report = self.init.start(board.nonce(), board.now());
                         screen.set(Line::Fido, "INIT sent");
-                        send(board, screen, &report);
+                        self.send(board, screen, &report);
                     }
                     continue;
                 }
@@ -1057,6 +1119,7 @@ impl App {
                 UsbEvent::Failed(e) => {
                     error!("USB: {e:?}");
                     screen.set(Line::Detail, &format!("USB: {e:?}"));
+                    self.last_error = Some("USB ERROR");
                     if let Some(run) = self.run.as_ref() {
                         let unknown = run.unknown();
                         let failure = Failure::NoAnswer { unknown };
@@ -1113,7 +1176,7 @@ impl App {
             pairing::Do::Nothing => {}
             pairing::Do::Send(reports) => {
                 for report in reports.iter().flatten() {
-                    send(board, screen, report);
+                    self.send(board, screen, report);
                 }
             }
             pairing::Do::Store(record) => {
@@ -1123,6 +1186,7 @@ impl App {
                     Err(e) => {
                         error!("pairing not stored: {e}");
                         screen.set(Line::Detail, &format!("Pairing not saved: {e}"));
+                        self.last_error = Some("PAIRING NOT SAVED");
                     }
                 }
                 self.paired = None;
@@ -1161,12 +1225,27 @@ impl App {
                 }
                 Err(e) => {
                     error!("YubiKey job not started: {e}");
+                    self.last_error = Some("YUBIKEY JOB FAILED");
                     Failure::Internal
                 }
             },
             _ => Failure::NoAnswer { unknown: false },
         };
         self.finish_job(board, pmu, screen, KeyOutcome::Failed(failure));
+    }
+
+    /// A report that cannot be queued is left to the timeout.
+    fn send<B, P>(&mut self, board: &mut B, screen: &mut Screen<P>, report: &Report)
+    where
+        B: Platform,
+        P: DrawTarget<Color = Rgb565>,
+        P::Error: Debug,
+    {
+        if let Err(e) = board.fido_send(report) {
+            error!("USB send: {e:?}");
+            screen.set(Line::Detail, &format!("USB send: {e:?}"));
+            self.last_error = Some("USB SEND FAILED");
+        }
     }
 
     /// Repeats an unanswered `INIT`, and drops it with the 5V session.
@@ -1187,27 +1266,15 @@ impl App {
             return;
         }
         match self.init.poll(board.now()) {
-            Some(Expired::Retry(report)) => send(board, screen, &report),
+            Some(Expired::Retry(report)) => self.send(board, screen, &report),
             Some(Expired::GiveUp) => {
                 warn!("CTAPHID_INIT: no reply");
+                self.last_error = Some("YUBIKEY NO REPLY");
                 screen.set(Line::Fido, &Outcome::NoReply.line());
                 self.hand_over(board, pmu, screen, Outcome::NoReply);
             }
             None => {}
         }
-    }
-}
-
-/// A report that cannot be queued is left to the timeout.
-fn send<B, P>(board: &mut B, screen: &mut Screen<P>, report: &Report)
-where
-    B: Platform,
-    P: DrawTarget<Color = Rgb565>,
-    P::Error: Debug,
-{
-    if let Err(e) = board.fido_send(report) {
-        error!("USB send: {e:?}");
-        screen.set(Line::Detail, &format!("USB send: {e:?}"));
     }
 }
 

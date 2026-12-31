@@ -5,10 +5,12 @@ extern crate alloc;
 
 pub mod app;
 pub mod approval;
+pub mod battery;
 pub mod cst226se;
 pub mod demo;
 pub mod devmode;
 pub mod devupdate;
+pub mod diagnostics;
 pub mod fido;
 pub mod input;
 mod key_menu;

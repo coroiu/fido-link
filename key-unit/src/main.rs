@@ -34,6 +34,7 @@ use key_unit_logic::app::{self, App, Net, Platform};
 use key_unit_logic::approval::Ask;
 use key_unit_logic::cst226se::{self, Cst226se};
 use key_unit_logic::devmode;
+use key_unit_logic::diagnostics::Link;
 use key_unit_logic::fido::Report;
 use key_unit_logic::screen::Line;
 use key_unit_logic::settings::Settings;
@@ -371,6 +372,14 @@ impl Platform for Board {
 
     fn secure_random(&mut self, out: &mut [u8]) -> Result<(), EntropyUnavailable> {
         entropy::Random { wifi: self.net }.fill(out)
+    }
+
+    fn link(&mut self) -> Link {
+        ble::link()
+    }
+
+    fn version(&self) -> &'static str {
+        concat!(env!("CARGO_PKG_VERSION"), " ", env!("GIT_REVISION"))
     }
 
     fn paired(&mut self) -> bool {

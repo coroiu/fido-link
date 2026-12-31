@@ -224,6 +224,13 @@ impl Script {
                     return Err(format!("status text does not contain {wanted:?}: {text}").into());
                 }
             }
+            ["expect", "diag", ..] => {
+                let wanted = words[2..].join(" ");
+                let text = self.sim.diagnostics();
+                if !text.contains(&wanted) {
+                    return Err(format!("diagnostics do not contain {wanted:?}: {text}").into());
+                }
+            }
             _ => return Err(format!("unknown command: {line}").into()),
         }
         Ok(())
@@ -329,6 +336,9 @@ impl Script {
                 "net-stuck" => world.net_stuck = switch(value)?,
                 "battery" => world.battery_mv = value.parse()?,
                 "store-fault" => world.store_fault = switch(value)?,
+                "signal" if value == "none" => world.signal = None,
+                "signal" => world.signal = Some(value.parse()?),
+                "link-fault" => world.link_fault = switch(value)?,
                 "wifi" => {
                     world.wifi = match value {
                         "off" => Wifi::Off,
@@ -457,6 +467,67 @@ mod tests {
                 .line(line)
                 .unwrap_or_else(|e| panic!("{line}: {e}\n{}", script.text()));
         }
+    }
+
+    #[test]
+    fn diagnostics_show_link_battery_5v_error_and_version() {
+        let mut script = script();
+        run(
+            &mut script,
+            "set signal none; expect diag LINK NOT PAIRED; tap 111 240; tap 111 201; \
+             expect menu DIAGNOSTICS; expect 5v off; \
+             expect diag BATTERY 3884 MV 62%; \
+             expect diag 5V OFF; expect diag LAST ERROR NONE; expect diag EMULATOR; \
+             set signal -71; expect diag LINK UP -71 DBM; tap 111 450; expect menu MENU",
+        );
+    }
+
+    #[test]
+    fn diagnostics_keep_the_last_error() {
+        let mut script = script();
+        run(
+            &mut script,
+            "set cable on; press power; wait 2000; expect text REFUSED; \
+             expect diag LAST ERROR 5V REFUSED: USB IN; set cable off; \
+             press power; wait 500; expect 5v on; expect diag 5V REFUSED",
+        );
+    }
+
+    #[test]
+    fn a_low_battery_warns_and_recovers_with_hysteresis() {
+        let mut script = script();
+        run(
+            &mut script,
+            "set battery 3504; wait 4000; expect text LOW BATTERY: 3504 mV; \
+             set battery 3664; wait 4000; expect text LOW BATTERY; \
+             set battery 3724; wait 4000; expect text battery 3724 mV",
+        );
+        assert!(!script.text().contains("LOW BATTERY"));
+    }
+
+    #[test]
+    fn a_low_battery_lights_the_screen_once_and_lets_it_go_dark() {
+        run(
+            &mut script(),
+            "wait 40000; expect backlight 0; set battery 3500; wait 4000; \
+             expect backlight 70; wait 40000; expect backlight 0; \
+             expect text LOW BATTERY",
+        );
+    }
+
+    #[test]
+    fn a_low_battery_leaves_the_question_and_5v_alone() {
+        let mut script = relaying();
+        run(
+            &mut script,
+            "computer signin webauthn.io; set battery 3400; wait 4000",
+        );
+        run(
+            &mut script,
+            "expect prompt signin webauthn.io; expect 5v on; tap 111 320; \
+             expect computer reply; expect relayed 1; expect 5v on; \
+             expect text LOW BATTERY",
+        );
     }
 
     #[test]

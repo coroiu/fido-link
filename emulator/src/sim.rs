@@ -27,6 +27,7 @@ use embedded_hal::i2c::{ErrorKind, ErrorType, I2c, Operation};
 use fake_yubikey::{cred, Fake, Pipe};
 use key_unit_logic::app::{self, App, Net, Platform, UsbEvent};
 use key_unit_logic::approval::Ask;
+use key_unit_logic::diagnostics::{self, Link};
 use key_unit_logic::input::Touch;
 use key_unit_logic::relay::KeyRelay;
 use key_unit_logic::scene::Scene;
@@ -157,6 +158,10 @@ pub struct World {
     /// Writes cannot clear the 5V enable bit.
     pub stuck_on: bool,
     pub battery_mv: u16,
+    /// The link's signal in dBm; `None` for no link.
+    pub signal: Option<i8>,
+    /// Why the link is down, if it went badly.
+    pub link_fault: bool,
     pub wifi: Wifi,
     /// The stored developer mode setting.
     pub dev_mode: bool,
@@ -215,6 +220,8 @@ impl Default for World {
             i2c_dead: false,
             stuck_on: false,
             battery_mv: 3900,
+            signal: Some(-55),
+            link_fault: false,
             wifi: Wifi::Up,
             dev_mode: false,
             settings: (None, None, None),
@@ -620,6 +627,21 @@ impl Platform for Board {
         self.random.fill(out)
     }
 
+    fn link(&mut self) -> Link {
+        let down = self.link_down();
+        let world = lock(&self.world);
+        match world.signal.filter(|_| !down) {
+            Some(rssi) => Link::Up { rssi: Some(rssi) },
+            None => Link::Down {
+                fault: world.link_fault.then_some("HANDSHAKE FAILED"),
+            },
+        }
+    }
+
+    fn version(&self) -> &'static str {
+        concat!(env!("CARGO_PKG_VERSION"), " emulator")
+    }
+
     fn paired(&mut self) -> bool {
         lock(&self.world).key_pairing.paired()
     }
@@ -951,6 +973,13 @@ impl Sim {
     /// Whether the touch controller would be out of reset.
     pub fn wants_touch(&self) -> bool {
         self.app.wants_touch(&self.pmu)
+    }
+
+    /// What the diagnostics screen says, showing or not.
+    pub fn diagnostics(&self) -> String {
+        let lines = diagnostics::sections(&self.app.info());
+        let lines: Vec<String> = lines.into_iter().flatten().map(|(l, _)| l).collect();
+        lines.join(" ")
     }
 
     pub fn menu_title(&self) -> Option<&'static str> {
