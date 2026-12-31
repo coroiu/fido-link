@@ -204,7 +204,6 @@ async fn run_command(command: ConsoleCommand) {
                 env!("CARGO_PKG_VERSION"),
                 Instant::now().as_secs()
             );
-            #[cfg(feature = "plaintext-link")]
             crate::ble::log_link();
         }
         ConsoleCommand::Reset => software_reset(),

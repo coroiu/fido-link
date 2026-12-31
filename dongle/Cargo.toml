@@ -7,18 +7,10 @@ publish = false
 [features]
 # Development builds only: adds a USB serial port with logs and commands,
 # including handing USB back to the flasher.
-dev = ["dep:embassy-sync", "dep:log", "dep:portable-atomic"]
-# Development only: relays reports to the key unit over BLE with no pairing and
-# no encryption. Without it the dongle answers on its own and has no radio.
-plaintext-link = [
-    "dev",
-    "dep:bt-hci",
-    "dep:esp-alloc",
-    "dep:esp-radio",
-    "dep:trouble-host",
-    "esp-rtos/esp-alloc",
-    "esp-rtos/esp-radio",
-]
+dev = []
+# Development only: relays reports over BLE with no pairing and no encryption.
+# Without it the relay is sealed and needs the cable pairing.
+plaintext-link = ["dev"]
 
 [dependencies]
 bridge-core = { path = "../bridge-core" }
@@ -27,19 +19,19 @@ heapless = "0.9"
 # Hardware crates are only built for the chip, so the library tests run on the PC.
 [target.'cfg(target_arch = "xtensa")'.dependencies]
 # The version trouble-host uses, for the trait bounds of its controller calls.
-bt-hci = { version = "0.10", optional = true }
+bt-hci = "0.10"
 embassy-executor = "0.10.0"
 embassy-futures = "0.1.2"
-embassy-sync = { version = "0.9.0", optional = true }
+embassy-sync = "0.9.0"
 embassy-time = "0.5.2"
 embassy-usb = { version = "0.7.0", default-features = false, features = ["device"] }
-esp-alloc = { version = "0.12.0", features = ["esp32s3"], optional = true }
-esp-bootloader-esp-idf = { version = "0.7.0", features = ["esp32s3"] }
+esp-alloc = { version = "0.12.0", features = ["esp32s3"] }
+esp-bootloader-esp-idf = { version = "0.7.0", features = ["esp32s3", "unstable-hal"] }
 esp-hal = { version = "1.3.0", features = ["esp32s3", "unstable"] }
-esp-radio = { version = "=1.0.0-rc.0", features = ["esp32s3", "ble", "unstable"], optional = true }
-esp-rtos = { version = "0.5.0", features = ["embassy", "esp32s3"] }
-log = { version = "0.4", optional = true }
-portable-atomic = { version = "1.15", optional = true }
+esp-radio = { version = "=1.0.0-rc.0", features = ["esp32s3", "ble", "unstable"] }
+esp-rtos = { version = "0.5.0", features = ["embassy", "esp32s3", "esp-alloc", "esp-radio"] }
+log = "0.4"
+portable-atomic = "1.15"
 static_cell = "2.1"
 trouble-host = { version = "0.8.0", default-features = false, features = [
     "default-packet-pool-mtu-255",
@@ -49,7 +41,7 @@ trouble-host = { version = "0.8.0", default-features = false, features = [
     # See `wire::WRITE_WINDOW`.
     "l2cap-rx-queue-size-8",
     "peripheral",
-], optional = true }
+] }
 
 [[bin]]
 name = "dongle"

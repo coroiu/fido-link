@@ -1,32 +1,29 @@
 //! Dongle firmware: a FIDO HID device on the ESP32-S3's USB OTG port.
 #![no_std]
 #![no_main]
-// The GATT server macros expand to `unsafe`, so the radio build cannot forbid it.
-#![cfg_attr(not(feature = "plaintext-link"), forbid(unsafe_code))]
 
-#[cfg(feature = "plaintext-link")]
 mod ble;
 #[cfg(feature = "dev")]
 mod dev;
-#[cfg(feature = "plaintext-link")]
+mod entropy;
+mod pairing;
 mod relay;
+mod session;
+mod store;
 
-#[cfg(not(feature = "plaintext-link"))]
-use bridge_core::ctaphid::Responder;
+use core::cell::RefCell;
+
 use bridge_core::ctaphid::{Report, REPORT_LEN};
 use dongle::fido::REPORT_DESCRIPTOR;
 use embassy_executor::Spawner;
-#[cfg(not(feature = "plaintext-link"))]
-use embassy_time::{with_deadline, Instant};
 use embassy_time::{with_timeout, Duration};
-#[cfg(not(feature = "plaintext-link"))]
-use embassy_usb::class::hid::device::HidReader;
 use embassy_usb::class::hid::device::{
     Config as HidConfig, HidReaderWriter, HidWriter, State as HidState,
 };
 use embassy_usb::class::hid::{HidBootProtocol, HidSubclass};
 use embassy_usb::Builder;
 use esp_hal::clock::CpuClock;
+use esp_hal::gpio::{Input, InputConfig, Pull};
 use esp_hal::timer::timg::TimerGroup;
 use esp_hal::usb::otg::embassy_usb_device::{Config as DriverConfig, Driver};
 use esp_hal::usb::otg::Usb;
@@ -58,7 +55,6 @@ async fn main(_spawner: Spawner) {
     dev::on_boot();
 
     // The radio allocates its buffers.
-    #[cfg(feature = "plaintext-link")]
     esp_alloc::heap_allocator!(size: 72 * 1024);
 
     let timers = TimerGroup::new(peripherals.TIMG0);
@@ -108,71 +104,25 @@ async fn main(_spawner: Spawner) {
 
     let mut device = builder.build();
 
-    #[cfg(not(feature = "dev"))]
-    embassy_futures::join::join(device.run(), fido(reader, writer)).await;
+    // BOOT, which only selects download mode while the chip is being reset.
+    let button = Input::new(
+        peripherals.GPIO0,
+        InputConfig::default().with_pull(Pull::Up),
+    );
+    let store = RefCell::new(store::open(peripherals.FLASH));
 
-    #[cfg(all(feature = "dev", not(feature = "plaintext-link")))]
-    embassy_futures::join::join4(
-        device.run(),
-        fido(reader, writer),
-        console.run(),
-        dev::mark_healthy(),
-    )
-    .await;
-
-    #[cfg(feature = "plaintext-link")]
-    embassy_futures::join::join5(
+    let bridge = embassy_futures::join::join4(
         device.run(),
         relay::usb(reader, writer),
-        ble::run(peripherals.BT),
-        console.run(),
-        dev::mark_healthy(),
-    )
-    .await;
-}
+        ble::run(peripherals.BT, &store),
+        pairing::run(button, &store),
+    );
 
-/// Without a link there is no authenticator: the dongle answers on its own.
-#[cfg(not(feature = "plaintext-link"))]
-async fn fido<'d>(
-    mut reader: HidReader<'d, Driver<'d>, REPORT_LEN>,
-    mut writer: HidWriter<'d, Driver<'d>, REPORT_LEN>,
-) -> ! {
-    let mut responder = Responder::new();
-    let mut report: Report = [0; REPORT_LEN];
-    loop {
-        reader.ready().await;
-        // Checked here too: a stream of other channels' packets would otherwise
-        // keep the read ahead of the timer.
-        let deadline = responder.deadline().map(Instant::from_millis);
-        if deadline.is_some_and(|at| Instant::now() >= at) {
-            if let Some(reply) = responder.timeout() {
-                send(&mut writer, &reply).await;
-            }
-            continue;
-        }
-        // Dropping a read of one packet loses nothing.
-        let read = reader.read(&mut report);
-        let read = match deadline {
-            Some(at) => with_deadline(at, read).await,
-            None => Ok(read.await),
-        };
-        match read {
-            Ok(Ok(REPORT_LEN)) => {
-                for reply in responder.handle(&report, Instant::now().as_millis()) {
-                    if !send(&mut writer, &reply).await {
-                        break;
-                    }
-                }
-            }
-            // Short reports and disabled endpoints: wait for the next one.
-            Ok(_) => {}
-            Err(_) => {
-                if let Some(reply) = responder.timeout() {
-                    send(&mut writer, &reply).await;
-                }
-            }
-        }
-    }
+    #[cfg(not(feature = "dev"))]
+    bridge.await;
+
+    #[cfg(feature = "dev")]
+    embassy_futures::join::join3(bridge, console.run(), dev::mark_healthy()).await;
 }
 
 async fn send<'d>(writer: &mut HidWriter<'d, Driver<'d>, REPORT_LEN>, report: &Report) -> bool {
