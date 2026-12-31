@@ -225,12 +225,10 @@ pub fn run(case: Case) -> Result<()> {
     println!("     round trip {total} ms, of which writing to the dongle {written} ms");
     sleep(QUIET);
 
+    // Public data: what the test key says about itself.
     let got = dongle.request(cid, Command::CBOR, &[4])?;
-    expect(
-        "CBOR refused by the fake key",
-        &got,
-        device_error(&got, ErrorCode::INVALID_CMD),
-    )?;
+    let answered = matches!(&got, Some(Ok(data)) if data.first() == Some(&0));
+    expect("getInfo answered by the test key", &got, answered)?;
 
     // Only the first packet of two.
     let first = Fragmenter::new(cid, Command::PING, &data[..100])
