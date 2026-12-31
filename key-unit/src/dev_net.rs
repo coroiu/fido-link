@@ -15,6 +15,7 @@ use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_svc::ota::EspOta;
 use esp_idf_svc::sys::{self, EspError};
 use esp_idf_svc::wifi::{BlockingWifi, ClientConfiguration, Configuration, EspWifi};
+use key_unit_logic::app::Net;
 use key_unit_logic::devupdate::{self, parse_key, Hello, Served, Stream, VerifyingKey, PORT};
 use log::{error, info, warn};
 
@@ -73,31 +74,19 @@ impl std::fmt::Display for Error {
     }
 }
 
-/// Up, on the network and able to take an update.
-pub fn listening() -> bool {
-    LISTENING.load(Ordering::Relaxed)
-}
-
-/// An update is in place and waits for the reboot.
-pub fn installed() -> bool {
-    INSTALLED.load(Ordering::Relaxed)
-}
-
-pub fn last_beat() -> Duration {
-    Duration::from_secs(BEAT.load(Ordering::Relaxed).into())
+/// What the control loop needs to know.
+pub fn state() -> Net {
+    let ip = IP.load(Ordering::Relaxed);
+    Net {
+        address: (ip != 0).then(|| Ipv4Addr::from(ip)),
+        listening: LISTENING.load(Ordering::Relaxed),
+        installed: INSTALLED.load(Ordering::Relaxed),
+        last_beat: Duration::from_secs(BEAT.load(Ordering::Relaxed).into()),
+    }
 }
 
 fn beat() {
     BEAT.store(uptime().as_secs() as u32, Ordering::Relaxed);
-}
-
-/// Screen line.
-pub fn status() -> String {
-    match IP.load(Ordering::Relaxed) {
-        0 => "Dev mode: connecting".into(),
-        ip if listening() => format!("Dev mode ON {}", Ipv4Addr::from(ip)),
-        ip => format!("Dev: logs only {}", Ipv4Addr::from(ip)),
-    }
 }
 
 /// Starts the thread that connects, sends the log and serves updates.
@@ -259,7 +248,7 @@ fn handle(stream: TcpStream, key: &VerifyingKey, running: Running, boot_id: [u8;
         &mut updater,
         key,
         &hello,
-        installed(),
+        INSTALLED.load(Ordering::Relaxed),
         &mut buf,
         &mut || {
             beat();

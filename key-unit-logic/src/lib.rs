@@ -3,10 +3,13 @@
 
 extern crate alloc;
 
+pub mod app;
 pub mod demo;
 pub mod devmode;
 pub mod devupdate;
+pub mod input;
 pub mod scene;
+pub mod screen;
 pub mod session;
 pub mod status;
 pub mod sy6970;

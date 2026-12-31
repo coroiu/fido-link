@@ -12,23 +12,21 @@ mod wifi_log;
 use std::error::Error;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use esp_idf_svc::hal::delay::FreeRtos;
 use esp_idf_svc::hal::gpio::{AnyIOPin, Input, PinDriver, Pull};
 use esp_idf_svc::hal::i2c::{I2cConfig, I2cDriver};
 use esp_idf_svc::hal::peripherals::Peripherals;
-use esp_idf_svc::hal::task::watchdog::{TWDTConfig, TWDTDriver, WatchdogSubscription};
+use esp_idf_svc::hal::task::watchdog::{TWDTConfig, TWDTDriver};
 use esp_idf_svc::hal::units::Hertz;
 use esp_idf_svc::nvs::{EspDefaultNvs, EspDefaultNvsPartition};
-use esp_idf_svc::sys::EspError;
-use key_unit_logic::demo::{self, Action, Demo, Supply};
-use key_unit_logic::devmode::{self, LongPress, Trial, Verdict};
-use key_unit_logic::session::{self, Event, OffReason, State};
-use key_unit_logic::sy6970::{self, Sy6970};
+use key_unit_logic::app::{self, App, Net, Platform};
+use key_unit_logic::devmode;
+use key_unit_logic::screen::Line;
+use key_unit_logic::sy6970::Sy6970;
 use log::{error, info, warn};
 
-use crate::display::{Line, Screen};
 use crate::pmu_bus::PmuBus;
 
 type Pmu = Sy6970<PmuBus<'static>, FreeRtos>;
@@ -44,16 +42,8 @@ impl Drop for OffOnDrop {
     }
 }
 
-const POLL: Duration = Duration::from_millis(50);
-/// One FreeRTOS tick; a shorter sleep would busy-wait.
-const MIN_SLEEP: Duration = Duration::from_millis(10);
-const HEALTH_PERIOD: Duration = Duration::from_secs(1);
 /// Longer than the slowest step, switching 5V on (about 5 s).
 const WATCHDOG_TIMEOUT: Duration = Duration::from_secs(10);
-const PMU_RETRY_PERIOD: Duration = Duration::from_secs(1);
-const MAY_BE_ON: &str = "5V MAY BE ON: do not plug in USB";
-const OFF_PROMPT: &str = "5V off. Press GPIO12 for 5V";
-const DEV_OFF: &str = "Dev mode off. Hold BOOT 3 s";
 const SETTINGS: &str = "devmode";
 const SETTING: &str = "on";
 /// A hung image on trial is reset after the control loop's own deadline.
@@ -71,30 +61,6 @@ pub fn uptime() -> Duration {
     // SAFETY: no preconditions; the timer runs from startup.
     let micros = unsafe { esp_idf_svc::sys::esp_timer_get_time() };
     Duration::from_micros(micros.max(0) as u64)
-}
-
-/// Developer mode as the control loop sees it.
-struct Dev {
-    settings: Option<EspDefaultNvs>,
-    on: bool,
-    /// The network thread is running.
-    net: bool,
-    trial: Trial,
-    press: LongPress,
-}
-
-impl Dev {
-    /// Stores the other setting; it takes effect at the reboot.
-    fn toggle(&mut self) -> Result<(), EspError> {
-        let Some(settings) = &self.settings else {
-            return Err(EspError::from_infallible::<
-                { esp_idf_svc::sys::ESP_ERR_INVALID_STATE },
-            >());
-        };
-        settings.set_u8(SETTING, devmode::stored(!self.on))?;
-        self.on = !self.on;
-        Ok(())
-    }
 }
 
 /// Resets an image on trial that hangs where no watchdog looks. The reset
@@ -159,7 +125,7 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
     let mut twdt = TWDTDriver::new(peripherals.twdt, &config)?;
     let mut watchdog = twdt.watch_current_task()?;
 
-    let mut screen = Screen::new(
+    let (mut screen, _backlight) = display::new(
         peripherals.spi2,
         pins.gpio18.into(),
         pins.gpio17.into(),
@@ -168,20 +134,9 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
         pins.gpio47.into(),
         pins.gpio48.into(),
     )?;
-    screen.set(Line::Title, "fido-link key unit: milestone 1");
     // SAFETY: no preconditions; reads a value latched at boot.
     let reset = unsafe { esp_idf_svc::sys::esp_reset_reason() };
-    info!("boot, reset reason {reset}");
-    screen.set(Line::Boot, &format!("reset reason {reset}"));
-
-    // The control loop retries.
-    if let Err(e) = pmu_init {
-        error!("PMU init: {e:?}");
-        screen.set(Line::Detail, &format!("PMU init: {e:?}"));
-    }
-    if pmu.maybe_on() {
-        screen.set(Line::Power, MAY_BE_ON);
-    }
+    app::show_boot(&mut screen, reset, pmu, pmu_init);
     watchdog.feed()?;
 
     // Developer mode carries only logs and updates, so its failure is not
@@ -200,322 +155,101 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
             .ok()
             .flatten()
     }));
-    let mut dev = Dev {
-        settings,
-        on,
-        net: false,
-        trial: Trial::new(running.trial),
-        press: LongPress::default(),
-    };
+    let mut net = false;
     match nvs.filter(|_| on) {
         Some(nvs) => match dev_net::start(peripherals.modem, nvs, running) {
-            Ok(()) => {
-                dev.net = true;
-                screen.set(Line::Wifi, &dev_net::status());
-            }
+            Ok(()) => net = true,
             Err(e) => {
                 wifi_log::discard();
                 warn!("developer mode not started: {e}");
                 screen.set(Line::Wifi, &format!("Dev mode failed: {e}"));
             }
         },
-        None => {
-            wifi_log::discard();
-            screen.set(Line::Wifi, DEV_OFF);
-        }
+        None => wifi_log::discard(),
     }
+    let boot = app::Boot {
+        dev_mode: on,
+        trial: running.trial,
+    };
 
-    // The two non-strapping buttons: 5V on GPIO12, demo on GPIO16. Both switch
-    // 5V off.
+    // 5V on GPIO12, demo on GPIO16 (both switch 5V off), developer mode on BOOT,
+    // which only selects download mode while the chip is being reset.
     let buttons = [
         PinDriver::input(AnyIOPin::from(pins.gpio12), Pull::Up)?,
         PinDriver::input(AnyIOPin::from(pins.gpio16), Pull::Up)?,
+        PinDriver::input(AnyIOPin::from(pins.gpio0), Pull::Up)?,
     ];
 
-    // BOOT only selects download mode while the chip is being reset.
-    let boot = PinDriver::input(AnyIOPin::from(pins.gpio0), Pull::Up)?;
-
-    watchdog.feed()?;
-
-    control_loop(pmu, &mut screen, &buttons, &boot, dev, &mut watchdog)
-}
-
-fn control_loop(
-    pmu: &mut Pmu,
-    screen: &mut Screen,
-    buttons: &[PinDriver<'_, Input>; 2],
-    boot: &PinDriver<'_, Input>,
-    mut dev: Dev,
-    watchdog: &mut WatchdogSubscription<'_>,
-) -> Result<(), Box<dyn Error>> {
     let (usb_tx, usb_rx) = mpsc::sync_channel(16);
-    let mut usb = usb_host::UsbHost::default();
-    let started = Instant::now();
-    let mut state = State::Off;
-    let mut was_pressed = [false; 2];
-    let mut demo = Demo::default();
-    let mut next_health = Duration::ZERO;
-    let mut next_retry = Duration::ZERO;
-    let mut warned = false;
-    // Why a reboot is due. It happens once 5V is confirmed off.
-    let mut reboot: Option<&str> = None;
-
-    if !pmu.maybe_on() {
-        screen.set(Line::Power, OFF_PROMPT);
-    }
+    let mut hardware = Board {
+        buttons,
+        usb: usb_host::UsbHost::default(),
+        usb_tx,
+        usb_rx,
+        settings,
+        net,
+    };
+    let mut app = App::new(pmu, &mut screen, boot);
 
     loop {
         watchdog.feed()?;
-        let now = started.elapsed();
-        let pressed = [buttons[0].is_low(), buttons[1].is_low()];
-        let clicked = [0, 1].map(|i| pressed[i] && !was_pressed[i]);
-        was_pressed = pressed;
-        if dev.press.update(boot.is_low(), now) {
-            // An image on trial has to prove itself with the mode as it is.
-            if dev.trial.is_pending() {
-                screen.set(Line::Detail, "New image on trial: try again shortly");
-            } else {
-                match dev.toggle() {
-                    Ok(()) if dev.on => reboot = Some("Dev mode on: restarting"),
-                    Ok(()) => reboot = Some("Dev mode off: restarting"),
-                    Err(e) => {
-                        error!("could not store developer mode: {e}");
-                        screen.set(Line::Detail, &format!("Dev mode not saved: {e}"));
-                    }
-                }
-            }
-        }
-        if dev_net::installed() {
-            reboot = Some("Update installed: restarting");
-        } else if dev.net && devmode::stalled(dev_net::last_beat(), uptime()) {
-            reboot = Some("Network stuck: restarting");
-        }
-
-        // No switching on while the last switch-off is unconfirmed, or with a
-        // reboot due.
-        let action = match reboot {
-            None => demo::action(clicked[0], clicked[1], supply(pmu, state)),
-            Some(_) => None,
-        };
-
-        if action == Some(Action::PowerOn) {
-            // Before the slow part: its progress and result are status text.
-            demo.stop();
-            screen.show_status();
-            screen.set(Line::Power, "Checking the USB port...");
-            screen.clear_device();
-            // Left over from the last time 5V was on.
-            while usb_rx.try_recv().is_ok() {}
-            match power_on(pmu, &usb_tx, &mut usb) {
-                Ok(()) => {
-                    state = session::step(state, Event::PoweredOn, started.elapsed()).0;
-                    info!("5V on");
-                    screen.set(Line::Power, "5V on. Waiting for a device");
-                    screen.set(Line::Detail, "");
-                }
-                Err(PowerOnError::Pmu(sy6970::Error::InputPresent(status))) => {
-                    warn!("refusing 5V, port is powered: {status:?}");
-                    screen.set(Line::Power, "REFUSED: unplug USB, then press GPIO12");
-                    screen.set(Line::Detail, &format!("VBUS {} mV", status.vbus_mv));
-                }
-                Err(e) => {
-                    error!("5V on failed: {e:?}");
-                    screen.set(Line::Power, "5V failed. Press GPIO12 to retry");
-                    screen.set(Line::Detail, &format!("{e:?}"));
-                }
-            }
-            // The press that started this may still be held.
-            was_pressed = [true; 2];
-        } else if action == Some(Action::PowerOff) {
-            state = power_off(pmu, screen, state, "5V off (button)", now);
-        } else if action == Some(Action::NextScene) {
-            demo.next(now);
-        }
-
-        state = handle_usb(pmu, screen, &usb_rx, state, started);
-
-        let (next, off) = session::step(state, Event::Tick, started.elapsed());
-        state = next;
-        if let Some(reason) = off {
-            turn_off(pmu, screen, reason);
-        }
-
-        if let Some(why) = reboot {
-            if state != State::Off {
-                state = power_off(pmu, screen, state, why, started.elapsed());
-            }
-            if !pmu.maybe_on() {
-                info!("{why}");
-                screen.show_status();
-                screen.set(Line::Power, why);
-                FreeRtos::delay_ms(500);
-                esp_idf_svc::hal::reset::restart();
-            }
-        }
-
-        // Every path that leaves 5V unconfirmed or the PMU unset ends up here.
-        if state == State::Off && !pmu.is_ready() && now >= next_retry {
-            next_retry = now + PMU_RETRY_PERIOD;
-            if let Err(e) = pmu.init() {
-                error!("PMU init: {e:?}");
-                screen.set(Line::Detail, &format!("PMU init: {e:?}"));
-            }
-        }
-        if state == State::Off && pmu.maybe_on() {
-            screen.set(Line::Power, MAY_BE_ON);
-            warned = true;
-        } else if warned {
-            screen.set(Line::Power, OFF_PROMPT);
-            warned = false;
-        }
-
-        if now >= next_health {
-            next_health = now + HEALTH_PERIOD;
-            if dev.net {
-                screen.set(Line::Wifi, &dev_net::status());
-            }
-            // Healthy: the next update can arrive, and the PMU works.
-            let healthy = dev_net::listening() && (pmu.is_ready() || state != State::Off);
-            match dev.trial.poll(healthy, uptime()) {
-                Some(Verdict::Keep) => match ota::confirm() {
-                    Ok(()) => {
-                        dev.trial.confirmed();
-                        CONFIRMED.store(true, Ordering::Relaxed);
-                        info!("new image confirmed");
-                    }
-                    Err(e) => error!("could not confirm the image: {e}"),
-                },
-                Some(Verdict::RollBack) => reboot = Some("New image failed: rolling back"),
-                None => {}
-            }
-            if state != State::Off {
-                if let Err(e) = pmu.check_boost() {
-                    error!("5V lost: {e:?}");
-                    state = power_off(pmu, screen, state, "5V FAULT. Press GPIO12 to retry", now);
-                    screen.set(Line::Detail, &format!("{e:?}"));
-                }
-            }
-            match pmu.battery_mv() {
-                Ok(mv) => screen.set(Line::Battery, &format!("battery {mv} mV")),
-                Err(e) => screen.set(Line::Battery, &format!("battery ?: {e:?}")),
-            }
-        }
-
-        // Last, so that everything above has had its say: the demo gives way
-        // to the status screen unless 5V is confirmed off.
-        let now = started.elapsed();
-        match demo.frame(supply(pmu, state), now) {
-            Some((scene, tick)) => screen.show_scene(scene, tick),
-            None => screen.show_status(),
-        }
-
-        let wait = demo
-            .until_next_tick(started.elapsed())
-            .map_or(POLL, |left| left.clamp(MIN_SLEEP, POLL));
+        let wait = app.step(&mut hardware, pmu, &mut screen);
         std::thread::sleep(wait);
     }
 }
 
-fn supply(pmu: &Pmu, state: State) -> Supply {
-    if state != State::Off {
-        Supply::On
-    } else if pmu.maybe_on() {
-        Supply::Unconfirmed
-    } else if pmu.is_ready() {
-        Supply::Ready
-    } else {
-        Supply::Off
+struct Board {
+    buttons: [PinDriver<'static, Input>; 3],
+    usb: usb_host::UsbHost,
+    usb_tx: mpsc::SyncSender<usb_host::Event>,
+    usb_rx: Receiver<usb_host::Event>,
+    settings: Option<EspDefaultNvs>,
+    /// The network thread is running.
+    net: bool,
+}
+
+impl Platform for Board {
+    type UsbError = usb_host::Error;
+
+    fn now(&self) -> Duration {
+        uptime()
     }
-}
 
-#[derive(Debug)]
-#[allow(dead_code)] // the fields are only read through `Debug`
-enum PowerOnError {
-    Pmu(sy6970::Error<embedded_hal::i2c::ErrorKind>),
-    Usb(usb_host::Error),
-}
-
-/// Checks the port, starts the USB host if needed, then switches 5V on. The
-/// host takes the USB PHY from the serial console, so it is not started until
-/// the port is known to be unpowered.
-fn power_on(
-    pmu: &mut Pmu,
-    events: &mpsc::SyncSender<usb_host::Event>,
-    usb: &mut usb_host::UsbHost,
-) -> Result<(), PowerOnError> {
-    if !usb.is_started() {
-        pmu.check_no_input().map_err(PowerOnError::Pmu)?;
-        usb.start(events).map_err(PowerOnError::Usb)?;
+    fn buttons(&mut self) -> [bool; 3] {
+        [0, 1, 2].map(|i| self.buttons[i].is_low())
     }
-    pmu.enable_5v().map_err(PowerOnError::Pmu)
-}
 
-/// Ends the session. If 5V cannot be confirmed off, the control loop shows a
-/// warning and keeps retrying.
-fn power_off(
-    pmu: &mut Pmu,
-    screen: &mut Screen,
-    state: State,
-    message: &str,
-    now: Duration,
-) -> State {
-    switch_off(pmu, screen, message);
-    session::step(state, Event::PoweredOff, now).0
-}
-
-/// Switches off after the session logic has already moved to `Off`.
-fn turn_off(pmu: &mut Pmu, screen: &mut Screen, reason: OffReason) {
-    let message = match reason {
-        OffReason::NoDevice => "5V off: no device. Press GPIO12 to retry",
-        OffReason::DeviceGone => "5V off: device removed",
-    };
-    switch_off(pmu, screen, message);
-}
-
-fn switch_off(pmu: &mut Pmu, screen: &mut Screen, message: &str) {
-    match pmu.disable_5v() {
-        Ok(()) => {
-            info!("{message}");
-            screen.set(Line::Power, message);
-        }
-        Err(e) => {
-            error!("could not switch 5V off: {e:?}");
-            screen.set(Line::Power, MAY_BE_ON);
-        }
+    fn usb_started(&self) -> bool {
+        self.usb.is_started()
     }
-}
 
-fn handle_usb(
-    pmu: &mut Pmu,
-    screen: &mut Screen,
-    events: &Receiver<usb_host::Event>,
-    mut state: State,
-    started: Instant,
-) -> State {
-    while let Ok(event) = events.try_recv() {
-        let session_event = match event {
-            // Late news from a session that has ended.
-            usb_host::Event::Attached(_) if state == State::Off => continue,
-            usb_host::Event::Attached(lines) => {
-                screen.set_device(&lines);
-                screen.set(Line::Power, "5V on. Device enumerated");
-                Event::DeviceAttached
-            }
-            usb_host::Event::Gone => {
-                info!("device removed");
-                Event::DeviceGone
-            }
-            usb_host::Event::Failed(e) => {
-                error!("USB: {e:?}");
-                screen.set(Line::Detail, &format!("USB: {e:?}"));
-                continue;
-            }
-        };
-        let (next, off) = session::step(state, session_event, started.elapsed());
-        state = next;
-        if let Some(reason) = off {
-            turn_off(pmu, screen, reason);
-        }
+    fn usb_start(&mut self) -> Result<(), usb_host::Error> {
+        self.usb.start(&self.usb_tx)
     }
-    state
+
+    fn usb_poll(&mut self) -> Option<usb_host::Event> {
+        self.usb_rx.try_recv().ok()
+    }
+
+    fn net(&self) -> Option<Net> {
+        self.net.then(dev_net::state)
+    }
+
+    fn store_dev_mode(&mut self, on: bool) -> Result<(), String> {
+        let settings = self.settings.as_ref().ok_or("no settings storage")?;
+        settings
+            .set_u8(SETTING, devmode::stored(on))
+            .map_err(|e| e.to_string())
+    }
+
+    fn keep_image(&mut self) -> Result<(), String> {
+        ota::confirm().map_err(|e| e.to_string())?;
+        CONFIRMED.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn reboot(&mut self) {
+        info!("restarting");
+        esp_idf_svc::hal::reset::restart();
+    }
 }

@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use esp_idf_svc::hal::delay::{TickType, BLOCK};
 use esp_idf_svc::sys::{self, esp, EspError};
+use key_unit_logic::app::UsbEvent;
 use key_unit_logic::usb_desc;
 use log::{info, warn};
 
@@ -30,12 +31,7 @@ impl From<EspError> for Error {
     }
 }
 
-pub enum Event {
-    /// Screen lines describing the device that enumerated.
-    Attached(Vec<String>),
-    Gone,
-    Failed(Error),
-}
+pub type Event = UsbEvent<Error>;
 
 /// Filled by the client callback, drained by the client thread.
 #[derive(Default)]
@@ -267,21 +263,7 @@ fn open(
         usb_desc::string(bytes)
     };
 
-    let mut lines = vec![format!(
-        "{:04x}:{:04x} {product}",
-        summary.vendor_id, summary.product_id
-    )];
-    for interface in interfaces {
-        let endpoints: String = interface
-            .endpoints
-            .iter()
-            .map(|e| format!(" {:02x}/{}", e.address, e.max_packet_size))
-            .collect();
-        lines.push(format!(
-            "if{} class {:02x}/{:02x}/{:02x} ep{endpoints}",
-            interface.number, interface.class, interface.subclass, interface.protocol
-        ));
-    }
+    let lines = usb_desc::lines(&summary, &product, &interfaces);
     for line in &lines {
         info!("{line}");
     }

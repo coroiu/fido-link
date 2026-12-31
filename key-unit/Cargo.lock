@@ -996,8 +996,10 @@ name = "key-unit-logic"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
+ "embedded-graphics",
  "embedded-hal 1.0.0",
  "libm",
+ "log",
  "sha2",
 ]
 
