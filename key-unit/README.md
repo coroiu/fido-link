@@ -54,6 +54,19 @@ GPIO16, or GPIO12 on the last screen, switches 5V off. After a failure GPIO12
 tries again. The record is kept unencrypted in NVS; a new pairing replaces it.
 The link is down while a dongle is in the port.
 
+### Forgetting the dongle
+
+Menu, `DEVICE`, last row `FORGET DONGLE` (there while paired; scroll down), then
+hold for 3 s. The link drops at once, both NVS slots are removed and the key unit
+restarts. Removing a key leaves its bytes in flash, so the next boot erases the
+whole NVS partition and writes the menu settings back (WiFi calibration is
+redone). If the power goes during that, the settings may be back at their
+defaults. Not possible while an update is on trial.
+
+The dongle is not told and **keeps its record** until it is paired again. It
+cannot be used with this key unit until then: nothing here can answer it.
+**Built and tested on the host only.**
+
 ### Plaintext link (development only)
 
 **No pairing, no encryption:** whoever advertises the dongle's service gets the

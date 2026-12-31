@@ -146,8 +146,13 @@ pub trait Platform {
     fn paired(&mut self) -> bool;
     /// Stores a new pairing, durably.
     fn pair_save(&mut self, record: &PairingRecord) -> Result<(), String>;
-    /// Keeps the link to the dongle down, while a dongle is in the port.
+    /// Keeps the link to the dongle down, while a dongle is in the port or the
+    /// pairing is being forgotten. Drops a link that is up.
     fn link_pause(&mut self, paused: bool);
+    /// Erases the stored pairing, so that nothing can load or save it any more.
+    /// Whatever physical erasure is left happens at the next boot, which the
+    /// caller brings about. An error: nothing was forgotten.
+    fn forget_pairing(&mut self) -> Result<(), String>;
     /// `None` if the network task is not running.
     fn net(&self) -> Option<Net>;
     /// Stores the developer mode setting; it takes effect at the next boot.
@@ -720,6 +725,7 @@ impl App {
                 self.menu.close();
                 self.toggle_dev_mode(board, screen);
             }
+            Some(Command::ForgetPairing) => self.forget(board, screen),
             Some(Command::Yubikey(job)) => {
                 // Before 5V goes on for it.
                 board.relay_hold(true);
@@ -727,6 +733,40 @@ impl App {
                 self.run = Some(Run::new(job));
             }
             None => {}
+        }
+    }
+
+    /// Forgets the dongle, then restarts.
+    fn forget<B, P>(&mut self, board: &mut B, screen: &mut Screen<P>)
+    where
+        B: Platform,
+        P: DrawTarget<Color = Rgb565>,
+        P::Error: Debug,
+    {
+        // PIN mode (fido-link-81j.4): drop the cached PIN here, first, so that
+        // it goes also when the rest fails.
+        //
+        // Restarting an image on trial would roll it back.
+        if self.trial.is_pending() {
+            screen.set(Line::Detail, "New image on trial: try again shortly");
+            self.menu.set_notice("TRY LATER");
+            return;
+        }
+        // At once, before the slow flash writes.
+        board.link_pause(true);
+        match board.forget_pairing() {
+            Ok(()) => {
+                info!("pairing forgotten");
+                self.paired = Some(false);
+                self.menu.close();
+                self.reboot = Some("Pairing forgotten: restarting");
+            }
+            Err(e) => {
+                board.link_pause(false);
+                error!("could not forget the pairing: {e}");
+                screen.set(Line::Detail, &format!("Pairing not forgotten: {e}"));
+                self.menu.set_notice("NOT FORGOTTEN");
+            }
         }
     }
 

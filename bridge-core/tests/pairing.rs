@@ -1,5 +1,7 @@
 //! Pairing over the cable and the tunnel over the radio, both ends.
 
+use std::cell::RefCell;
+
 use bridge_core::ctaphid::{init_request, Fragmenter, Report};
 use bridge_core::link::{Entropy, EntropyUnavailable, MessageType, PairingRecord, PairingStore};
 use bridge_core::pairing::{
@@ -408,5 +410,118 @@ fn a_power_cut_during_a_save_keeps_the_record_before() {
         assert!(store.load().unwrap() == second, "cut at {cut}");
         store.save(&third).unwrap();
         assert!(store.load().unwrap() == third);
+    }
+}
+
+/// Two slots, of which erasing one can fail.
+struct Stubborn {
+    memory: Memory,
+    stuck: Option<usize>,
+    erased: Vec<usize>,
+}
+
+impl Slots for Stubborn {
+    type Error = ();
+
+    fn read(&mut self, slot: usize, out: &mut [u8; IMAGE_LEN]) -> Result<(), ()> {
+        self.memory.read(slot, out)
+    }
+
+    fn write(&mut self, slot: usize, image: &[u8; IMAGE_LEN]) -> Result<(), ()> {
+        self.memory.write(slot, image)
+    }
+
+    fn erase(&mut self, slot: usize) -> Result<(), ()> {
+        self.erased.push(slot);
+        if self.stuck == Some(slot) {
+            return Err(());
+        }
+        self.memory.slots[slot] = [0xff; IMAGE_LEN];
+        Ok(())
+    }
+}
+
+#[test]
+fn forgetting_erases_both_slots_and_nothing_brings_the_pairing_back() {
+    let [first, second] = [record(1), record(100)];
+    let mut memory = Memory::new();
+    let mut store = SlotStore::new(&mut memory);
+    store.save(&first).unwrap();
+    store.save(&second).unwrap();
+    store.forget().unwrap();
+    assert!(matches!(store.load(), Err(SlotError::Empty)));
+    // A handshake that read the record before must not write it back.
+    assert!(store.save(&second).is_err());
+    // Nothing of either record is left, also to a new store.
+    assert_eq!(memory.slots, [[0; IMAGE_LEN]; SLOTS]);
+    let mut store = SlotStore::new(&mut memory);
+    assert!(matches!(store.load(), Err(SlotError::Empty)));
+    store.save(&first).unwrap();
+}
+
+#[test]
+fn forgetting_erases_the_newest_last_and_says_when_it_could_not() {
+    // Slot 1 holds the newest.
+    let [first, second] = [record(1), record(100)];
+    let mut slots = Stubborn {
+        memory: Memory::new(),
+        stuck: Some(1),
+        erased: Vec::new(),
+    };
+    let mut store = SlotStore::new(&mut slots);
+    store.save(&first).unwrap();
+    store.save(&second).unwrap();
+    assert!(matches!(store.forget(), Err(SlotError::Slots(()))));
+    assert!(matches!(store.load(), Err(SlotError::Empty)));
+    assert_eq!(slots.erased, [0, 1]);
+    // What is left is the newest, not one from before it.
+    assert!(SlotStore::new(&mut slots).load().unwrap() == second);
+}
+
+#[test]
+fn a_forgotten_key_unit_cannot_finish_or_start_a_handshake() {
+    let mut boards = Boards::new();
+    boards.pair();
+    let Boards {
+        mut rng,
+        mut dongle,
+        key,
+        ..
+    } = boards;
+    let shared = RefCell::new(key);
+    let mut tunnel_key = KeyTunnel::new(Shared(&shared));
+    let mut tunnel = DongleTunnel::new();
+    let (mut a, mut b) = ([0; MAX_PACKET_LEN], [0; MAX_PACKET_LEN]);
+    let len = tunnel_key.hello(&mut rng, &mut a).unwrap();
+    let Ok(Step::Send(len)) = tunnel.receive(&a[..len], 0, &mut rng, &mut dongle, &mut b) else {
+        panic!("no reply");
+    };
+    let Ok(Step::Send(len)) = tunnel_key.receive(&b[..len], &mut a) else {
+        panic!("no confirm");
+    };
+    let Ok(Step::Up(len)) = tunnel.receive(&a[..len], 1, &mut rng, &mut dongle, &mut b) else {
+        panic!("no ack");
+    };
+    // Forgotten with the ack on its way.
+    shared.borrow_mut().forget().unwrap();
+    assert!(tunnel_key.receive(&b[..len], &mut a).is_err());
+    assert!(!tunnel_key.is_up());
+    assert!(tunnel_key.hello(&mut rng, &mut a).is_err());
+    assert!(matches!(shared.borrow_mut().load(), Err(SlotError::Empty)));
+    // The dongle keeps its record until it is paired again.
+    assert!(dongle.load().is_ok());
+}
+
+struct Shared<'a>(&'a RefCell<Store>);
+
+impl PairingStore for Shared<'_> {
+    type Error = SlotError<()>;
+
+    fn load(&mut self) -> Result<PairingRecord, Self::Error> {
+        self.0.borrow_mut().load()
+    }
+
+    fn save(&mut self, record: &PairingRecord) -> Result<(), Self::Error> {
+        self.0.borrow_mut().save(record)
     }
 }

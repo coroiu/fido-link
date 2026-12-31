@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use core::time::Duration;
 
 use crate::input::Touch;
-use crate::key_menu::{Intent, KeyData, KeyPage, Nav, HOLD};
+use crate::key_menu::{draw_confirm, Intent, KeyData, KeyPage, Nav, CANCEL, HOLD};
 use crate::scene::{Frame, Ink};
 use crate::settings::Settings;
 use crate::ui::{Gesture, Gestures, List, Row, Stack, TouchButton};
@@ -45,6 +45,8 @@ pub enum Command {
     Set(Settings),
     /// Confirmed by the user. Restarts the board.
     ToggleDevMode,
+    /// Confirmed by the user. Erase the pairing; restarts the board.
+    ForgetPairing,
     /// Do this with the YubiKey; [`Menu::finish`] takes the result.
     Yubikey(Job),
 }
@@ -61,15 +63,18 @@ enum Item {
     DevMode,
     /// Whether registrations and sign-ins have to be approved here.
     Approval,
+    /// Only while paired, and last, so that the other rows keep their places.
+    Forget,
 }
 
-const ITEMS: [Item; 6] = [
+const ITEMS: [Item; 7] = [
     Item::ScreenOff,
     Item::Brightness,
     Item::Pairing,
     Item::Battery,
     Item::DevMode,
     Item::Approval,
+    Item::Forget,
 ];
 
 impl Item {
@@ -96,6 +101,11 @@ impl Item {
             ),
             Item::DevMode => Row::new("DEV MODE", on_off(info.dev_mode)),
             Item::Approval => Row::new("APPROVAL", on_off(info.settings.approval())),
+            Item::Forget => {
+                let mut row = Row::new("FORGET", "DONGLE");
+                row.ink = Ink::Bad;
+                row
+            }
         }
     }
 }
@@ -109,7 +119,11 @@ fn on_off(on: bool) -> &'static str {
 }
 
 fn rows(info: &Info) -> Vec<Row> {
-    ITEMS.iter().map(|item| item.row(info)).collect()
+    ITEMS
+        .iter()
+        .filter(|item| info.paired || !matches!(item, Item::Forget))
+        .map(|item| item.row(info))
+        .collect()
 }
 
 #[derive(Debug)]
@@ -119,6 +133,8 @@ enum Page {
     Device(List),
     /// Developer mode opens a network listener, so one tap is not enough.
     ConfirmDevMode,
+    /// Held, like the other things that cannot be undone.
+    ConfirmForget,
 }
 
 /// Closed until tapped.
@@ -147,6 +163,7 @@ impl Menu {
             Page::Key(key) => key.title(),
             Page::Device(_) => "DEVICE",
             Page::ConfirmDevMode => "DEV MODE",
+            Page::ConfirmForget => "FORGET",
         })
     }
 
@@ -225,7 +242,14 @@ impl Menu {
                 let nav = page.tap(at, data);
                 self.go(nav)
             }
-            (Some(Page::ConfirmDevMode), Gesture::Drag { .. }) => None,
+            (Some(Page::ConfirmDevMode | Page::ConfirmForget), Gesture::Drag { .. }) => None,
+            (Some(Page::ConfirmForget), Gesture::Tap(at)) => {
+                // The other button has to be held: see `tick`.
+                if CANCEL.hit(at) {
+                    self.back();
+                }
+                None
+            }
             (Some(_), Gesture::Tap(at)) if BACK.hit(at) => {
                 self.back();
                 None
@@ -250,6 +274,10 @@ impl Menu {
                     self.pages.push(Page::ConfirmDevMode);
                     None
                 }
+                Item::Forget => {
+                    self.pages.push(Page::ConfirmForget);
+                    None
+                }
                 Item::Pairing | Item::Battery => None,
             },
         }
@@ -265,23 +293,32 @@ impl Menu {
             self.quiet_until = None;
         }
         let on_button = self.gestures.pressed().is_some_and(|at| HOLD.hit(at));
-        let page = match self.pages.top() {
-            Some(Page::Key(page @ (KeyPage::Delete(_) | KeyPage::Reset))) if on_button => page,
-            _ => {
-                self.held_since = None;
-                self.progress = 0;
-                return None;
-            }
-        };
+        let holdable = matches!(
+            self.pages.top(),
+            Some(Page::Key(KeyPage::Delete(_) | KeyPage::Reset) | Page::ConfirmForget)
+        );
+        if !(on_button && holdable) {
+            self.held_since = None;
+            self.progress = 0;
+            return None;
+        }
         let held = now.saturating_sub(*self.held_since.get_or_insert(now));
         if held < HOLD_TIME {
             self.progress = (held.as_millis() * 100 / HOLD_TIME.as_millis()) as u8;
             return None;
         }
-        let nav = page.held(&self.key);
         // The rest of this contact does nothing.
         self.cancel_contact();
-        self.go(nav)
+        match self.pages.top() {
+            Some(Page::Key(page)) => {
+                let nav = page.held(&self.key);
+                self.go(nav)
+            }
+            _ => {
+                self.back();
+                Some(Command::ForgetPairing)
+            }
+        }
     }
 
     /// The YubiKey waits for a touch.
@@ -364,7 +401,7 @@ impl Menu {
             // Leaving the YubiKey screen forgets what was read from it.
             Some(Page::Root(_)) => self.key = KeyData::default(),
             Some(Page::Key(page)) => self.key.refresh(page),
-            Some(Page::ConfirmDevMode) => {}
+            Some(Page::ConfirmDevMode | Page::ConfirmForget) => {}
         }
     }
 
@@ -379,6 +416,22 @@ impl Menu {
             // Its own bars.
             Page::Key(key) => return key.draw(frame, &self.key, pressed, self.progress),
             Page::Root(list) | Page::Device(list) => list.draw(frame, pressed),
+            // Its own buttons, no bars.
+            Page::ConfirmForget => {
+                centred(frame, "FORGET", 6, Ink::Bad, 2);
+                centred(frame, "DONGLE", 20, Ink::Bad, 2);
+                for (line, y) in [
+                    ("IT NO LONGER", 40),
+                    ("REACHES THIS", 48),
+                    ("KEY UNIT", 56),
+                    ("TO USE IT AGAIN", 72),
+                    ("PAIR BY CABLE", 80),
+                ] {
+                    centred(frame, line, y, Ink::Text, 1);
+                }
+                centred(frame, "RESTARTS", 92, Ink::Metal, 1);
+                return draw_confirm(frame, pressed, self.progress);
+            }
             Page::ConfirmDevMode => {
                 let turn = format!("TURN {}", on_off(!self.info.dev_mode));
                 centred(frame, &turn, 32, Ink::Gold, 2);
@@ -429,6 +482,7 @@ mod tests {
     const BATTERY: i32 = 261;
     const DEV_MODE: i32 = 321;
     const CONFIRM_Y: i32 = 387;
+    const CANCEL_Y: i32 = 417;
     const BACK_Y: i32 = 450;
 
     fn tap(menu: &mut Menu, y: i32) -> Option<Command> {
@@ -488,7 +542,7 @@ mod tests {
         });
         assert_eq!(
             values(&menu),
-            ["5 MIN", "100", "1 DONGLE", "82", "ON", "OFF"]
+            ["5 MIN", "100", "1 DONGLE", "82", "ON", "OFF", "DONGLE"]
         );
     }
 
@@ -587,6 +641,53 @@ mod tests {
         ));
         assert_eq!(menu.title(), Some("BUSY"));
         assert!(menu.tick(ms(60_000)).is_none());
+    }
+
+    /// The forget confirmation, scrolled to from the bottom of the device
+    /// screen.
+    fn forget_screen() -> Menu {
+        let mut menu = open();
+        menu.set_info(Info {
+            paired: true,
+            ..Info::default()
+        });
+        menu.touch(Touch::Down(Point::new(111, DEV_MODE)));
+        menu.touch(Touch::Up(Point::new(111, SCREEN_OFF)));
+        tap(&mut menu, FORGET_ROW);
+        assert_eq!(menu.title(), Some("FORGET"));
+        menu
+    }
+
+    /// The bottom row, once scrolled to the end.
+    const FORGET_ROW: i32 = 393;
+
+    #[test]
+    fn forgetting_must_be_held_for_three_seconds() {
+        let ms = Duration::from_millis;
+        let mut menu = forget_screen();
+        assert!(tap(&mut menu, HOLD_Y).is_none());
+        menu.touch(Touch::Down(Point::new(111, HOLD_Y)));
+        assert!(menu.tick(ms(10_000)).is_none());
+        assert!(menu.tick(ms(12_999)).is_none());
+        menu.touch(Touch::Up(Point::new(111, HOLD_Y)));
+        menu.touch(Touch::Down(Point::new(111, HOLD_Y)));
+        assert!(menu.tick(ms(20_000)).is_none());
+        assert!(matches!(
+            menu.tick(ms(23_000)),
+            Some(Command::ForgetPairing)
+        ));
+        assert_eq!(menu.title(), Some("DEVICE"));
+        assert!(menu.tick(ms(30_000)).is_none());
+    }
+
+    #[test]
+    fn forgetting_can_be_cancelled_and_needs_a_pairing() {
+        let mut menu = forget_screen();
+        // The cancel button sits where the other confirmations have it.
+        assert!(tap(&mut menu, CANCEL_Y).is_none());
+        assert_eq!(menu.title(), Some("DEVICE"));
+        let unpaired = open();
+        assert_eq!(values(&unpaired).len(), 6);
     }
 
     #[test]

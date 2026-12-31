@@ -176,6 +176,8 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
 
     // Developer mode carries only logs and updates, so its failure is not
     // fatal. A new image that cannot start it is rolled back.
+    // What is left of forgetting a pairing, before anything has NVS open.
+    pairing_store::finish_forget(SETTINGS, &[SETTING, BRIGHTNESS, APPROVAL], &[SCREEN_OFF]);
     let nvs = EspDefaultNvsPartition::take()
         .map_err(|e| warn!("NVS: {e}"))
         .ok();
@@ -383,6 +385,10 @@ impl Platform for Board {
 
     fn link_pause(&mut self, paused: bool) {
         ble::pause(paused);
+    }
+
+    fn forget_pairing(&mut self) -> Result<(), String> {
+        pairing_store::forget().map_err(|e| e.to_string())
     }
 
     fn net(&self) -> Option<Net> {
