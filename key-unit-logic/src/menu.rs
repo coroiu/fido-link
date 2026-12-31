@@ -14,6 +14,7 @@ use bridge_core::approval::Operation;
 use crate::activity::{age, Log, Outcome as Ended};
 use crate::approval::Name;
 use crate::diagnostics::{self, Link};
+use crate::icons::Icon;
 use crate::input::Touch;
 use crate::key_menu::{draw_confirm, Intent, KeyData, KeyPage, Nav, CANCEL, HOLD};
 use crate::prompt::shown_char;
@@ -160,6 +161,8 @@ fn rows(info: &Info) -> Vec<Row> {
 
 /// Characters of a site on a row of the activity screen.
 const SITE_COLUMNS: usize = 16;
+/// Activity rows: a site, and beside its icon what became of it.
+const ACTIVITY_ROW_HEIGHT: i32 = 30;
 
 /// A site on one line, keeping its end: that is where the domain is.
 fn short_site(site: &Name) -> String {
@@ -201,6 +204,11 @@ fn activity_rows(log: &Log, recording: bool, now: Duration) -> Vec<Row> {
         };
         let when = age(now.saturating_sub(entry.at));
         let mut row = Row::new(short_site(&entry.event.site), format!("{operation} {when}"));
+        row.icon = Icon::of_name(&entry.event.site);
+        if row.icon.is_some() {
+            // Too long for one line beside the icon.
+            row.value = format!("{operation}\n{when}");
+        }
         row.note = Some((String::from(outcome), ink));
         row
     }));
@@ -401,7 +409,8 @@ impl Menu {
                     None
                 }
                 3 => {
-                    let list = List::tall(LIST_TOP, LIST_HEIGHT, Vec::new());
+                    let list = List::new(LIST_TOP, LIST_HEIGHT, Vec::new())
+                        .with_row_height(ACTIVITY_ROW_HEIGHT);
                     self.pages.push(Page::Activity(list));
                     None
                 }
@@ -954,8 +963,8 @@ mod tests {
         assert_eq!(
             activity(&menu),
             [
-                row("SITE1.IO", "SIGN IN 2M AGO"),
-                row("SITE0.IO", "SIGN IN 2M AGO")
+                row("SITE1.IO", "SIGN IN\n2M AGO"),
+                row("SITE0.IO", "SIGN IN\n2M AGO")
             ]
         );
         menu.set_activity(&Log::default(), Duration::ZERO);
