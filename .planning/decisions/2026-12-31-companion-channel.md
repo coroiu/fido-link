@@ -1,6 +1,14 @@
 # Companion channel: settings from a browser, through the dongle
 
-Status: Proposed (Ada, 2026-12-31). Not built. Beads fido-link-81j.18, fido-link-81j.20.
+Status: Accepted (Andreas, 2026-12-31; proposed by Ada). Slice 1 is built. Bead fido-link-81j.18.
+
+Andreas's decisions:
+
+- No native companion (fido-link-81j.20, closed).
+- The computer may never turn approval or range lock off.
+- Build the flasher page too.
+- Chrome and Edge only.
+- One site for settings and flashing, hosted on GitHub Pages instead of served from `localhost`.
 "Unverified" means neither read in a source nor measured.
 
 ## Context
@@ -17,7 +25,7 @@ Status: Proposed (Ada, 2026-12-31). Not built. Beads fido-link-81j.18, fido-link
 - Usage page `0xFF4C`, usage `0x01`, 64-byte input and output reports, no report ID. After the FIDO interface, which keeps its number. In release builds too.
 - The FIDO interface cannot carry it: WebHID blocks usage page `0xF1D0` ([blocklist](https://github.com/WICG/webhid/blob/main/blocklist.txt)).
 - The two never mix. The vendor interface yields only companion frames, the FIDO interface only reports (and pairing, as now).
-- Browsers: Chrome and Edge. Firefox and Safari have no WebHID ([caniuse](https://caniuse.com/webhid)).
+- Browsers: Chrome and Edge only. Firefox and Safari have no WebHID ([caniuse](https://caniuse.com/webhid)).
 - Limits: with the development console the dongle uses 4 interfaces (embassy-usb's default maximum is 4) and 5 IN endpoints counting endpoint 0, which is all the S3 is believed to have. Nothing more fits in a development build. Unverified on hardware.
 
 ### 2. Messages: CTAPHID framing, one request at a time
@@ -25,6 +33,7 @@ Status: Proposed (Ada, 2026-12-31). Not built. Beads fido-link-81j.18, fido-link
 - Framing: the existing `Fragmenter` and `Reassembler`, on reserved channel `CONF` with vendor command `0x41`, as pairing does with `PAIR` and `0x40`. At most two reports (116 bytes).
 - Content: version, 16-bit request ID chosen by the page, operation, body. The answer repeats the ID, so a late answer or another tab's is not mistaken for this one's.
 - One request in flight; a second gets `Busy`.
+- The dongle expires a request 5 s after forwarding it if nothing has come back, or 35 s after the key unit answers `Asking`. Nothing is sent to the page then; the next request is accepted.
 - Answers: `Ok`, `Asking` (interim: look at the key unit), `Denied`, `TimedOut`, `Interrupted`, `Busy`, `NotAllowed`, `BadRequest`, `Unsupported`, `StoreFailed`. The dongle itself answers `NoKeyUnit` when the link is down or drops.
 - No generic "write setting by name". Each operation is a type of its own, so a new setting is unreachable until someone decides its tier.
 
@@ -66,18 +75,20 @@ Companion traffic is not use: it does not count for the 5V idle limit, does not 
 
 ### 6. Flashing: Web Serial, separate from the channel
 
-- A page using Espressif's [esptool-js](https://github.com/espressif/esptool-js), for a board the user has put in download mode with BOOT + RESET. Chrome, Edge and, since it now has Web Serial, possibly Firefox (untested; esptool-js lists only Chrome and Edge).
+- A page on the same site as the settings, using Espressif's [esptool-js](https://github.com/espressif/esptool-js), for a board the user has put in download mode with BOOT + RESET. Chrome and Edge only.
 - **No "restart into the flasher" command in release firmware.** It would let any program on the computer read the pairing record (see `dongle/README.md`).
 - Writes the bootloader, partition table, app and (key unit) `otadata` as separate parts. **Never a merged image**: its padding covers `nvs` and would erase the pairing and settings.
 - Both boards look the same on USB. Before writing, read the flash size and the partition table and refuse the wrong board. Never read `nvs`.
-- Release builds only. The page then says to pair again after a development build.
+- Release builds only, with no dev features, and built without `WIFI_SSID`, `WIFI_PASS`, `LOG_ADDR` and `DEV_UPDATE_PUBKEY`: these are compiled in whenever they are set, in release builds too, and the served images are public.
+- The page says to pair again after a development build.
 - Key unit: before asking for the port, make the user confirm that the YubiKey is unplugged and the screen says `5V off`.
 - It stops working for a board once fido-link-931.7 closes USB download, which is likely (`.research/findings/2026-12-31-rom-download-window.md`). Updates after that need signed updates by the firmware: part of 931.7, not of this channel.
 
 ### 7. The page
 
 - Static files in `companion-web/`, plain JavaScript modules, no framework or build step. esptool-js is checked in at a fixed version; nothing loads from another site (`Content-Security-Policy`).
-- Served from `localhost` out of the repo. Both browser APIs need a secure context, which `localhost` is.
+- One site, settings and flasher, hosted on GitHub Pages. Both browser APIs need a secure context, which HTTPS is.
+- GitHub Pages sets no custom response headers, so the policy goes in a `<meta>` tag.
 - The message format is written twice, in Rust and JavaScript. Test vectors generated by `bridge-core` are checked in and tested from both sides, so the two cannot drift apart unnoticed.
 
 ### 8. No native companion
@@ -95,6 +106,7 @@ The vendor interface is open to a native program later, without firmware changes
 
 ## Alternatives
 
+- **Serving from `localhost` out of the repo.** Nothing public, but needs a checkout and a local server.
 - **Serial port for settings.** Works in Firefox too, but takes two IN endpoints, which a development build does not have to spare.
 - **The FIDO interface with another reserved channel.** Smallest firmware change, unreachable from a browser. Would force a native app.
 - **WiFi or BLE from the browser straight to the key unit.** WiFi is development-only; Web Bluetooth would need a second way to authenticate.
@@ -103,6 +115,10 @@ The vendor interface is open to a native program later, without firmware changes
 
 ## Consequences
 
+- The repo is private but the Pages site is public, including the release firmware binaries the flasher serves.
+- Whoever can push to the repo controls what the page does and what it flashes.
+- WebHID and Web Serial permissions are per origin, and a `github.io` origin is shared by all of that account's project sites: any of them can use a device the user granted to this one. A custom domain would isolate it.
+- A board flashed from the page has no update key, so it takes no firmware updates over WiFi.
 - One more way in for untrusted input on both boards: the codec and the reassembly join the fuzz tests.
 - Every new setting needs a tier in this table.
 - The USB descriptor changes, so systems that cached the old one may need a replug. On Linux the vendor interface probably needs a udev rule (unverified).
@@ -110,18 +126,18 @@ The vendor interface is open to a native program later, without firmware changes
 
 ## Plan
 
-| # | Slice | Needs | Hardware |
-|---|---|---|---|
-| 1 | `bridge-core`: `Frame::Companion`, message codec, the dongle's rule (one request, `NoKeyUnit`), test vectors, fuzzing. Both firmwares still build and ignore the frame | - | No |
-| 2 | `key-unit-logic` and `emulator`: tiers, question, limits, not counted as use. Script steps for each tier | 1 | No |
-| 3 | `companion-web`: settings page against a mock device, vectors tested in CI | 1 | No |
-| 4 | Firmware wiring: vendor HID interface and queue on the dongle; frames, NVS WiFi on the key unit | 1, 2 | Build only |
-| 5 | Check on hardware: FIDO still works beside the new interface on macOS and Windows, then each tier end to end | 3, 4, fido-link-931.4, fido-link-931.5 | Dongle and key unit |
-| 6 | Flasher page and a script that packs the images with a manifest | own go-ahead | Spare boards |
+| # | Slice | Bead (fido-link-) | Needs | Hardware |
+|---|---|---|---|---|
+| 1 | `bridge-core`: `Frame::Companion`, message codec, the dongle's rule (one request, `NoKeyUnit`), test vectors, fuzzing. Both firmwares still build and ignore the frame. **Built** | 81j.27 | - | No |
+| 2 | `key-unit-logic` and `emulator`: tiers, question, limits, not counted as use. Script steps for each tier | 81j.28 | 1 | No |
+| 3 | `companion-web`: settings page against a mock device, vectors tested in CI | 81j.29 | 1 | No |
+| 4 | Firmware wiring: vendor HID interface and queue on the dongle; frames, NVS WiFi on the key unit | 81j.30 | 1, 2 | Build only |
+| 5 | Check on hardware: FIDO still works beside the new interface on macOS and Windows, then each tier end to end | 81j.32 | 3, 4, fido-link-931.4, fido-link-931.5 | Dongle and key unit |
+| 6 | Flasher page, a script that packs the images with a manifest, and the GitHub Pages deploy | 81j.31 | 3 | Spare boards |
 
 2 and 3 can run in parallel. 1, 2 and 4 are Ruby's. 3 and 6 are JavaScript, which no supervisor covers yet.
 
-Slice 1 is done when:
+Slice 1 was done when:
 
 - a companion frame survives the sealed tunnel in both directions and never comes out as a report;
 - an unknown frame type is still ignored, by a test that names this ADR;
