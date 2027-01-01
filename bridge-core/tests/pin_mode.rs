@@ -656,6 +656,9 @@ fn values_that_are_not_well_formed_are_refused() {
         &[0x5f, 0xff],
         &[0xc0, 0x00],
         &[0x1c],
+        // Text that is not UTF-8, as a value and as a key further down.
+        &[0x62, 0x80, 0x76],
+        &[0x81, 0xa1, 0x62, 0x80, 0x76, 0x00],
     ] {
         assert_eq!(mode.check(&with(value)), Check::Invalid, "{value:02x?}");
     }

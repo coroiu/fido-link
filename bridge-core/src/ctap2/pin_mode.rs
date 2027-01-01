@@ -196,10 +196,15 @@ fn item<'a>(d: &mut Decoder<'a>) -> Result<&'a [u8], Invalid> {
             _ => return Err(Invalid),
         };
         match major {
-            // A string's bytes.
+            // A string's bytes, which have to be UTF-8 in a text string.
             2 | 3 => {
                 let len = usize::try_from(argument).map_err(|_| Invalid)?;
-                at = at.checked_add(len).ok_or(Invalid)?;
+                let end = at.checked_add(len).ok_or(Invalid)?;
+                let bytes = d.input().get(at..end).ok_or(Invalid)?;
+                if major == 3 {
+                    core::str::from_utf8(bytes).map_err(|_| Invalid)?;
+                }
+                at = end;
             }
             4 => pending = pending.checked_add(argument).ok_or(Invalid)?,
             5 => {
