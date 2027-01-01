@@ -25,6 +25,8 @@ use fake_authenticator::{cred, Fake};
 use key_unit_logic::ccid::{BulkPipe, Ccid};
 use key_unit_logic::relay::{KeyRelay, QUEUE};
 use key_unit_logic::usb_desc;
+use minicbor::data::Type;
+use minicbor::Decoder;
 use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
 
@@ -255,6 +257,158 @@ fn pin_mode() -> (PinMode, Token) {
     (mode, token)
 }
 
+/// `bytes` is exactly one well formed CTAP2 map: definite lengths, no tags, no
+/// stray `break`, and no key twice in any map, however it is written. Read with
+/// `minicbor`'s tokens, none of the code under test.
+fn one_map(bytes: &[u8]) -> bool {
+    fn value(d: &mut Decoder<'_>, depth: u8) -> Option<Vec<u8>> {
+        let from = d.position();
+        let datatype = d.datatype().ok()?;
+        match datatype {
+            Type::Map => {
+                let mut keys = Vec::new();
+                for _ in 0..d.map().ok()?? {
+                    let at = d.position();
+                    let key = match d.datatype().ok()? {
+                        Type::String => d.str().ok()?.as_bytes().to_vec(),
+                        _ => d.int().ok()?.to_string().into_bytes(),
+                    };
+                    let key = (d.input()[at] >> 5, key);
+                    if depth == 0 || keys.contains(&key) {
+                        return None;
+                    }
+                    keys.push(key);
+                    value(d, depth - 1)?;
+                }
+            }
+            Type::Array => {
+                for _ in 0..d.array().ok()?? {
+                    value(d, depth.checked_sub(1)?)?;
+                }
+            }
+            Type::Break | Type::Tag | Type::BytesIndef | Type::StringIndef => return None,
+            Type::ArrayIndef | Type::MapIndef | Type::Unknown(_) => return None,
+            _ => d.skip().ok()?,
+        }
+        Some(d.input()[from..d.position()].to_vec())
+    }
+    let mut d = Decoder::new(bytes);
+    d.datatype().is_ok_and(|t| t == Type::Map)
+        && value(&mut d, 8).is_some()
+        && d.position() == bytes.len()
+}
+
+/// A CBOR head whose argument takes `width` extra bytes: 0 is the shortest
+/// form, 1 to 4 stand for 1, 2, 4 and 8 bytes.
+fn head(major: u8, argument: usize, width: u8) -> Vec<u8> {
+    let major = major << 5;
+    match width {
+        0 if argument < 24 => vec![major | argument as u8],
+        0 | 1 => vec![major | 24, argument as u8],
+        _ => {
+            let bytes = 1 << (width - 1);
+            let mut head = vec![major | (23 + width)];
+            head.extend(&(argument as u64).to_be_bytes()[8 - bytes..]);
+            head
+        }
+    }
+}
+
+fn text_item(text: &str) -> Vec<u8> {
+    [head(3, text.len(), 0), text.as_bytes().to_vec()].concat()
+}
+
+/// Encoded keys and values, in the order written.
+type Entries = Vec<(Vec<u8>, Vec<u8>)>;
+
+fn map_item(entries: &Entries) -> Vec<u8> {
+    let mut map = head(5, entries.len(), 0);
+    for (key, value) in entries {
+        map.extend(key);
+        map.extend(value);
+    }
+    map
+}
+
+/// What is done to one entry of a good request.
+#[derive(Clone, Copy, Debug)]
+enum Twist {
+    /// Its key once more, in a longer form or the same, with another value.
+    Duplicate { width: u8, same_value: bool },
+    /// Its key in a longer form.
+    Lengthen { width: u8 },
+    /// Its value is a `break`, alone or inside an array, or never ends.
+    Break { shape: u8 },
+}
+
+fn twist() -> impl Strategy<Value = Twist> {
+    prop_oneof![
+        3 => (0u8..5, any::<bool>())
+            .prop_map(|(width, same_value)| Twist::Duplicate { width, same_value }),
+        1 => (1u8..5).prop_map(|width| Twist::Lengthen { width }),
+        1 => (0u8..4).prop_map(|shape| Twist::Break { shape }),
+    ]
+}
+
+fn apply(twist: Twist, entries: &mut Entries, at: usize) {
+    let at = at % entries.len();
+    let (key, value) = entries[at].clone();
+    // Keys here are short, so the argument is in the first byte.
+    let (major, argument) = (key[0] >> 5, usize::from(key[0] & 0x1f));
+    let longer = |width| {
+        let text = if major == 3 { &key[1..] } else { &[] };
+        [head(major, argument, width), text.to_vec()].concat()
+    };
+    match twist {
+        Twist::Duplicate { width, same_value } => {
+            let other = if same_value { value } else { vec![0xf5] };
+            entries.insert(at + 1, (longer(width), other));
+        }
+        Twist::Lengthen { width } => entries[at].0 = longer(width),
+        Twist::Break { shape } => {
+            entries[at].1 = match shape {
+                0 => vec![0xff],
+                1 => vec![0x81, 0xff],
+                2 => vec![0xa1, 0x01, 0xff],
+                _ => vec![0x9f, 0xff],
+            };
+        }
+    }
+}
+
+/// A `makeCredential` or `getAssertion` that is to be verified, with `twist`
+/// done in its top map (0), its `options` (1) or its `rp` (2).
+fn twisted_request(make: bool, twisted: Option<(Twist, u8, usize)>) -> Vec<u8> {
+    let uint = |n| head(0, n, 0);
+    let hash = [head(2, 32, 0), vec![5; 32]].concat();
+    let mut options = vec![(text_item("rk"), vec![0xf5]), (text_item("uv"), vec![0xf5])];
+    let mut rp = vec![(text_item("id"), text_item("a.b"))];
+    if let Some((twist, place, at)) = twisted {
+        match place {
+            1 => apply(twist, &mut options, at),
+            2 => apply(twist, &mut rp, at),
+            _ => {}
+        }
+    }
+    let mut top = if make {
+        vec![
+            (uint(1), hash),
+            (uint(2), map_item(&rp)),
+            (uint(7), map_item(&options)),
+        ]
+    } else {
+        vec![
+            (uint(1), text_item("a.b")),
+            (uint(2), hash),
+            (uint(5), map_item(&options)),
+        ]
+    };
+    if let Some((twist, 0, at)) = twisted {
+        apply(twist, &mut top, at);
+    }
+    [vec![if make { 1 } else { 2 }], map_item(&top)].concat()
+}
+
 /// What is sent on is the whole request rewritten, or nothing.
 fn check_pin_mode(mode: &PinMode, token: &Token, request: &[u8]) -> Result<(), TestCaseError> {
     let check = mode.check(request);
@@ -262,7 +416,8 @@ fn check_pin_mode(mode: &PinMode, token: &Token, request: &[u8]) -> Result<(), T
     match mode.rewrite(request, token, &mut out) {
         Ok(len) => {
             prop_assert!(matches!(check, Check::Verify(_)));
-            prop_assert!(len <= request.len() + 37);
+            prop_assert!(len <= request.len() + 38);
+            prop_assert!(out[0] == request[0] && one_map(&out[1..len]));
             // It reads as a request that has its `pinUvAuthParam`.
             prop_assert_eq!(mode.check(&out[..len]), Check::Forward);
         }
@@ -488,6 +643,27 @@ proptest! {
         prop_assert!(matches!(mode.check(&request), Check::Verify(_)));
         damage.apply(&mut request);
         check_pin_mode(&mode, &token, &request)?;
+    }
+
+    /// Keys twice, long forms and stray `break`s, which random damage hardly
+    /// ever makes.
+    #[test]
+    fn twisted_requests_in_pin_mode(
+        make in any::<bool>(),
+        twisted in prop::option::weighted(0.9, (twist(), 0u8..3, any::<usize>())),
+    ) {
+        let (mode, token) = pin_mode();
+        // A `getAssertion` has no `rp` map.
+        let twisted = twisted.map(|(twist, place, at)| {
+            (twist, if make { place } else { place % 2 }, at)
+        });
+        let request = twisted_request(make, twisted);
+        check_pin_mode(&mode, &token, &request)?;
+        let check = mode.check(&request);
+        match twisted {
+            None => prop_assert!(matches!(check, Check::Verify(_))),
+            Some(_) => prop_assert_eq!(check, Check::Invalid, "{:02x?}", request),
+        }
     }
 
     #[test]

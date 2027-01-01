@@ -260,6 +260,19 @@ fn get_info_is_left_alone() {
             .response(),
         ),
         (
+            "an option twice, once in a longer form",
+            [
+                &[0, 0xa3, 0x01, 0x80, 0x03, 0x50][..],
+                &[0xaa; 16],
+                &[0x04, 0xa2, 0x69],
+                b"clientPin",
+                &[0xf5, 0x78, 0x09],
+                b"clientPin",
+                &[0xf5],
+            ]
+            .concat(),
+        ),
+        (
             "options out of order",
             with(&[("clientPin", true), ("rk", true)]),
         ),
@@ -561,6 +574,111 @@ fn what_cannot_be_rewritten() {
 }
 
 // --- against the fake authenticator ---
+
+/// The four ways a key written twice, once in a longer form, got through
+/// `check` before: two `options`, two `rpId`, two `rp.id` and two `uv`.
+#[test]
+fn a_key_twice_in_a_longer_form_is_refused() {
+    let (mut client, mode) = mode(fake(2));
+    let good = Request::new(GA, &[("uv", true)]).bytes();
+    let token = token(&mut client, &mode, &need(&mode, &good));
+    let hash = [&[0x58, 0x20][..], &HASH].concat();
+    // `options` {"uv": true}, and the same under the key `18 05`.
+    let options = [0xa1, 0x62, b'u', b'v', 0xf5];
+    let two_options = [
+        &[GA, 0xa4, 0x01, 0x61, b'a', 0x02][..],
+        &hash,
+        &[0x05],
+        &options,
+        &[0x18, 0x05],
+        &options,
+    ]
+    .concat();
+    let two_rp_ids = [
+        &[GA, 0xa4, 0x01, 0x61, b'a', 0x18, 0x01, 0x61, b'b', 0x02][..],
+        &hash,
+        &[0x05],
+        &options,
+    ]
+    .concat();
+    let two_ids_in_rp = [
+        &[MC, 0xa3, 0x01][..],
+        &hash,
+        &[0x02, 0xa2, 0x62, b'i', b'd', 0x61, b'a'],
+        &[0x78, 0x02, b'i', b'd', 0x61, b'b', 0x07],
+        &options,
+    ]
+    .concat();
+    let two_uv = [
+        &[GA, 0xa3, 0x01, 0x61, b'a', 0x02][..],
+        &hash,
+        &[
+            0x05, 0xa2, 0x62, b'u', b'v', 0xf4, 0x78, 0x02, b'u', b'v', 0xf5,
+        ],
+    ]
+    .concat();
+    for (what, request) in [
+        ("options", two_options),
+        ("rpId", two_rp_ids),
+        ("rp.id", two_ids_in_rp),
+        ("uv", two_uv),
+    ] {
+        assert_eq!(mode.check(&request), Check::Invalid, "{what}");
+        assert_eq!(
+            mode.rewrite(&request, &token, &mut [0; 512]),
+            Err(RewriteError::NotToBeVerified),
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn values_that_are_not_well_formed_are_refused() {
+    let (_, mode) = mode(fake(2));
+    let hash = [&[0x58, 0x20][..], &HASH].concat();
+    // The value of `allowList`, which is only copied.
+    let with = |value: &[u8]| {
+        [
+            &[GA, 0xa4, 0x01, 0x61, b'a', 0x02][..],
+            &hash,
+            &[0x03],
+            value,
+            &[0x05, 0xa1, 0x62, b'u', b'v', 0xf5],
+        ]
+        .concat()
+    };
+    assert!(matches!(mode.check(&with(&[0x80])), Check::Verify(_)));
+    for value in [
+        &[0xff][..],
+        &[0x81, 0xff],
+        &[0xa1, 0x01, 0xff],
+        &[0x9f, 0xff],
+        &[0x5f, 0xff],
+        &[0xc0, 0x00],
+        &[0x1c],
+    ] {
+        assert_eq!(mode.check(&with(value)), Check::Invalid, "{value:02x?}");
+    }
+}
+
+/// Two members more take the map from 23 to 25, and its header a byte more.
+#[test]
+fn a_longer_map_header_makes_it_38() {
+    let (mut client, mode) = mode(fake(2));
+    let hash = [&[0x58, 0x20][..], &HASH].concat();
+    // `rpId`, the hash and `options` {"rk", "uv"}, then 20 unknown members.
+    let mut request = [&[GA, 0xb7, 0x01, 0x61, b'a', 0x02][..], &hash].concat();
+    request.extend([0x05, 0xa2, 0x62, b'r', b'k', 0xf4, 0x62, b'u', b'v', 0xf5]);
+    for key in 0x0a..0x1e_u8 {
+        let head: &[u8] = if key < 24 { &[] } else { &[0x18] };
+        request.extend([head, &[key, 0x00]].concat());
+    }
+    let token = token(&mut client, &mode, &need(&mode, &request));
+    let out = rewrite(&mode, &request, &token);
+    assert_eq!(out[1..3], [0xb8, 25]);
+    // `uv` took 4 bytes.
+    assert_eq!(out.len(), request.len() + 38 - 4);
+}
 
 /// `authData` of a response, status byte first, after its signature has been
 /// checked with `key` over it and the request's `clientDataHash`.

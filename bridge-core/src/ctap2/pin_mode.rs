@@ -18,8 +18,10 @@
 //!   [`Client::pin_token`](super::Client::pin_token), asked for with
 //!   [`PinMode::info`], [`Need::permissions`] and [`Need::rp_id`].
 //!
-//! Maps that are read have to be in canonical order (CTAP 2.1 section 8),
-//! which also rules out duplicate keys.
+//! Maps that are read have to be canonical (CTAP 2.1 section 8): keys in
+//! order, their integers and lengths in the shortest form, which together rule
+//! out duplicate keys. Nothing read or copied may be of indefinite length,
+//! tagged or a `break` on its own.
 
 use minicbor::decode::Decoder;
 
@@ -126,7 +128,7 @@ impl From<Full> for RewriteError {
 
 /// Calls `entry` with the encoded key and value of every entry of `map`, which
 /// has to be exactly one definite map, with keys of the major type `keys` in
-/// canonical order.
+/// canonical order and form.
 fn walk<'a, E: From<Invalid>>(
     map: &'a [u8],
     keys: u8,
@@ -139,7 +141,8 @@ fn walk<'a, E: From<Invalid>>(
         let key = item(&mut d)?;
         let value = item(&mut d)?;
         let ordered = previous.is_none_or(|p| (p.len(), p) < (key.len(), key));
-        if key.first().map(|head| head >> 5) != Some(keys) || !ordered {
+        // Only the shortest form makes equal keys equal bytes.
+        if key.first().map(|head| head >> 5) != Some(keys) || !shortest(key) || !ordered {
             return Err(Invalid.into());
         }
         previous = Some(key);
@@ -151,11 +154,65 @@ fn walk<'a, E: From<Invalid>>(
     Ok(())
 }
 
-/// The next item as it is encoded.
+/// The integer or length at the front of `item` is written as short as it can
+/// be.
+fn shortest(item: &[u8]) -> bool {
+    let Some((&head, rest)) = item.split_first() else {
+        return false;
+    };
+    let (bytes, least) = match head & 0x1f {
+        0..=23 => return true,
+        24 => (1, 24),
+        25 => (2, 0x100),
+        26 => (4, 0x1_0000),
+        27 => (8, 0x1_0000_0000),
+        _ => return false,
+    };
+    rest.get(..bytes)
+        .is_some_and(|argument| argument.iter().fold(0u64, |n, &b| n << 8 | u64::from(b)) >= least)
+}
+
+/// The next item as it is encoded, all of it well formed. Not `Decoder::skip`,
+/// which takes a `break` for an item.
 fn item<'a>(d: &mut Decoder<'a>) -> Result<&'a [u8], Invalid> {
     let from = d.position();
-    d.skip()?;
-    d.input().get(from..d.position()).ok_or(Invalid)
+    let mut at = from;
+    // Items still to pass over: what an array or map holds is added.
+    let mut pending = 1u64;
+    while pending > 0 {
+        pending -= 1;
+        let head = *d.input().get(at).ok_or(Invalid)?;
+        at += 1;
+        let (major, info) = (head >> 5, head & 0x1f);
+        let argument = match info {
+            0..=23 => u64::from(info),
+            24..=27 => {
+                let end = at + (1 << (info - 24));
+                let bytes = d.input().get(at..end).ok_or(Invalid)?;
+                at = end;
+                bytes.iter().fold(0, |n, &b| n << 8 | u64::from(b))
+            }
+            // Reserved, indefinite length, or `break`.
+            _ => return Err(Invalid),
+        };
+        match major {
+            // A string's bytes.
+            2 | 3 => {
+                let len = usize::try_from(argument).map_err(|_| Invalid)?;
+                at = at.checked_add(len).ok_or(Invalid)?;
+            }
+            4 => pending = pending.checked_add(argument).ok_or(Invalid)?,
+            5 => {
+                let items = argument.checked_mul(2).ok_or(Invalid)?;
+                pending = pending.checked_add(items).ok_or(Invalid)?;
+            }
+            // CTAP2 has no tags.
+            6 => return Err(Invalid),
+            _ => {}
+        }
+    }
+    d.set_position(at);
+    d.input().get(from..at).ok_or(Invalid)
 }
 
 fn uint(item: &[u8]) -> Result<u64, Invalid> {
@@ -424,7 +481,8 @@ impl PinMode {
 
     /// Writes into `out` the request for the YubiKey and returns its length:
     /// without the `uv` option, with `pinUvAuthParam` and its protocol, and all
-    /// else byte for byte. At most 37 bytes longer than `request`.
+    /// else byte for byte. At most 38 bytes longer than `request`: the two
+    /// members take 37, and one more if the map then needs a longer header.
     ///
     /// On an error nothing in `out` is to be sent.
     pub fn rewrite(
