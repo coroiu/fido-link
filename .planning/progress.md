@@ -1,6 +1,6 @@
 # Progress
 
-As of 2026-12-31. The beads board (`bd list`) is the live status.
+As of 2027-01-01. The beads board (`bd list`) is the live status.
 
 ## Built
 - `bridge-core`: CTAPHID, CTAP2 client, cable pairing, Noise session with a rotating pairing secret, companion frame and codec; full-path property tests and fuzzing.
@@ -9,6 +9,7 @@ As of 2026-12-31. The beads board (`bd list`) is the live status.
 - Site: https://coroiu.github.io/fido-link/ (settings and flasher), deployed from `main` by `.github/workflows/pages.yml`.
 - `key-unit-logic` and `emulator` only: TOTP codes (CCID and OATH; no hardware CCID, no time source).
 - `dongle`: FIDO HID device, BLE relay, pairing.
+- PIN on key, `bridge-core` only (`ctap2::pin_mode`, fido-link-81j.36): the `getInfo` and request rewriting. Not wired into the key unit.
 - `emulator`, `fake-yubikey`, `ble-peer` (with a software authenticator), `dev-push`.
 - CI: tests every host crate, the dongle library and `companion-web`, builds both firmwares.
 
@@ -31,7 +32,7 @@ As of 2026-12-31. The beads board (`bd list`) is the live status.
 
 ## Waits on the owner
 - Say when the dongle is available.
-- [PIN on key, amendment 1](decisions/2026-12-31-pin-on-key-amendment.md): proposed, not accepted. Its profiles A and B are tested with `ble-peer serve --no-token` (81j.35), not run with a browser.
+- [PIN on key, amendment 1](decisions/2026-12-31-pin-on-key-amendment.md) is accepted; which `getInfo` profile (A or B) waits for the browser test (81j.3). Its profiles A and B are tested with `ble-peer serve --no-token` (81j.35), not run with a browser.
 - Time source for TOTP codes (fido-link-81j.8, deferred).
 - Secure boot and flash encryption (fido-link-931.7): irreversible, needs approval, spare boards first.
 

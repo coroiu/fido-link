@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use bridge_core::approval;
 use bridge_core::companion::{self, decode_answer, decode_request, DongleCompanion, Inbox};
-use bridge_core::ctap2::{Client, HidTransport, Permissions, Pin, ReportPipe, Transport};
+use bridge_core::ctap2::pin_mode::{rewrite_get_info, Check, PinMode, Profile, RewriteError};
+use bridge_core::ctap2::{Client, HidTransport, Permissions, Pin, ReportPipe, Token, Transport};
 use bridge_core::ctaphid::{
     Command, Exchange, Fragmenter, InitResponse, Packet, Reassembler, Report, Responder,
 };
@@ -241,6 +242,38 @@ impl BulkPipe for Reader {
     }
 }
 
+/// PIN mode for a fake YubiKey, and a token of it.
+fn pin_mode() -> (PinMode, Token) {
+    let mut client = Client::new(Fake::with_pin("1234"), Counter(0));
+    let response = client.transport().handle(&[0x04]);
+    let mut out = [0; 256];
+    let (mode, _) = rewrite_get_info(Profile::A, &response, &mut out).unwrap();
+    let pin = Pin::new("1234").unwrap().hash();
+    let token = client
+        .pin_token(mode.info(), &pin, Permissions::GET_ASSERTION, Some("a.b"))
+        .unwrap();
+    (mode, token)
+}
+
+/// What is sent on is the whole request rewritten, or nothing.
+fn check_pin_mode(mode: &PinMode, token: &Token, request: &[u8]) -> Result<(), TestCaseError> {
+    let check = mode.check(request);
+    let mut out = [0; 1100];
+    match mode.rewrite(request, token, &mut out) {
+        Ok(len) => {
+            prop_assert!(matches!(check, Check::Verify(_)));
+            prop_assert!(len <= request.len() + 37);
+            // It reads as a request that has its `pinUvAuthParam`.
+            prop_assert_eq!(mode.check(&out[..len]), Check::Forward);
+        }
+        Err(RewriteError::TooLarge) => prop_assert!(matches!(check, Check::Verify(_))),
+        Err(RewriteError::NotToBeVerified) => {
+            prop_assert!(matches!(check, Check::Forward | Check::Invalid));
+        }
+    }
+    Ok(())
+}
+
 /// The same cases on every run; `PROPTEST_RNG_SEED` picks others.
 fn config(cases: u32) -> ProptestConfig {
     let mut config = ProptestConfig::with_cases(cases);
@@ -431,6 +464,42 @@ proptest! {
             0x61, b'b', 0x05, 0xa1, 0x62, b'u', b'p', 0xf4];
         damage.apply(&mut data);
         let _ = approval::ctap2(&data);
+    }
+
+    #[test]
+    fn any_requests_in_pin_mode(command in 0u8..4, data in bytes(300)) {
+        let (mode, token) = pin_mode();
+        check_pin_mode(&mode, &token, &data)?;
+        check_pin_mode(&mode, &token, &[&[command], &data[..]].concat())?;
+    }
+
+    #[test]
+    fn damaged_requests_in_pin_mode(make in any::<bool>(), damage in damage()) {
+        let (mode, token) = pin_mode();
+        // `clientDataHash`, the relying party and `options` with `uv`.
+        let mut request = if make {
+            [&[0x01, 0xa3, 0x01, 0x58, 0x20][..], &[5; 32],
+                &[0x02, 0xa1, 0x62, b'i', b'd', 0x63, b'a', b'.', b'b'],
+                &[0x07, 0xa2, 0x62, b'r', b'k', 0xf5, 0x62, b'u', b'v', 0xf5]].concat()
+        } else {
+            [&[0x02, 0xa3, 0x01, 0x63, b'a', b'.', b'b', 0x02, 0x58, 0x20][..], &[5; 32],
+                &[0x05, 0xa1, 0x62, b'u', b'v', 0xf5]].concat()
+        };
+        prop_assert!(matches!(mode.check(&request), Check::Verify(_)));
+        damage.apply(&mut request);
+        check_pin_mode(&mode, &token, &request)?;
+    }
+
+    #[test]
+    fn damaged_get_info_in_pin_mode(damage in damage(), noise in bytes(200)) {
+        let mut response = Fake::with_pin("1234").handle(&[0x04]);
+        damage.apply(&mut response);
+        for response in [response, noise.clone(), [&[0], &noise[..]].concat()] {
+            let mut out = [0; 512];
+            if let Some((_, len)) = rewrite_get_info(Profile::A, &response, &mut out) {
+                prop_assert!(len <= response.len() + 4);
+            }
+        }
     }
 
     /// Everything the key unit reads from the YubiKey while managing it.

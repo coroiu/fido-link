@@ -13,6 +13,7 @@ use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use minicbor::data::Type;
 use minicbor::{Decoder, Encoder};
+use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use p256::{PublicKey, SecretKey};
 use sha2::{Digest, Sha256};
@@ -50,6 +51,15 @@ pub struct Token {
     rp_id: Option<String>,
 }
 
+/// A credential made with `makeCredential`.
+pub struct Passkey {
+    pub rp_id: String,
+    pub id: [u8; 32],
+    pub key: SigningKey,
+    /// `CredRandomWithUV` and `CredRandomWithoutUV` of `hmac-secret`.
+    pub random: [[u8; 32]; 2],
+}
+
 pub enum Cursor {
     None,
     Rps(VecDeque<String>),
@@ -63,6 +73,8 @@ pub struct Fake {
     pub cred_mgmt: bool,
     pub min_pin_length: u64,
     pub force_pin_change: bool,
+    pub make_cred_uv_not_rqd: bool,
+    pub passkeys: Vec<Passkey>,
     pub empty_list_is_ok: bool,
     pub pin: Option<Vec<u8>>,
     pub retries: u64,
@@ -84,6 +96,8 @@ impl Fake {
             cred_mgmt: true,
             min_pin_length: 4,
             force_pin_change: false,
+            make_cred_uv_not_rqd: false,
+            passkeys: Vec::new(),
             empty_list_is_ok: false,
             pin: None,
             retries: MAX_RETRIES,
@@ -133,6 +147,10 @@ impl Fake {
                 self.log.push((command, 0));
                 Ok(self.get_info())
             }
+            0x01 | 0x02 => {
+                self.log.push((command, 0));
+                self.credential(command, body)
+            }
             0x06 => self.client_pin(body),
             0x07 => {
                 self.log.push((command, 0));
@@ -172,27 +190,27 @@ impl Fake {
             .str("hmac-secret")
             .unwrap();
         e.u8(3).unwrap().bytes(&[0xaa; 16]).unwrap();
-        e.u8(4).unwrap().map(3).unwrap();
+        // Text keys in canonical order: shorter first.
+        let cred_mgmt = !self.preview && self.cred_mgmt;
+        let options = 3 + u64::from(cred_mgmt) + u64::from(self.make_cred_uv_not_rqd);
+        e.u8(4).unwrap().map(options).unwrap();
         e.str("rk").unwrap().bool(true).unwrap();
+        if cred_mgmt {
+            e.str("credMgmt").unwrap().bool(true).unwrap();
+        }
         e.str("clientPin")
             .unwrap()
             .bool(self.pin.is_some())
             .unwrap();
-        if self.preview {
-            e.str("credentialMgmtPreview").unwrap().bool(true).unwrap();
-        } else {
+        if !self.preview {
             e.str("pinUvAuthToken").unwrap().bool(true).unwrap();
         }
-        // `credMgmt` is a second map entry only newer keys have.
-        let mut out = e.into_writer();
-        if !self.preview && self.cred_mgmt {
-            let options = out.iter().position(|&b| b == 0xa3).unwrap();
-            out[options] = 0xa4;
-            let mut extra = Enc::new(Vec::new());
-            extra.str("credMgmt").unwrap().bool(true).unwrap();
-            out.extend(extra.into_writer());
+        if self.make_cred_uv_not_rqd {
+            e.str("makeCredUvNotRqd").unwrap().bool(true).unwrap();
         }
-        let mut e = Enc::new(out);
+        if self.preview {
+            e.str("credentialMgmtPreview").unwrap().bool(true).unwrap();
+        }
         if protocols {
             e.u8(6).unwrap().array(self.protocols.len() as u64).unwrap();
             for &p in &self.protocols {
@@ -295,6 +313,8 @@ impl Fake {
         self.retries -= 1;
         if Some(hash) != self.pin.as_deref() {
             self.mismatches += 1;
+            // A new agreement key (section 6.5.5.7.2).
+            self.key = SecretKey::from_slice(&sha(&self.key.to_bytes())).unwrap();
             return Err(match (self.retries, self.mismatches) {
                 (0, _) => 0x32,
                 (_, 3) => 0x34,
@@ -318,6 +338,111 @@ impl Fake {
         self.pin = Some(sha(pin.as_bytes())[..16].to_vec());
         self.retries = MAX_RETRIES;
         Ok(())
+    }
+
+    /// `makeCredential` and `getAssertion` with ES256, packed self attestation
+    /// and `hmac-secret`.
+    fn credential(&mut self, command: u8, body: &[u8]) -> Result<Vec<u8>, u8> {
+        let make = command == 0x01;
+        let r = Request::parse(make, body);
+        let mut verified = false;
+        if let Some(auth) = &r.auth {
+            let protocol = r.protocol.ok_or(0x14)?;
+            let token = self.token.as_ref().ok_or(0x33)?;
+            let len = if protocol == 1 { 16 } else { 32 };
+            let permission = if make { 0x01 } else { 0x02 };
+            if auth[..] != hmac(&token.bytes, &r.client_data_hash)[..len]
+                || token.permissions & permission == 0
+                || token.rp_id.as_ref().is_some_and(|id| *id != r.rp_id)
+            {
+                return Err(0x33);
+            }
+            verified = true;
+        } else if r.uv {
+            // No built-in user verification here.
+            return Err(0x2c);
+        } else if make && self.pin.is_some() && (r.rk || !self.make_cred_uv_not_rqd) {
+            return Err(0x36);
+        }
+        let mut flags = 0x01 | if verified { 0x04 } else { 0 };
+        let mut extensions = Vec::new();
+        let index = if make {
+            let seed = sha(&[&[self.passkeys.len() as u8], r.rp_id.as_bytes()].concat());
+            self.passkeys.push(Passkey {
+                rp_id: r.rp_id.clone(),
+                id: seed,
+                key: SigningKey::from_slice(&sha(&seed)).unwrap(),
+                random: [sha(b"with uv"), sha(b"without uv")],
+            });
+            if r.hmac_secret_wanted {
+                let mut e = Enc::new(Vec::new());
+                e.map(1).unwrap();
+                e.str("hmac-secret").unwrap().bool(true).unwrap();
+                extensions = e.into_writer();
+            }
+            self.passkeys.len() - 1
+        } else {
+            let index = self
+                .passkeys
+                .iter()
+                .position(|p| p.rp_id == r.rp_id)
+                .ok_or(0x2e)?;
+            if let Some(salts) = &r.hmac_secret {
+                let secret = Secret::new(salts.protocol, &self.key, &salts.key);
+                secret.verify(&salts.encrypted, &salts.auth)?;
+                let random = self.passkeys[index].random[usize::from(!verified)];
+                let output: Vec<u8> = secret
+                    .decrypt(&salts.encrypted)?
+                    .chunks(32)
+                    .flat_map(|salt| hmac(&random, salt))
+                    .collect();
+                let mut e = Enc::new(Vec::new());
+                e.map(1).unwrap();
+                e.str("hmac-secret").unwrap();
+                e.bytes(&secret.encrypt(&output)).unwrap();
+                extensions = e.into_writer();
+            }
+            index
+        };
+        flags |= if extensions.is_empty() { 0 } else { 0x80 };
+        flags |= if make { 0x40 } else { 0 };
+        let passkey = &self.passkeys[index];
+        let mut data = sha(r.rp_id.as_bytes()).to_vec();
+        data.push(flags);
+        data.extend(1u32.to_be_bytes());
+        if make {
+            let point = passkey.key.verifying_key().to_encoded_point(false);
+            data.extend([0xaa; 16]);
+            data.extend(32u16.to_be_bytes());
+            data.extend(passkey.id);
+            let mut e = Enc::new(Vec::new());
+            e.map(5).unwrap();
+            e.u8(1).unwrap().u8(2).unwrap();
+            e.u8(3).unwrap().i8(-7).unwrap();
+            e.i8(-1).unwrap().u8(1).unwrap();
+            e.i8(-2).unwrap().bytes(point.x().unwrap()).unwrap();
+            e.i8(-3).unwrap().bytes(point.y().unwrap()).unwrap();
+            data.extend(e.into_writer());
+        }
+        data.extend(extensions);
+        let signature: Signature = passkey.key.sign(&[&data[..], &r.client_data_hash].concat());
+        let signature = signature.to_der();
+        let mut e = Enc::new(Vec::new());
+        e.map(3).unwrap();
+        if make {
+            e.u8(1).unwrap().str("packed").unwrap();
+            e.u8(2).unwrap().bytes(&data).unwrap();
+            e.u8(3).unwrap().map(2).unwrap();
+            e.str("alg").unwrap().i8(-7).unwrap();
+            e.str("sig").unwrap().bytes(signature.as_bytes()).unwrap();
+        } else {
+            e.u8(1).unwrap().map(2).unwrap();
+            e.str("id").unwrap().bytes(&passkey.id).unwrap();
+            e.str("type").unwrap().str("public-key").unwrap();
+            e.u8(2).unwrap().bytes(&data).unwrap();
+            e.u8(3).unwrap().bytes(signature.as_bytes()).unwrap();
+        }
+        Ok(e.into_writer())
     }
 
     fn manage(&mut self, command: u8, body: &[u8]) -> Result<Vec<u8>, u8> {
@@ -471,6 +596,100 @@ fn canonical(d: &mut Decoder<'_>, depth: usize) {
     }
 }
 
+/// The `hmac-secret` input of a `getAssertion`.
+struct Salts {
+    key: [u8; 65],
+    encrypted: Vec<u8>,
+    auth: Vec<u8>,
+    protocol: u8,
+}
+
+#[derive(Default)]
+struct Request {
+    client_data_hash: Vec<u8>,
+    rp_id: String,
+    uv: bool,
+    rk: bool,
+    auth: Option<Vec<u8>>,
+    protocol: Option<u8>,
+    hmac_secret_wanted: bool,
+    hmac_secret: Option<Salts>,
+}
+
+impl Request {
+    fn parse(make: bool, body: &[u8]) -> Self {
+        let mut d = Decoder::new(body);
+        let mut r = Self::default();
+        let (hash, extensions, options, auth, protocol) = if make {
+            (1, 6, 7, 8, 9)
+        } else {
+            (2, 4, 5, 6, 7)
+        };
+        for _ in 0..d.map().unwrap().unwrap() {
+            let key = d.u8().unwrap();
+            if key == hash {
+                r.client_data_hash = d.bytes().unwrap().to_vec();
+            } else if make && key == 2 {
+                for _ in 0..d.map().unwrap().unwrap() {
+                    if d.str().unwrap() == "id" {
+                        r.rp_id = d.str().unwrap().into();
+                    } else {
+                        d.skip().unwrap();
+                    }
+                }
+            } else if !make && key == 1 {
+                r.rp_id = d.str().unwrap().into();
+            } else if key == extensions {
+                for _ in 0..d.map().unwrap().unwrap() {
+                    if d.str().unwrap() != "hmac-secret" {
+                        d.skip().unwrap();
+                    } else if make {
+                        r.hmac_secret_wanted = d.bool().unwrap();
+                    } else {
+                        r.hmac_secret = Some(salts(&mut d));
+                    }
+                }
+            } else if key == options {
+                for _ in 0..d.map().unwrap().unwrap() {
+                    match d.str().unwrap() {
+                        "uv" => r.uv = d.bool().unwrap(),
+                        "rk" => r.rk = d.bool().unwrap(),
+                        _ => d.skip().unwrap(),
+                    }
+                }
+            } else if key == auth {
+                r.auth = Some(d.bytes().unwrap().to_vec());
+            } else if key == protocol {
+                r.protocol = Some(d.u8().unwrap());
+            } else {
+                d.skip().unwrap();
+            }
+        }
+        r
+    }
+}
+
+fn salts(d: &mut Decoder<'_>) -> Salts {
+    let len = d.map().unwrap().unwrap();
+    assert_eq!(d.u8().unwrap(), 1);
+    let key = cose(d);
+    assert_eq!(d.u8().unwrap(), 2);
+    let encrypted = d.bytes().unwrap().to_vec();
+    assert_eq!(d.u8().unwrap(), 3);
+    let auth = d.bytes().unwrap().to_vec();
+    let mut protocol = 1;
+    if len == 4 {
+        assert_eq!(d.u8().unwrap(), 4);
+        protocol = d.u8().unwrap();
+    }
+    Salts {
+        key,
+        encrypted,
+        auth,
+        protocol,
+    }
+}
+
 #[derive(Default)]
 struct Params {
     protocol: Option<u8>,
@@ -553,20 +772,22 @@ fn cose(d: &mut Decoder<'_>) -> [u8; 65] {
     point
 }
 
-fn hmac(key: &[u8], message: &[u8]) -> [u8; 32] {
+pub fn hmac(key: &[u8], message: &[u8]) -> [u8; 32] {
     let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).unwrap();
     mac.update(message);
     mac.finalize().into_bytes().into()
 }
 
-struct Secret {
+/// One side of a PIN/UV auth protocol's shared secret. Both sides derive the
+/// same, so a test can stand in for the computer with it.
+pub struct Secret {
     protocol: u8,
     hmac_key: [u8; 32],
     aes_key: [u8; 32],
 }
 
 impl Secret {
-    fn new(protocol: u8, key: &SecretKey, peer: &[u8; 65]) -> Self {
+    pub fn new(protocol: u8, key: &SecretKey, peer: &[u8; 65]) -> Self {
         let peer = PublicKey::from_sec1_bytes(peer).expect("point off the curve");
         let z = p256::ecdh::diffie_hellman(key.to_nonzero_scalar(), peer.as_affine());
         let z = z.raw_secret_bytes();
@@ -583,7 +804,12 @@ impl Secret {
         }
     }
 
-    fn verify(&self, message: &[u8], tag: &[u8]) -> Result<(), u8> {
+    pub fn authenticate(&self, message: &[u8]) -> Vec<u8> {
+        let len = if self.protocol == 1 { 16 } else { 32 };
+        hmac(&self.hmac_key, message)[..len].to_vec()
+    }
+
+    pub fn verify(&self, message: &[u8], tag: &[u8]) -> Result<(), u8> {
         let len = if self.protocol == 1 { 16 } else { 32 };
         if tag == &hmac(&self.hmac_key, message)[..len] {
             Ok(())
@@ -592,7 +818,7 @@ impl Secret {
         }
     }
 
-    fn encrypt(&self, plaintext: &[u8]) -> Vec<u8> {
+    pub fn encrypt(&self, plaintext: &[u8]) -> Vec<u8> {
         let iv = if self.protocol == 1 {
             [0; 16]
         } else {
@@ -607,7 +833,7 @@ impl Secret {
         }
     }
 
-    fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>, u8> {
+    pub fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>, u8> {
         let (iv, data) = if self.protocol == 1 {
             ([0; 16], ciphertext)
         } else {

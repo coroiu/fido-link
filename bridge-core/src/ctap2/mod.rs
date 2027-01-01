@@ -9,6 +9,7 @@
 //! - [`Transport`]: one `CTAPHID_CBOR` transaction. [`HidTransport`] does it
 //!   over [`Exchange`](crate::ctaphid::Exchange) and a [`ReportPipe`].
 //! - [`Pin`], [`PinHash`], [`Token`]: secrets, wiped on drop and never printed.
+//! - [`pin_mode`]: what PIN on key changes in the computer's requests.
 //!
 //! Randomness is injected as [`Entropy`](crate::link::Entropy).
 //!
@@ -28,6 +29,7 @@ mod client;
 mod credential;
 mod info;
 mod pin;
+pub mod pin_mode;
 mod transport;
 
 pub use client::{Client, PinRetries, REQUEST_LEN};
@@ -56,6 +58,7 @@ impl Status {
     pub const NO_CREDENTIALS: Self = Self(0x2e);
     pub const USER_ACTION_TIMEOUT: Self = Self(0x2f);
     pub const NOT_ALLOWED: Self = Self(0x30);
+    pub const REQUEST_TOO_LARGE: Self = Self(0x39);
     /// Wrong PIN; [`Client::pin_retries`] says how many tries are left.
     pub const PIN_INVALID: Self = Self(0x31);
     /// No tries left: only a reset helps.

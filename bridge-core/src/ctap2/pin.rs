@@ -166,13 +166,13 @@ impl Token {
         self.protocol
     }
 
-    /// The token itself, for PIN on key mode to pass to the computer.
-    pub fn expose(&self) -> &[u8] {
+    /// Private: a token does not leave the key unit.
+    fn bytes(&self) -> &[u8] {
         &self.bytes[..self.len]
     }
 
     pub(crate) fn authenticate(&self, parts: &[&[u8]]) -> Tag {
-        authenticate(self.protocol, self.expose(), parts)
+        authenticate(self.protocol, self.bytes(), parts)
     }
 }
 
@@ -441,7 +441,7 @@ mod tests {
         assert_eq!(secret.authenticate(&[&out[..len]]).as_bytes(), tag);
 
         let token = secret.decrypt_token(token_enc).unwrap();
-        assert!(token.expose().iter().copied().eq(0x80..=0x9f));
+        assert!(token.bytes().iter().copied().eq(0x80..=0x9f));
     }
 
     #[test]

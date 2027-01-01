@@ -1,6 +1,6 @@
 # PIN on key, amendment 1: verify inside the request, hand out no token
 
-Status: Proposed (Ada, 2026-12-31). Not built. Amends [PIN on key](2026-12-31-pin-on-key.md). Beads fido-link-81j.4, fido-link-81j.3.
+Status: Accepted (2027-01-01; proposed by Ada, 2026-12-31). Built: the `bridge-core` functions (`ctap2::pin_mode`) only. Amends [PIN on key](2026-12-31-pin-on-key.md). Beads fido-link-81j.4, fido-link-81j.3.
 
 Browser behaviour below is read from source or the CTAP 2.1 specification, not run. The browser test (81j.3) picks the branch in section 7.
 
