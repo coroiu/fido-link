@@ -1,6 +1,6 @@
 # PIN on key, amendment 1: verify inside the request, hand out no token
 
-Status: Proposed (Ada, 2026-12-31). Not built. Amends [PIN on key](2026-12-31-pin-on-key.md). Beads fido-link-81j.4, fido-link-81j.3.
+Status: Accepted (2027-01-01; proposed by Ada, 2026-12-31). Built: the `bridge-core` functions (`ctap2::pin_mode`) only. Amends [PIN on key](2026-12-31-pin-on-key.md). Beads fido-link-81j.4, fido-link-81j.3.
 
 Browser behaviour below is read from source or the CTAP 2.1 specification, not run. The browser test (81j.3) picks the branch in section 7.
 
@@ -44,7 +44,7 @@ Rewritten only if the YubiKey has `clientPin:true`, has no `uv` of its own and n
 | options `pinUvAuthToken`, `credMgmt`, `credentialMgmtPreview`, `authnrCfg`, `setMinPINLength` | remove: they need a token the computer cannot get |
 | options `clientPin` | **omit** (section 4) |
 | versions | remove `FIDO_2_1`: section 9 requires `pinUvAuthToken` with it |
-| `maxMsgSize` | minus 40, for the 37 bytes added to a request. If that falls below 1024, leave it and answer a request that no longer fits with `REQUEST_TOO_LARGE` |
+| `maxMsgSize` | minus 40, for the 38 bytes a request can grow by. If that falls below 1024, leave it and answer a request that no longer fits with `REQUEST_TOO_LARGE` |
 | everything else, `pinUvAuthProtocols` and `extensions` included | byte for byte |
 
 Cost of dropping `FIDO_2_1`: Chromium stops reporting that a credential is not discoverable, and its "touch to pick this key" becomes a dummy registration for `.dummy`, which the key unit would ask about. If the test shows trouble, repeat it with `FIDO_2_1` left in.
@@ -139,7 +139,7 @@ Nothing here needs a board.
 **`bridge-core`**: extend `fake_authenticator` with `makeCredential`, `getAssertion`, `hmac-secret` and a new agreement key after a wrong PIN.
 
 1. `getInfo` rewrite against replies of a CTAP 2.1 and a 2.1-preview YubiKey: exact bytes; canonical; untouched members identical. Unchanged for: no PIN set, own `uv`, forced PIN change, malformed.
-2. Request rewrite: every row of section 5; protocols one and two; `options` dropped when empty; unknown members and extensions kept byte for byte; growth at most 37.
+2. Request rewrite: every row of section 5; protocols one and two; `options` dropped when empty; unknown members and extensions kept byte for byte; growth at most 38.
 3. The fake accepts the rewritten request, sets the UV flag, and the signature verifies over the reply as passed on.
 4. `hmac-secret` through the bridge decrypts with the computer's secret, and the output is the same as without PIN mode. This is the test that branch C cannot pass.
 5. Token scope: `mc` or `ga` and the RP ID, checked on the fake; `getPinToken` on the preview key.

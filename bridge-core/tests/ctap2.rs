@@ -1,3 +1,4 @@
+#[allow(dead_code)]
 mod fake_authenticator;
 
 use std::collections::VecDeque;
@@ -138,7 +139,8 @@ fn set_change_and_use_a_pin() {
             .pin_token(&info, &pin(&long).hash(), CM, None)
             .unwrap();
         assert_eq!(got.protocol(), protocol);
-        assert_eq!(got.expose(), client.transport().token_bytes().unwrap());
+        // The authenticator accepts it, so both hold the same token.
+        client.credentials_metadata(&info, &got).unwrap();
         assert_eq!(client.transport().token_scope(), Some((0x04, None)));
     }
 }

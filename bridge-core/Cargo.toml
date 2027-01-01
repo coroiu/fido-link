@@ -25,6 +25,7 @@ zeroize = { version = "1", default-features = false }
 # holds the parsers of what the YubiKey says.
 [dev-dependencies]
 key-unit-logic = { path = "../key-unit-logic" }
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
 cbc = { version = "0.1", features = ["alloc"] }
 minicbor = { version = "2", features = ["alloc"] }
