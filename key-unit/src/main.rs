@@ -195,6 +195,13 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
     app::show_boot(&mut screen, reset, pmu, pmu_init);
     watchdog.feed()?;
 
+    // Its stack is taken now: the radios leave no block that large. Without it
+    // only the YubiKey menu is lost.
+    stack::log_heap("boot");
+    let jobs = manage::Runner::spawn()
+        .map_err(|e| error!("no thread for YubiKey jobs: {e}"))
+        .ok();
+
     // Developer mode carries only logs and updates, so its failure is not
     // fatal. A new image that cannot start it is rolled back.
     // What is left of forgetting a pairing, before anything has NVS open.
@@ -282,6 +289,8 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
     if let Err(e) = ble::start() {
         error!("BLE task not started: {e}");
     }
+    // The radios allocate more as they connect: see the job's line too.
+    stack::log_heap("radios started");
 
     // The side button's two ends on GPIO12 and GPIO16, developer mode on BOOT,
     // which only selects download mode while the chip is being reset.
@@ -303,6 +312,7 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
         backlight,
         light,
         net,
+        jobs,
         job: None,
         sleep: None,
     };
@@ -373,6 +383,8 @@ struct Board {
     light: Ltr553<Bus>,
     /// The network thread is running.
     net: bool,
+    /// `None` if its thread could not be made.
+    jobs: Option<manage::Runner>,
     /// The YubiKey menu job running.
     job: Option<manage::Worker>,
     /// Sleep after this pass, to be woken by these.
@@ -412,8 +424,9 @@ impl Platform for Board {
 
     fn manage_start(&mut self, channel: u32, job: Job) -> Result<(), String> {
         let port = self.usb.port().ok_or("USB host not running")?;
-        let worker = manage::Worker::start(port, channel, job, self.net);
-        self.job = Some(worker.map_err(|e| e.to_string())?);
+        let jobs = self.jobs.as_ref().ok_or("no memory at boot")?;
+        let worker = jobs.start(port, channel, job, self.net);
+        self.job = Some(worker.ok_or("job thread gone")?);
         Ok(())
     }
 

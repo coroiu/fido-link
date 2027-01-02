@@ -1,5 +1,5 @@
-//! Stack high-water marks, logged for sizing the stacks on hardware: how many
-//! bytes of a task's stack have never been used.
+//! Memory numbers, logged for sizing on hardware: stack high-water marks (how
+//! many bytes of a task's stack have never been used) and the internal heap.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -32,4 +32,18 @@ impl Watch {
             info!("stack {}: {free} of {} bytes unused", self.name, self.size);
         }
     }
+}
+
+/// Logs what is left of internal memory, which stacks and the radios share.
+pub fn log_heap(at: &str) {
+    let caps = sys::MALLOC_CAP_INTERNAL | sys::MALLOC_CAP_8BIT;
+    // SAFETY: no preconditions; these only read the allocator's counters.
+    let (free, largest, lowest) = unsafe {
+        (
+            sys::heap_caps_get_free_size(caps),
+            sys::heap_caps_get_largest_free_block(caps),
+            sys::heap_caps_get_minimum_free_size(caps),
+        )
+    };
+    info!("heap at {at}: {free} bytes free, largest block {largest}, lowest so far {lowest}");
 }

@@ -311,8 +311,10 @@ board awake until 5V is switched on again or the board is reset.
 ## Known gaps
 
 - The YubiKey menu job runs on its own thread, not watched by the watchdog; the
-  control loop gives up on it after 60 s. Its stack use is unmeasured (32 KB;
-  see the checklist).
+  control loop gives up on it after 60 s. Its stack use is unmeasured (32 KB,
+  taken at boot; see the checklist).
+- Internal memory is tight with WiFi and Bluetooth both up (PSRAM is off). The
+  log says what is left: `heap at boot`, `radios started` and `YubiKey job`.
 - A USB host that keeps running but misses a removal is not noticed: the tasks
   still report. The idle limit switches 5V off only once the computer has also
   been quiet for 2 minutes: each request it goes on sending restarts the time,
