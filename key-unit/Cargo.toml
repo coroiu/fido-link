@@ -34,4 +34,10 @@ opt-level = "z"
 [profile.release]
 opt-level = "s"
 
+# Renders every animation frame.
+[profile.release.package.key-unit-logic]
+opt-level = 2
+[profile.release.package.libm]
+opt-level = 3
+
 [workspace]
