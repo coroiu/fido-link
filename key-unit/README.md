@@ -328,10 +328,10 @@ board awake until 5V is switched on again or the board is reset.
   control loop gives up on it after 60 s. Its stack use is unmeasured (32 KB;
   see the checklist).
 - Internal memory is tight with WiFi and Bluetooth both up (PSRAM is off). The
-  job thread is made once the network is listening (or after 30 s, except on
-  trial), and again on use if that failed; with WiFi and Bluetooth up there may
-  be no room for it. The log says what is left (`heap at ...`, repeated once
-  WiFi is up, and in each `alive` line).
+  job thread is made at boot, after WiFi has started and before Bluetooth.
+  About 40 KB should then be left with both up, for the USB host's tasks and the
+  rest (worked out, not measured). The log says what is left (`heap at ...`,
+  repeated once WiFi is up, and in each `alive` line).
 - A USB host that keeps running but misses a removal is not noticed: the tasks
   still report. The idle limit switches 5V off only once the computer has also
   been quiet for 2 minutes: each request it goes on sending restarts the time,

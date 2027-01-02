@@ -88,10 +88,6 @@ const LIGHT_TIMEOUT: Duration = Duration::from_millis(30);
 /// A hung image on trial is reset after the control loop's own deadline.
 const TRIAL_BACKSTOP: Duration = Duration::from_secs(60);
 
-/// How long after boot the network may take before the YubiKey job thread is
-/// made anyway. An image on trial waits for the network instead.
-const NETWORK_WAIT: Duration = Duration::from_secs(30);
-
 /// The running image needs no more confirming.
 static CONFIRMED: AtomicBool = AtomicBool::new(false);
 
@@ -290,6 +286,16 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
         woken_by,
     };
 
+    // Its stack is taken between the radios: WiFi has what it takes to start,
+    // and Bluetooth leaves no block that large. Also on trial, so that an image
+    // where the rest does not fit is not kept. Without it only the YubiKey menu
+    // is lost.
+    stack::log_heap("before job thread");
+    let jobs = manage::Runner::spawn()
+        .map_err(|e| error!("no thread for YubiKey jobs: {e}"))
+        .ok();
+    stack::log_heap("after job thread");
+
     // Not fatal: the key unit's own functions work without the radio.
     if let Err(e) = ble::start() {
         error!("BLE task not started: {e}");
@@ -315,14 +321,12 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
         backlight,
         light,
         net,
-        trial: running.trial,
-        jobs: None,
+        jobs,
         job: None,
         sleep: None,
     };
     let mut app = App::new(pmu, &mut screen, boot);
     let mut slow = SlowPass::default();
-    let mut jobs_due = true;
     let mut report_due = net;
 
     loop {
@@ -340,13 +344,6 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
         }
         if !contact {
             app.touch_lost();
-        }
-        // Not before the network is up or has had its time: the job thread's
-        // stack must not be what WiFi lacks. Before a trial image is confirmed,
-        // so that one where it is cannot be kept.
-        if jobs_due && hardware.network_settled() {
-            jobs_due = false;
-            hardware.spawn_jobs();
         }
         // What was logged before the network was up may be lost.
         if report_due && dev_net::state().listening {
@@ -403,33 +400,12 @@ struct Board {
     light: Ltr553<Bus>,
     /// The network thread is running.
     net: bool,
-    /// This image booted on trial.
-    trial: bool,
-    /// `None` until the network has settled, or if its thread could not be
-    /// made.
+    /// `None` if its thread could not be made.
     jobs: Option<manage::Runner>,
     /// The YubiKey menu job running.
     job: Option<manage::Worker>,
     /// Sleep after this pass, to be woken by these.
     sleep: Option<Vec<Button>>,
-}
-
-impl Board {
-    /// The network is listening, is not wanted, or has had its time. On trial
-    /// there is no time limit: without the network the image is rolled back.
-    fn network_settled(&self) -> bool {
-        !self.net
-            || dev_net::state().listening
-            || ((!self.trial || confirmed()) && uptime() >= NETWORK_WAIT)
-    }
-
-    fn spawn_jobs(&mut self) {
-        stack::log_heap("before job thread");
-        self.jobs = manage::Runner::spawn()
-            .map_err(|e| error!("no thread for YubiKey jobs: {e}"))
-            .ok();
-        stack::log_heap("after job thread");
-    }
 }
 
 impl Platform for Board {
@@ -465,13 +441,7 @@ impl Platform for Board {
 
     fn manage_start(&mut self, channel: u32, job: Job) -> Result<(), String> {
         let port = self.usb.port().ok_or("USB host not running")?;
-        if self.jobs.is_none() {
-            if !self.network_settled() {
-                return Err("WiFi starting: retry".into());
-            }
-            self.spawn_jobs();
-        }
-        let jobs = self.jobs.as_ref().ok_or("no memory")?;
+        let jobs = self.jobs.as_ref().ok_or("no memory at boot")?;
         let worker = jobs.start(port, channel, job, self.net);
         self.job = Some(worker.ok_or("job thread gone")?);
         Ok(())
