@@ -368,14 +368,14 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
     }
 }
 
-/// What drawing the pixel art costs, logged every [`Timing::PERIOD`] in which
-/// something was drawn. Only the worst of each, so that the log does not follow
-/// what is typed on the screen.
+/// What drawing the animations costs, logged every [`Timing::PERIOD`] in which
+/// one was drawn. Menu and prompt frames are left out ([`Stats`]), so that the
+/// log does not follow what is typed on the screen.
 #[derive(Default)]
 struct Timing {
     drawn: Stats,
     /// From reading a finger landing or lifting to the end of the pass that
-    /// drew after it. The wait for the poll before it is not in this.
+    /// drew an animation after it, as leaving the menu does. The wait for the poll before it is not in this.
     touch: Duration,
     due: Duration,
 }
@@ -394,7 +394,7 @@ impl Timing {
         self.drawn.slowest_small = self.drawn.slowest_small.max(pass.slowest_small);
         if now >= self.due && self.drawn.frames > 0 {
             info!(
-                "draw: {} frames, slowest full redraw {} ms, animation pass {} ms, touch to draw {} ms",
+                "draw: {} animation frames, slowest full redraw {} ms, animation pass {} ms, touch to draw {} ms",
                 self.drawn.frames,
                 self.drawn.slowest_large.as_millis(),
                 self.drawn.slowest_small.as_millis(),

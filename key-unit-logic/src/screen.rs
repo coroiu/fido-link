@@ -38,7 +38,10 @@ pub enum Line {
     Detail,
 }
 
-/// What drawing pixel art has cost since [`Screen::take_stats`].
+/// What drawing the animations has cost since [`Screen::take_stats`]. Only
+/// [`Screen::show_scene`] and [`Screen::show_live`] are counted: menus and
+/// prompts redraw on key presses, and this is logged, so their frames would
+/// give away such things as the length of a PIN.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Stats {
     /// Frames that sent something to the panel.
@@ -179,20 +182,26 @@ where
     /// Draws a frame of pixel art in place of the status screen. Text set
     /// meanwhile is kept for [`Screen::show_status`].
     pub fn show_scene(&mut self, scene: Scene, tick: u32) {
-        self.show_frame(|frame| frame.render(scene, tick));
+        self.paint(true, |frame| frame.render(scene, tick));
     }
 
     /// [`Screen::show_scene`] for what is really going on.
     pub fn show_live(&mut self, shot: Shot) {
-        self.show_frame(|frame| {
+        self.paint(true, |frame| {
             frame.render_live(shot.scene, shot.tick, shot.done, shot.powered);
         });
     }
 
     /// [`Screen::show_scene`] for anything drawn on the pixel grid. `draw` must
     /// cover the whole frame, and leave
-    /// the top [`bar::ROWS`](crate::bar::ROWS) rows to the status bar.
+    /// the top [`bar::ROWS`](crate::bar::ROWS) rows to the status bar. Not
+    /// counted in [`Stats`].
     pub fn show_frame(&mut self, draw: impl FnOnce(&mut Frame)) {
+        self.paint(false, draw);
+    }
+
+    /// Draws one frame of pixel art, counting it in [`Stats`] if `animation`.
+    fn paint(&mut self, animation: bool, draw: impl FnOnce(&mut Frame)) {
         if !self.art {
             self.art = true;
             self.drawn_valid = false;
@@ -205,6 +214,7 @@ where
         }
         match self.draw_frame() {
             Ok(0) => {}
+            Ok(_) if !animation => {}
             Ok(sent) => {
                 self.stats.frames += 1;
                 let took = clock
@@ -377,5 +387,18 @@ mod tests {
         screen.show_scene(Scene::Idle, 0);
         assert_eq!(screen.take_stats().frames, 1);
         assert_eq!(screen.take_stats(), Stats::default());
+    }
+
+    #[test]
+    fn menu_and_prompt_frames_are_not_counted() {
+        let mut screen = screen();
+        // As a PIN pad does on each digit.
+        for ink in [Ink::Ok, Ink::Bad, Ink::Gold] {
+            screen.show_frame(|frame| frame.fill(ink));
+        }
+        assert_eq!(screen.take_stats(), Stats::default());
+        // The animation that follows is.
+        screen.show_scene(Scene::Idle, 0);
+        assert_eq!(screen.take_stats().frames, 1);
     }
 }
