@@ -311,10 +311,12 @@ impl Frame {
         }
     }
 
-    /// The home screen's footer while 5V is off.
+    /// The home screen's footer while 5V is off. Kept off the last rows,
+    /// where the panel's edge would hide part of it.
     fn how_to_power(&mut self) {
-        self.text("SIDE BUTTON", 149, Ink::Text, 1);
-        self.text("FOR 5V ON", 155, Ink::Text, 1);
+        self.rect(0, 146, 74, 14, Ink::Ground);
+        self.text("SIDE BUTTON", 147, Ink::Text, 1);
+        self.text("FOR 5V ON", 153, Ink::Text, 1);
     }
 
     /// Fills the whole frame.
@@ -643,6 +645,41 @@ mod tests {
         for tick in 0..100 {
             // They start at row 90 and reach 0.55 * 46 rows.
             assert_eq!(count(&frame(Scene::Searching, tick), Ink::Reply, 47..64), 0);
+        }
+    }
+
+    /// Rows at the bottom that text has to stay out of.
+    const MARGIN: usize = 2;
+
+    #[test]
+    fn the_caption_that_says_how_to_switch_5v_on_fits() {
+        let mut alone = Frame::new();
+        alone.text("SIDE BUTTON", 0, Ink::Text, 1);
+        alone.text("FOR 5V ON", 6, Ink::Text, 1);
+        let whole = count(&alone, Ink::Text, 0..HEIGHT);
+        for scene in [Scene::Idle, Scene::Searching] {
+            let mut frame = Frame::new();
+            frame.render_live(scene, 0, None, false);
+            assert_eq!(count(&frame, Ink::Text, 146..HEIGHT - MARGIN), whole);
+            assert_eq!(count(&frame, Ink::Text, HEIGHT - MARGIN..HEIGHT), 0);
+        }
+    }
+
+    #[test]
+    fn no_scene_draws_up_to_the_bottom_edge() {
+        let mut frame = Frame::new();
+        for scene in Scene::ALL {
+            for tick in 0..200 {
+                for powered in [false, true] {
+                    frame.render_live(scene, tick, None, powered);
+                    for y in HEIGHT - MARGIN..HEIGHT {
+                        let behind = [Ink::Bg, Ink::Ground, Ink::Star];
+                        assert!(frame.row(y).iter().all(|ink| behind.contains(ink)));
+                    }
+                }
+                frame.render(scene, tick);
+                assert_eq!(count(&frame, Ink::Text, HEIGHT - MARGIN..HEIGHT), 0);
+            }
         }
     }
 
