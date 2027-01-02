@@ -30,7 +30,7 @@ fn check(what: &str, result: Result<(), EspError>) {
 }
 
 /// The button that woke the board, from the latched status: it may have been
-/// let go since. GPIO12 wins if both did.
+/// let go since. Either end of the side button does the same.
 pub fn woken_by() -> Option<Button> {
     // SAFETY: no preconditions; reads what was latched at wake.
     let pins = unsafe {

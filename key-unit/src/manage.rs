@@ -1,7 +1,10 @@
-//! Runs one YubiKey menu job on its own thread, so that the control loop and
-//! its watchdog carry on while the CTAP2 client blocks. Reports come in through
-//! the control loop and go out through a [`Port`]. Nothing here logs report
-//! payloads or PINs.
+//! Runs YubiKey menu jobs on a thread of their own, so that the control loop
+//! and its watchdog carry on while the CTAP2 client blocks. Reports come in
+//! through the control loop and go out through a [`Port`]. Nothing here logs
+//! report payloads or PINs.
+//!
+//! The thread and its stack are made once, at boot, before the radios: once they
+//! run, internal memory has no block of that size left.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
@@ -15,15 +18,95 @@ use key_unit_logic::yubikey::{self, Job, Progress};
 use log::error;
 
 use crate::entropy::Random;
-use crate::stack::Watch;
+use crate::stack::{self, Watch};
 use crate::usb_host::{self, Port};
 
 /// P-256 and the CTAP2 buffers.
 const STACK: usize = 32 * 1024;
+static STACK_WATCH: Watch = Watch::new("yubikey-job", STACK);
 /// Longest response read.
 const RESPONSE_LEN: usize = 2048;
 /// IN reports waiting for the worker: more than the longest response.
 const IN_QUEUE: usize = 64;
+
+/// A job on its way to the thread.
+struct Order {
+    pipe: Pipe,
+    channel: u32,
+    job: Job,
+    /// The network task runs.
+    wifi: bool,
+}
+
+/// The thread that runs the jobs, one after another.
+pub struct Runner {
+    orders: Sender<Order>,
+}
+
+impl Runner {
+    /// Takes the stack. Call before anything else takes large blocks.
+    pub fn spawn() -> std::io::Result<Self> {
+        let (orders, incoming) = mpsc::channel::<Order>();
+        std::thread::Builder::new()
+            .stack_size(STACK)
+            .spawn(move || {
+                for order in incoming {
+                    run(order);
+                }
+            })?;
+        Ok(Self { orders })
+    }
+
+    /// Hands `job` over without blocking. A dropped job that has yet to end
+    /// goes first: it sends nothing more, so that is soon.
+    pub fn start(&self, port: Port, channel: u32, job: Job, wifi: bool) -> Option<Worker> {
+        stack::log_heap("YubiKey job");
+        let (reports, incoming) = mpsc::sync_channel(IN_QUEUE);
+        let (tell, progress) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let lost = Arc::new(AtomicBool::new(false));
+        let pipe = Pipe {
+            port,
+            incoming,
+            tell,
+            stop: stop.clone(),
+            lost: lost.clone(),
+        };
+        let order = Order {
+            pipe,
+            channel,
+            job,
+            wifi,
+        };
+        self.orders.send(order).ok()?;
+        Some(Worker {
+            reports,
+            progress,
+            stop,
+            lost,
+        })
+    }
+}
+
+fn run(order: Order) {
+    let Order {
+        pipe,
+        channel,
+        job,
+        wifi,
+    } = order;
+    // Dropped before its turn came.
+    if pipe.stop.load(Ordering::Acquire) {
+        return;
+    }
+    let tell = pipe.tell.clone();
+    let transport = HidTransport::<Pipe, RESPONSE_LEN>::new(pipe, channel);
+    // Boxed: a large value, built once.
+    let mut client = Box::new(Client::new(transport, Random { wifi }));
+    let outcome = yubikey::run(job, &mut client);
+    STACK_WATCH.check();
+    let _ = tell.send(Progress::Done(outcome));
+}
 
 /// The control loop's end of a job. Dropping it stops the job: nothing more is
 /// sent, and its result is never read.
@@ -36,38 +119,6 @@ pub struct Worker {
 }
 
 impl Worker {
-    /// `wifi` says that the network task runs.
-    pub fn start(port: Port, channel: u32, job: Job, wifi: bool) -> std::io::Result<Self> {
-        let (reports, incoming) = mpsc::sync_channel(IN_QUEUE);
-        let (tell, progress) = mpsc::channel();
-        let stop = Arc::new(AtomicBool::new(false));
-        let lost = Arc::new(AtomicBool::new(false));
-        let pipe = Pipe {
-            port,
-            incoming,
-            tell: tell.clone(),
-            stop: stop.clone(),
-            lost: lost.clone(),
-        };
-        std::thread::Builder::new()
-            .stack_size(STACK)
-            .spawn(move || {
-                let transport = HidTransport::<Pipe, RESPONSE_LEN>::new(pipe, channel);
-                // Boxed: a large value, built once.
-                let mut client = Box::new(Client::new(transport, Random { wifi }));
-                let outcome = yubikey::run(job, &mut client);
-                // A thread per job: a watch per job, so that each one logs.
-                Watch::new("yubikey-job", STACK).check();
-                let _ = tell.send(Progress::Done(outcome));
-            })?;
-        Ok(Self {
-            reports,
-            progress,
-            stop,
-            lost,
-        })
-    }
-
     pub fn report(&self, report: &Report) {
         // Never blocks the control loop. A full queue fails the job; a closed
         // one means the worker has finished.

@@ -17,8 +17,7 @@ use crate::sim::{blank_pixels, lit, lock, Clock, Image, Sim, Wifi, World, HEIGHT
 
 pub const KEYS: &str = "\
 mouse     touch
-1         GPIO12 button (power)
-2         GPIO16 button (demo)
+1, 2      side button, either end
 3         BOOT button (hold 3 s: developer mode)
 U         an update arrives over WiFi
 N         network task stuck
@@ -40,6 +39,14 @@ Esc       quit";
 
 pub fn run(double: bool) -> Result<(), Box<dyn Error>> {
     let world: Arc<Mutex<World>> = Arc::default();
+    {
+        // Paired, and a YubiKey that wants its touch, so that the live scenes
+        // show.
+        let mut world = lock(&world);
+        world.key_pairing.pair();
+        world.dongle_pairing.pair();
+        world.key_waits = true;
+    }
     let pixels = blank_pixels();
     let options = WindowOptions {
         scale: if double { Scale::X2 } else { Scale::X1 },

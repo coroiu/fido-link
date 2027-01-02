@@ -7,6 +7,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::net::Ipv4Addr;
 use core::time::Duration;
 
 use bridge_core::approval::Operation;
@@ -50,6 +51,8 @@ pub struct Info {
     pub low_battery: bool,
     pub battery_mv: Option<u16>,
     pub link: Link,
+    /// Developer mode's, while on the network.
+    pub address: Option<Ipv4Addr>,
     /// The range lock is on and the dongle is out of range.
     pub out_of_range: bool,
     /// 5V is confirmed off.
@@ -69,6 +72,8 @@ pub enum Command {
     ToggleDevMode,
     /// Confirmed by the user. Erase the pairing; restarts the board.
     ForgetPairing,
+    /// Show the screen design demo.
+    Demo,
     /// Do this with the YubiKey; [`Menu::finish`] takes the result.
     Yubikey(Job),
 }
@@ -87,11 +92,13 @@ enum Item {
     Approval,
     /// Whether requests are refused while the dongle is out of range.
     RangeLock,
+    /// Shows the screen design; nothing in it is real.
+    Demo,
     /// Only while paired, and last, so that the other rows keep their places.
     Forget,
 }
 
-const ITEMS: [Item; 8] = [
+const ITEMS: [Item; 9] = [
     Item::ScreenOff,
     Item::Brightness,
     Item::Pairing,
@@ -99,6 +106,7 @@ const ITEMS: [Item; 8] = [
     Item::DevMode,
     Item::Approval,
     Item::RangeLock,
+    Item::Demo,
     Item::Forget,
 ];
 
@@ -131,9 +139,14 @@ impl Item {
                 info.battery
                     .map_or_else(|| String::from("?"), |percent| format!("{percent}")),
             ),
-            Item::DevMode => Row::new("DEV MODE", on_off(info.dev_mode)),
+            // The address to push updates to is read here.
+            Item::DevMode => match info.address.filter(|_| info.dev_mode) {
+                Some(address) => Row::new("DEV MODE", format!("{address}")),
+                None => Row::new("DEV MODE", on_off(info.dev_mode)),
+            },
             Item::Approval => Row::new("APPROVAL", on_off(info.settings.approval())),
             Item::RangeLock => Row::new("RANGE LOCK", on_off(info.settings.range_lock())),
+            Item::Demo => Row::new("DEMO", "SCREENS"),
             Item::Forget => {
                 let mut row = Row::new("FORGET", "DONGLE");
                 row.ink = Ink::Bad;
@@ -437,6 +450,7 @@ impl Menu {
                     self.pages.push(Page::ConfirmForget);
                     None
                 }
+                Item::Demo => Some(Command::Demo),
                 Item::Pairing | Item::Battery => None,
             },
         }
@@ -745,7 +759,16 @@ mod tests {
         let mut menu = open();
         assert_eq!(
             values(&menu),
-            ["30 SEC", "AUTO", "NO DONGLE", "?", "OFF", "ON", "OFF"]
+            [
+                "30 SEC",
+                "AUTO",
+                "NO DONGLE",
+                "?",
+                "OFF",
+                "ON",
+                "OFF",
+                "SCREENS"
+            ]
         );
         menu.set_info(Info {
             settings: Settings::from_stored(Some(100), Some(300), Some(0), Some(0), Some(1)),
@@ -756,7 +779,7 @@ mod tests {
         });
         assert_eq!(
             values(&menu),
-            ["5 MIN", "100", "1 DONGLE", "82", "ON", "OFF", "ON", "DONGLE"]
+            ["5 MIN", "100", "1 DONGLE", "82", "ON", "OFF", "ON", "SCREENS", "DONGLE"]
         );
     }
 
@@ -901,7 +924,7 @@ mod tests {
         assert!(tap(&mut menu, CANCEL_Y).is_none());
         assert_eq!(menu.title(), Some("DEVICE"));
         let unpaired = open();
-        assert_eq!(values(&unpaired).len(), 7);
+        assert_eq!(values(&unpaired).len(), 8);
     }
 
     #[test]

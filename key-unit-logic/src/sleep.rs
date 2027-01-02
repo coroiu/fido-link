@@ -35,7 +35,7 @@ pub struct Conditions {
     pub dev_mode: bool,
     /// The image is on trial: the reset on waking would roll it back.
     pub trial: bool,
-    /// GPIO12 or GPIO16 is down, which would wake the board at once.
+    /// The side button is down, which would wake the board at once.
     pub button_down: bool,
 }
 

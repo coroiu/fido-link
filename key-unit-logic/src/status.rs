@@ -81,8 +81,8 @@ mod tests {
     #[test]
     fn wraps_between_words() {
         assert_eq!(
-            wrap("5V off: no device. Press GPIO12 to retry"),
-            ["5V off: no device.", "Press GPIO12 to retry"]
+            wrap("5V off: no device. Side button retries"),
+            ["5V off: no device.", "Side button retries"]
         );
         assert_eq!(wrap(""), Vec::<String>::new());
     }

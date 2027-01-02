@@ -1,5 +1,5 @@
-//! Key unit, milestone 1: supply 5V from the battery, start the USB host, show
-//! what enumerates and send `CTAPHID_INIT` to its FIDO interface. A second button shows a demo of the screen design.
+//! Key unit: supply 5V from the battery, start the USB host, show
+//! what enumerates and send `CTAPHID_INIT` to its FIDO interface.
 //! Holding BOOT toggles WiFi developer mode.
 
 mod ble;
@@ -195,6 +195,13 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
     app::show_boot(&mut screen, reset, pmu, pmu_init);
     watchdog.feed()?;
 
+    // Its stack is taken now: the radios leave no block that large. Without it
+    // only the YubiKey menu is lost.
+    stack::log_heap("boot");
+    let jobs = manage::Runner::spawn()
+        .map_err(|e| error!("no thread for YubiKey jobs: {e}"))
+        .ok();
+
     // Developer mode carries only logs and updates, so its failure is not
     // fatal. A new image that cannot start it is rolled back.
     // What is left of forgetting a pairing, before anything has NVS open.
@@ -233,7 +240,7 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
             Err(e) => {
                 wifi_log::discard();
                 warn!("developer mode not started: {e}");
-                screen.set(Line::Wifi, &format!("Dev mode failed: {e}"));
+                screen.set(Line::Wifi, &format!("{}: {e}", app::DEV_FAILED));
             }
         },
         None => wifi_log::discard(),
@@ -282,8 +289,10 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
     if let Err(e) = ble::start() {
         error!("BLE task not started: {e}");
     }
+    // The radios allocate more as they connect: see the job's line too.
+    stack::log_heap("radios started");
 
-    // 5V on GPIO12, demo on GPIO16 (both switch 5V off), developer mode on BOOT,
+    // The side button's two ends on GPIO12 and GPIO16, developer mode on BOOT,
     // which only selects download mode while the chip is being reset.
     sleep::release_buttons();
     let buttons = [
@@ -303,10 +312,12 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
         backlight,
         light,
         net,
+        jobs,
         job: None,
         sleep: None,
     };
     let mut app = App::new(pmu, &mut screen, boot);
+    let mut slow = SlowPass::default();
 
     loop {
         watchdog.feed()?;
@@ -324,7 +335,11 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
         if !contact {
             app.touch_lost();
         }
+        let started = uptime();
         let mut wait = app.step(&mut hardware, pmu, &mut screen);
+        if screen.showing_art() {
+            slow.note(uptime().saturating_sub(started), uptime());
+        }
         MAIN_STACK.check();
         if let Some(wake) = hardware.sleep.take() {
             sleep::enter(&mut screen, &mut hardware.backlight, &wake);
@@ -333,6 +348,27 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
             wait = wait.min(cst226se::POLL);
         }
         std::thread::sleep(wait);
+    }
+}
+
+/// The longest control loop pass that drew pixel art, logged every
+/// [`SlowPass::PERIOD`]. Nearly all of such a pass is drawing the frame.
+#[derive(Default)]
+struct SlowPass {
+    worst: Duration,
+    due: Duration,
+}
+
+impl SlowPass {
+    const PERIOD: Duration = Duration::from_secs(5);
+
+    fn note(&mut self, took: Duration, now: Duration) {
+        self.worst = self.worst.max(took);
+        if now >= self.due {
+            info!("slowest frame pass: {} ms", self.worst.as_millis());
+            self.worst = Duration::ZERO;
+            self.due = now + Self::PERIOD;
+        }
     }
 }
 
@@ -347,6 +383,8 @@ struct Board {
     light: Ltr553<Bus>,
     /// The network thread is running.
     net: bool,
+    /// `None` if its thread could not be made.
+    jobs: Option<manage::Runner>,
     /// The YubiKey menu job running.
     job: Option<manage::Worker>,
     /// Sleep after this pass, to be woken by these.
@@ -386,8 +424,9 @@ impl Platform for Board {
 
     fn manage_start(&mut self, channel: u32, job: Job) -> Result<(), String> {
         let port = self.usb.port().ok_or("USB host not running")?;
-        let worker = manage::Worker::start(port, channel, job, self.net);
-        self.job = Some(worker.map_err(|e| e.to_string())?);
+        let jobs = self.jobs.as_ref().ok_or("no memory at boot")?;
+        let worker = jobs.start(port, channel, job, self.net);
+        self.job = Some(worker.ok_or("job thread gone")?);
         Ok(())
     }
 

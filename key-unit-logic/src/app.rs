@@ -32,7 +32,8 @@ use crate::devmode::{self, LongPress, Trial, Verdict};
 use crate::diagnostics::Link;
 use crate::fido::{Expired, InitProbe, Outcome, Report};
 use crate::health;
-use crate::input::{Button, Touch};
+use crate::input::{Button, SideButton, Touch};
+use crate::live::Live;
 use crate::menu::{Command, Info, Menu, SETTLE_TIME};
 use crate::pairing;
 use crate::prompt::{Prompt, FOLLOWS, FOLLOW_ARM};
@@ -57,10 +58,10 @@ const PORT_RETRY_PERIOD: Duration = Duration::from_secs(1);
 /// After a sleep that the PMU would not allow.
 const SLEEP_RETRY_PERIOD: Duration = Duration::from_secs(10);
 const MAY_BE_ON: &str = "5V MAY BE ON: do not plug in USB";
-const OFF_PROMPT: &str = "5V off. Press GPIO12 for 5V";
-const REFUSED: &str = "REFUSED: unplug USB, then press GPIO12";
-const FAILED: &str = "5V failed. Press GPIO12 to retry";
-const FAULT: &str = "5V FAULT. Press GPIO12 to retry";
+const OFF_PROMPT: &str = "5V off. Side button for 5V";
+const REFUSED: &str = "REFUSED: unplug USB, press side button";
+const FAILED: &str = "5V failed. Side button retries";
+const FAULT: &str = "5V FAULT. Side button retries";
 const ERROR_REFUSED: &str = "5V REFUSED: USB IN";
 const ERROR_5V_ON: &str = "5V ON FAILED";
 const ERROR_PMU_SETUP: &str = "PMU SETUP FAILED";
@@ -76,6 +77,11 @@ const PMU_ERRORS: [&str; 4] = [
 ];
 /// Power lines that a tap must not cover with the menu.
 const WARNINGS: [&str; 3] = [REFUSED, FAILED, FAULT];
+const NO_DEVICE: &str = "5V off: no device. Side button retries";
+/// Below the power line of a key unit that has no dongle yet.
+const PAIR_HINT: &str = "Pair: side button, then plug in the dongle";
+/// How the `WiFi` line starts when developer mode could not start.
+pub const DEV_FAILED: &str = "Dev mode failed";
 const DEV_OFF: &str = "Dev mode off. Hold BOOT 3 s";
 /// How long the reason for a reboot stays readable.
 const REBOOT_NOTICE: Duration = Duration::from_millis(500);
@@ -85,7 +91,7 @@ const PROMPT_MIN_PERCENT: u8 = 30;
 const KEY_TIMEOUT: Duration = Duration::from_secs(10);
 /// For a whole job, which is longer than the YubiKey waits for a touch.
 const JOB_TIMEOUT: Duration = Duration::from_secs(60);
-const IDLE_OFF: &str = "5V off: idle 2 min. Press GPIO12";
+const IDLE_OFF: &str = "5V off: idle 2 min. Press side button";
 const KEY_DONE: &str = "5V off. YubiKey menu done";
 const PAIRING_OVER: &str = "5V off. Pairing over";
 /// How long a pairing cut off by unplugging stays on screen.
@@ -287,7 +293,7 @@ pub fn show_boot<I, D, P>(
     P: DrawTarget<Color = Rgb565>,
     P::Error: Debug,
 {
-    screen.set(Line::Title, "fido-link key unit: milestone 1");
+    screen.set(Line::Title, "fido-link key unit");
     info!("boot, reset reason {reset_reason}");
     screen.set(Line::Boot, &format!("reset reason {reset_reason}"));
 
@@ -349,7 +355,9 @@ impl Run {
 
 pub struct App {
     state: State,
-    was_pressed: [bool; 3],
+    side: SideButton,
+    /// The demo was tapped since the last step.
+    demo_tap: bool,
     dev_mode: bool,
     toggle: LongPress,
     trial: Trial,
@@ -357,6 +365,10 @@ pub struct App {
     reboot: Option<&'static str>,
     reboot_at: Option<Duration>,
     demo: Demo,
+    /// The scenes for what is really going on.
+    live: Live,
+    /// The YubiKey has answered `INIT` in this 5V session.
+    key_ready: bool,
     init: InitProbe,
     menu: Menu,
     /// At the end of the last step 5V was confirmed off, the PMU set up, no
@@ -404,6 +416,8 @@ pub struct App {
     battery_mv: Option<u16>,
     low_battery: LowBattery,
     link: Link,
+    /// Developer mode's, while on the network.
+    address: Option<Ipv4Addr>,
     version: &'static str,
     /// [`Platform::has_codes`].
     codes: bool,
@@ -480,9 +494,11 @@ impl App {
             reboot: None,
             reboot_at: None,
             state: State::Off,
-            // A button held through boot is not a click.
-            was_pressed: [true; 3],
+            side: SideButton::default(),
+            demo_tap: false,
             demo: Demo::default(),
+            live: Live::default(),
+            key_ready: false,
             init: InitProbe::default(),
             menu: Menu::default(),
             menu_allowed: false,
@@ -509,6 +525,7 @@ impl App {
             battery_mv: None,
             low_battery: LowBattery::default(),
             link: Link::default(),
+            address: None,
             version: "",
             codes: false,
             asleep: false,
@@ -556,11 +573,13 @@ impl App {
         if self.waking || !self.menu_allowed || self.run.is_some() {
             return;
         }
+        // A tap on the demo moves it on.
+        if self.demo.is_showing() {
+            self.demo_tap |= matches!(touch, Touch::Up(_));
+            return;
+        }
         if let Some(command) = self.menu.touch(touch) {
             self.take(command);
-        }
-        if self.menu.title().is_some() {
-            self.demo.stop();
         }
     }
 
@@ -634,6 +653,7 @@ impl App {
             low_battery: self.low_battery.is_low(),
             battery_mv: self.battery_mv,
             link: self.link,
+            address: self.address,
             out_of_range: self.out_of_range,
             five_volts_off: self.five_volts_off,
             last_error: self.last_error,
@@ -651,6 +671,11 @@ impl App {
                 .filter(|until| now < *until)
                 .map(|_| Scene::PairingFailed),
         }
+    }
+
+    /// The scene showing for what is really going on, if any.
+    pub fn live_scene(&self) -> Option<Scene> {
+        self.live.showing()
     }
 
     /// [`Menu::code_lines`].
@@ -682,12 +707,13 @@ impl App {
         }
         let now = board.now();
         let pressed = board.buttons();
-        let mut clicked = [0, 1].map(|i| pressed[i] && !self.was_pressed[i]);
-        // The press that woke the board: GPIO12 also switches 5V on.
-        if self.woken_by.take() == Some(Button::Power) {
-            clicked[Button::Power as usize] = true;
+        let down = pressed[Button::Power as usize] || pressed[Button::Demo as usize];
+        let mut clicked = self.side.update(down, now);
+        // The press that woke the board also switches 5V on.
+        if self.woken_by.take().is_some() {
+            clicked = true;
+            self.side.consume();
         }
-        self.was_pressed = pressed;
         let input = core::mem::take(&mut self.touched) || pressed.contains(&true);
         if self.paired.is_none() {
             self.paired = Some(board.paired());
@@ -719,7 +745,9 @@ impl App {
         while let Some(event) = board.take_event() {
             self.activity.record(event, now);
         }
-        match board.net() {
+        let net = board.net();
+        self.address = net.and_then(|net| net.address);
+        match net {
             Some(net) if net.installed => self.reboot = Some("Update installed: restarting"),
             Some(net) if devmode::stalled(net.last_beat, now) => {
                 self.reboot = Some("Network stuck: restarting");
@@ -727,8 +755,8 @@ impl App {
             _ => {}
         }
 
-        // Either button cancels a menu job, and does nothing else.
-        let cancel = self.run.is_some() && (clicked[0] || clicked[1]);
+        // The side button cancels a menu job, and does nothing else.
+        let cancel = self.run.is_some() && clicked;
         if cancel {
             let unknown = self.run.as_ref().is_some_and(Run::unknown);
             self.finish_job(
@@ -744,30 +772,25 @@ impl App {
         // No switching on while the last switch-off is unconfirmed, or with a
         // reboot due.
         let action = match self.reboot {
-            // Only the touchscreen allows. Either button denies, and GPIO12
-            // still switches 5V off.
-            None if self.prompt.is_some() && (clicked[0] || clicked[1]) => {
+            // Only the touchscreen allows. The side button denies, and still
+            // switches 5V off.
+            None if self.prompt.is_some() && clicked => {
                 if let Some(prompt) = self.prompt.as_ref() {
                     board.decide(prompt.ask().id, false);
                 }
-                clicked[Button::Power as usize].then_some(Action::PowerOff)
+                Some(Action::PowerOff)
             }
             // Likewise for what the computer asks for. It was on screen: it is
             // only ever asked at the end of a pass.
-            None if self.companion.question.is_some() && (clicked[0] || clicked[1]) => {
+            None if self.companion.question.is_some() && clicked => {
                 if let Some(question) = self.companion.question.as_mut() {
                     question.deny();
                 }
-                (clicked[Button::Power as usize] && self.state != State::Off)
-                    .then_some(Action::PowerOff)
+                (self.state != State::Off).then_some(Action::PowerOff)
             }
-            // The dongle's screens have the buttons to themselves.
+            // The dongle's screens have the button to themselves.
             None if self.pairing.is_some() => self.pairing_buttons(board, screen, clicked, now),
-            None if !cancel && self.run.is_none() => demo::action(
-                clicked[Button::Power as usize],
-                clicked[Button::Demo as usize],
-                supply(pmu, self.state),
-            ),
+            None if !cancel && self.run.is_none() => demo::action(clicked, supply(pmu, self.state)),
             _ => None,
         };
 
@@ -804,11 +827,10 @@ impl App {
                 }
             }
             // The press that started this may still be held.
-            self.was_pressed = [true; 3];
+            self.side.consume();
         } else if action == Some(Action::PowerOff) {
             self.power_off(pmu, screen, "5V off (button)", now);
-        } else if action == Some(Action::NextScene) {
-            self.menu.close();
+        } else if core::mem::take(&mut self.demo_tap) && self.demo.is_showing() {
             self.demo.next(now);
         }
 
@@ -1002,6 +1024,26 @@ impl App {
         self.menu.set_activity(&self.activity, now);
         self.menu.set_recent(&self.recent, now);
         let demo = self.demo.frame(supply, now);
+        // How to pair, where a pairing is what is missing.
+        if self.paired == Some(false) && self.five_volts_off {
+            screen.set(Line::Fido, PAIR_HINT);
+        }
+        // The art stands for a working session or, with 5V confirmed off, for a
+        // key unit at rest. Only while all is well: whatever is wrong is in the
+        // status text, as is an update on trial or a coming restart.
+        let powered = self.state != State::Off && self.key_ready;
+        let resting =
+            supply == Supply::Ready && self.five_volts_off && screen.status().power != NO_DEVICE;
+        let scenes = (powered || resting)
+            && self.paired == Some(true)
+            && self.run.is_none()
+            && self.reboot.is_none()
+            && !self.trial.is_pending()
+            && !warning
+            && !self.low_battery.is_low()
+            && !self.read_failed
+            && screen.status().detail.is_empty()
+            && !screen.status().wifi.starts_with(DEV_FAILED);
         // Like the menu, a pairing screen gives way to a warning.
         let pairing = match &self.pairing {
             Some(flow) => Some((flow.scene(now), flow.tick(now))),
@@ -1017,6 +1059,7 @@ impl App {
                 }),
         }
         .filter(|_| !warning && self.reboot.is_none());
+        let mut live = None;
         if let Some(prompt) = &self.prompt {
             screen.show_frame(|frame| prompt.draw(frame, now));
         } else if let Some(question) = &self.companion.question {
@@ -1025,8 +1068,17 @@ impl App {
             screen.show_frame(|frame| self.menu.draw(frame));
         } else if let Some((scene, tick)) = pairing.or(demo) {
             screen.show_scene(scene, tick);
-        } else {
+        } else if scenes && !self.asleep {
+            // Not while dark: nothing would see it, and it costs power.
+            let linked = matches!(self.link, Link::Up { .. }) && !self.out_of_range;
+            let shot = self.live.shot(linked, now);
+            live = Some(shot);
+            screen.show_live(shot);
+        } else if !scenes {
             screen.show_status();
+        }
+        if live.is_none() {
+            self.live.hide();
         }
 
         let conditions = Conditions {
@@ -1048,8 +1100,10 @@ impl App {
             // Reports go through this loop.
             return MIN_SLEEP;
         }
+        let now = board.now();
         self.demo
-            .until_next_tick(board.now())
+            .until_next_tick(now)
+            .or_else(|| self.live.until_next_tick(now))
             .map_or(POLL, |left| left.clamp(MIN_SLEEP, POLL))
     }
 
@@ -1072,6 +1126,7 @@ impl App {
         let usage = board.relay_use();
         let reports = core::mem::replace(&mut self.reports_seen, usage.reports);
         let now = board.now();
+        self.live.observe(usage, self.state != State::Off, now);
         if self.state == State::Off
             || usage.busy
             || usage.reports != reports
@@ -1192,6 +1247,11 @@ impl App {
                 self.toggle_dev_mode(board, screen);
             }
             Some(Command::ForgetPairing) => self.forget(board, screen),
+            Some(Command::Demo) => {
+                self.menu.close();
+                self.demo.stop();
+                self.demo.next(board.now());
+            }
             Some(Command::Yubikey(job)) => {
                 // Before 5V goes on for it.
                 board.relay_hold(true);
@@ -1519,8 +1579,8 @@ impl App {
                         self.finish_job(board, pmu, screen, KeyOutcome::Failed(failure));
                     }
                 }
-                // A button may have been held all along.
-                self.was_pressed = [true; 3];
+                // The button may have been held all along.
+                self.side.consume();
             }
             Phase::Device { .. } | Phase::Working { .. } => {}
         }
@@ -1598,6 +1658,7 @@ impl App {
     fn powered_on(&mut self, started: Duration, now: Duration) {
         self.state = session::step(self.state, Event::PoweredOn, now).0;
         self.on_since = now;
+        self.key_ready = false;
         self.used_at = now;
         self.was_on = true;
         info!("5V on, took {} ms", now.saturating_sub(started).as_millis());
@@ -1819,7 +1880,7 @@ impl App {
                         board.link_pause(true);
                         self.recent.note("DONGLE IN PORT", board.now());
                         self.pairing = Some(pairing::Flow::new(board.now()));
-                        screen.set(Line::Fido, "Dongle: GPIO12 pairs");
+                        screen.set(Line::Fido, "Dongle: side button pairs");
                     }
                     continue;
                 }
@@ -1831,7 +1892,10 @@ impl App {
                         let ms = self.since_on(board.now());
                         info!("CTAPHID_INIT finished {ms} ms after 5V on");
                         match outcome {
-                            Outcome::Reply(_) => self.recent.note("YUBIKEY ANSWERED", board.now()),
+                            Outcome::Reply(_) => {
+                                self.key_ready = true;
+                                self.recent.note("YUBIKEY ANSWERED", board.now());
+                            }
                             _ => self.fail("YUBIKEY BAD REPLY", board.now()),
                         }
                         screen.set(Line::Fido, &outcome.line());
@@ -1847,6 +1911,7 @@ impl App {
                 }
                 UsbEvent::Gone => {
                     info!("device removed");
+                    self.key_ready = false;
                     self.recent.note("DEVICE REMOVED", board.now());
                     if let Some(flow) = self.pairing.as_mut() {
                         if flow.unplugged() {
@@ -1875,13 +1940,14 @@ impl App {
         }
     }
 
-    /// What a click means with a dongle in the port: GPIO12 goes on, anything
-    /// else switches 5V off.
+    /// What the side button means with a dongle in the port: it goes on where
+    /// there is something to go on with, and otherwise switches 5V off. Where it
+    /// goes on, unplugging and the time limit still end the pairing.
     fn pairing_buttons<B, P>(
         &mut self,
         board: &mut B,
         screen: &mut Screen<P>,
-        clicked: [bool; 2],
+        clicked: bool,
         now: Duration,
     ) -> Option<Action>
     where
@@ -1889,10 +1955,7 @@ impl App {
         P: DrawTarget<Color = Rgb565>,
         P::Error: Debug,
     {
-        if clicked[Button::Demo as usize] {
-            return Some(Action::PowerOff);
-        }
-        if !clicked[Button::Power as usize] {
+        if !clicked {
             return None;
         }
         let flow = self.pairing.as_mut()?;
@@ -2056,7 +2119,7 @@ where
     P::Error: Debug,
 {
     let message = match reason {
-        OffReason::NoDevice => "5V off: no device. Press GPIO12 to retry",
+        OffReason::NoDevice => NO_DEVICE,
         OffReason::DeviceGone => "5V off: device removed",
     };
     switch_off(pmu, screen, message);
@@ -2083,6 +2146,35 @@ where
         Err(e) => {
             error!("could not switch 5V off: {e:?}");
             screen.set(Line::Power, MAY_BE_ON);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::status::Status;
+
+    /// The power line has two rows: nothing on it may be cut off.
+    #[test]
+    fn every_power_message_fits_its_rows() {
+        for message in [
+            NO_DEVICE,
+            OFF_PROMPT,
+            REFUSED,
+            FAILED,
+            FAULT,
+            IDLE_OFF,
+            KEY_DONE,
+            PAIRING_OVER,
+        ] {
+            let status = Status {
+                power: message.into(),
+                ..Status::default()
+            };
+            let shown = status.rows().join(" ");
+            let words: Vec<&str> = shown.split_whitespace().collect();
+            assert_eq!(words.join(" "), message);
         }
     }
 }

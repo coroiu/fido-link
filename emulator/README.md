@@ -17,8 +17,7 @@ cargo run --release              # add `-- --double` for twice the size
 | Input | Meaning |
 |---|---|
 | mouse | touch |
-| `1` | GPIO12 button (power), held while the key is |
-| `2` | GPIO16 button (demo) |
+| `1`, `2` | the side button, either end (GPIO12, GPIO16), held while the key is |
 | `3` | BOOT button (GPIO0); hold 3 s to toggle developer mode |
 | `U` | an update arrives over WiFi |
 | `N` | network task stuck |
@@ -37,6 +36,10 @@ cargo run --release              # add `-- --double` for twice the size
 | `P` | save `target/screenshot-N.png` |
 | Esc | quit |
 
+The window starts paired, and its YubiKey waits for `T` before it answers a
+sign-in or registration, so that the scenes for real states show: `1`, then `G`
+and click `ALLOW`, then `T`.
+
 The title bar shows the fake states and whether 5V is on. While 5V is off, a
 click opens the menu, unless the screen shows a refusal or a 5V
 fault, or a restart is due. The picture is dimmed by the brightness setting and
@@ -48,7 +51,7 @@ until the emulator is closed.
 Time is simulated: scripts run at once and give the same pictures every time.
 
 ```sh
-cargo run -q -- run -e 'press demo; wait 500; shot target/searching.png'
+cargo run -q -- run -e 'press side; wait 500; shot target/on.png'
 cargo run -q -- run my.script    # one command per line, # comments
 cargo run -q -- run - <<'END'
 press power
@@ -65,7 +68,7 @@ END
 | `tap X Y` | touch and release, in panel pixels, then 0.3 s for a new screen to settle |
 | `drag X1 Y1 X2 Y2 [MS]` | swipe, 200 ms unless given |
 | `down X Y`, `move X Y`, `up [X Y]` | a touch step by step |
-| `press power\|demo\|boot [MS]` | press a button (`gpio12`, `gpio16`, `gpio0`) |
+| `press side\|power\|demo\|boot [MS]` | press a button; `power` (`gpio12`, also `side`) and `demo` (`gpio16`) are the two ends of the side button, `boot` is `gpio0` |
 | `update` | an update has been installed over WiFi |
 | `hold B`, `release B` | keep a button down |
 | `set cable\|yubikey\|yubikey-mute\|boost-fault\|adc-fault\|i2c-dead\|stuck-on\|watchdog-dead\|net-stuck\|usb-stuck\|deinit-fault on\|off` | fake states; `watchdog-dead`: the PMU watchdog clears nothing |
@@ -81,6 +84,9 @@ END
 | `set dongle on\|off` | the dongle in the port, in place of the YubiKey |
 | `set dongle-button on\|off` | the dongle's BOOT button, for pairing |
 | `expect pairing SCENE\|none`, `expect paired on\|off` | the pairing screen; both boards paired |
+| `set paired on` | both boards paired, without the cable; takes effect at a `reset` |
+| `set key-waits on` | a relayed registration, sign-in or reset waits for `set touch on` |
+| `expect scene idle\|searching\|relaying\|touch\|done\|none` | the scene for what is really going on |
 | `expect paired key\|dongle on\|off` | one board's record |
 | `companion info`, `companion brightness PERCENT` (0 automatic), `companion screen-off SECONDS` | the settings page asks through the dongle's vendor interface; free, no question |
 | `companion approval on`, `companion range-lock on`, `companion wifi NAME [PASSWORD]`, `companion wifi clear` | a question on the key unit: hold `down 111 333; wait 3400; up` to confirm, `tap 111 429` to deny |
@@ -122,6 +128,7 @@ END
 The script stops at the first failing command with a non-zero exit status.
 Commands other than `shot`, `print` and `expect` let some simulated time pass.
 `expect text` looks at the status texts even while the pixel art covers them.
+`expect scene` is `none` while the screen is dark.
 
 ## Adding to the UI
 
@@ -130,8 +137,8 @@ Buttons arrive as levels through `app::Platform`, touches as
 `input::Touch::{Down, Move, Up}` through `App::touch`; on the board they come
 from the `cst226se` driver, which the emulator does not run.
 
-Asleep, the panel is black, only GPIO12, GPIO16 and RESET do anything (a button
+Asleep, the panel is black, only the side button and RESET do anything (a button
 boots the firmware afresh) and the dongle refuses the computer's requests.
 
 The YubiKey menu switches 5V on for each job and off again, so that the touchscreen
-never runs while 5V is on; GPIO12 or GPIO16 cancels a job. The PIN pad is digits only.
+never runs while 5V is on; the side button cancels a job. The PIN pad is digits only.

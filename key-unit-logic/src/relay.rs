@@ -28,8 +28,9 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::time::Duration;
 
+use bridge_core::approval::Operation;
 use bridge_core::ctaphid::{
-    error_packet, Command, ErrorCode, Fragmenter, Packet, Report, BROADCAST_CID,
+    error_packet, Command, ErrorCode, Fragmenter, KeepaliveStatus, Packet, Report, BROADCAST_CID,
     TRANSACTION_TIMEOUT_MS,
 };
 use bridge_core::relay::{refusal, Outstanding};
@@ -61,6 +62,78 @@ pub struct Usage {
     pub busy: bool,
     /// Reports taken from the computer or passed back to it so far, wrapping.
     pub reports: u32,
+    /// The authenticator's last word on a request was that it waits for a
+    /// touch.
+    pub touch: bool,
+    /// Registrations, sign-ins and resets that it has answered with success
+    /// so far, wrapping.
+    pub successes: u32,
+    /// The latest of those.
+    pub success: Option<Operation>,
+}
+
+/// `authenticatorMakeCredential`, `GetAssertion` and `Reset`.
+const CTAP2_OPERATIONS: [(u8, Operation); 3] = [
+    (0x01, Operation::Register),
+    (0x02, Operation::SignIn),
+    (0x07, Operation::Reset),
+];
+/// The `P1` of a U2F authentication that only asks about the key handle.
+const U2F_CHECK_ONLY: u8 = 0x07;
+/// U2F status words: done, and "touch me".
+const U2F_OK: [u8; 2] = [0x90, 0x00];
+const U2F_PRESENCE: [u8; 2] = [0x69, 0x85];
+/// A request that waits for a touch and has had no reply for this long has
+/// been given up: a keepalive, or U2F asking again, comes far more often.
+const TOUCH_STALE: Duration = Duration::from_secs(1);
+
+/// The request the authenticator is working on that may end in a success worth
+/// showing.
+#[derive(Clone, Copy)]
+struct Watch {
+    cid: u32,
+    /// `CBOR`, or else `MSG` (U2F).
+    cbor: bool,
+    operation: Operation,
+    /// It has asked for a touch. A `CBOR` success without one proves no
+    /// presence: a silent pre-flight.
+    touched: bool,
+    /// And that was its last word.
+    waiting: bool,
+    /// When the authenticator last said anything about it.
+    replied: Duration,
+}
+
+impl Watch {
+    /// `report` as the start of a request worth watching.
+    fn new(report: &Report) -> Option<Self> {
+        let Packet::Init {
+            cid, command, data, ..
+        } = Packet::parse(report)
+        else {
+            return None;
+        };
+        let operation = if command == Command::CBOR {
+            let first = data.first()?;
+            CTAP2_OPERATIONS.iter().find(|(c, _)| c == first)?.1
+        } else if command == Command::MSG {
+            match data.get(1..3)? {
+                [0x01, _] => Operation::Register,
+                [0x02, p1] if *p1 != U2F_CHECK_ONLY => Operation::SignIn,
+                _ => return None,
+            }
+        } else {
+            return None;
+        };
+        Some(Self {
+            cid,
+            cbor: command == Command::CBOR,
+            operation,
+            touched: false,
+            waiting: false,
+            replied: Duration::ZERO,
+        })
+    }
 }
 
 #[derive(Default)]
@@ -81,6 +154,10 @@ pub struct KeyRelay {
     link_drops: u32,
     /// [`Usage::reports`].
     reports: u32,
+    watch: Option<Watch>,
+    /// [`Usage::successes`] and [`Usage::success`].
+    successes: u32,
+    success: Option<Operation>,
     to_usb: VecDeque<Report>,
     /// `CANCEL` reports, which go ahead of everything.
     cancels: VecDeque<Report>,
@@ -105,6 +182,9 @@ impl KeyRelay {
             near_on: None,
             link_drops: 0,
             reports: 0,
+            watch: None,
+            successes: 0,
+            success: None,
             to_usb: VecDeque::new(),
             cancels: VecDeque::new(),
             outstanding: Outstanding::new(),
@@ -273,6 +353,7 @@ impl KeyRelay {
         // At most as many as `outstanding` holds, which has reported any
         // eviction to the computer already.
         let _ = self.sent.request(&report);
+        self.watch_request(&report, now);
         Some(report)
     }
 
@@ -295,8 +376,76 @@ impl KeyRelay {
         let owed = self.outstanding.response(report);
         if sent || owed {
             self.reports = self.reports.wrapping_add(1);
+            self.watch_reply(report, now);
         }
         owed || cid == BROADCAST_CID
+    }
+
+    /// Forgets a touch that is no longer being waited for.
+    fn expire_watch(&mut self, now: Duration) {
+        let stale = |w: Watch| w.touched && now.saturating_sub(w.replied) >= TOUCH_STALE;
+        if self.watch.is_some_and(stale) {
+            self.watch = None;
+        }
+    }
+
+    fn watch_request(&mut self, report: &Report, now: Duration) {
+        self.expire_watch(now);
+        let Some(new) = Watch::new(report) else {
+            return;
+        };
+        // One that waits for a touch stays: another channel's request meanwhile
+        // is turned away as busy. U2F repeats itself while it waits.
+        let keep = self
+            .watch
+            .is_some_and(|w| w.touched && (w.cid != new.cid || (!w.cbor && !new.cbor)));
+        if !keep {
+            self.watch = Some(new);
+        }
+    }
+
+    /// What an IN report says about the watched request.
+    fn watch_reply(&mut self, report: &Report, now: Duration) {
+        self.expire_watch(now);
+        let Some(watch) = self.watch.as_mut() else {
+            return;
+        };
+        let Packet::Init {
+            cid,
+            command,
+            len,
+            data,
+        } = Packet::parse(report)
+        else {
+            return;
+        };
+        if cid != watch.cid {
+            return;
+        }
+        watch.replied = now;
+        if command == Command::KEEPALIVE {
+            watch.waiting = data.first() == Some(&KeepaliveStatus::UP_NEEDED.0);
+            watch.touched |= watch.waiting;
+            return;
+        }
+        let succeeded = if watch.cbor && command == Command::CBOR {
+            watch.touched && data.first() == Some(&0)
+        } else if !watch.cbor && command == Command::MSG {
+            if len == 2 && data.get(..2) == Some(&U2F_PRESENCE[..]) {
+                watch.touched = true;
+                watch.waiting = true;
+                return;
+            }
+            // An error is a bare status word, so anything longer is a reply.
+            len > 2 || data.get(..2) == Some(&U2F_OK[..])
+        } else {
+            false
+        };
+        if succeeded {
+            self.successes = self.successes.wrapping_add(1);
+            self.success = Some(watch.operation);
+        }
+        self.watch = None;
     }
 
     /// Whether a request is held up here, and how many reports have passed.
@@ -304,6 +453,9 @@ impl KeyRelay {
         Usage {
             busy: self.gate.busy(),
             reports: self.reports,
+            touch: self.watch.is_some_and(|w| w.waiting),
+            successes: self.successes,
+            success: self.success,
         }
     }
 
@@ -342,6 +494,7 @@ impl KeyRelay {
         let (partial, _) = self.gate.refuse_all(Outcome::Cancelled);
         let partial = partial.filter(|r| !self.outstanding.owes(cid(r)));
         self.to_usb.clear();
+        self.watch = None;
         self.cancels.clear();
         self.cancelled = Outstanding::new();
         self.sent = Outstanding::new();
@@ -361,6 +514,7 @@ impl KeyRelay {
             });
         // What is still queued or waiting for the user never left.
         self.gate.clear();
+        self.watch = None;
         self.outstanding = Outstanding::new();
         self.to_usb.clear();
     }
@@ -421,18 +575,130 @@ mod tests {
         // Broadcast replies to the key unit's own requests are not use.
         relay.from_usb(&other(BROADCAST_CID), T0);
         assert_eq!(relay.usage(), Usage::default());
-        let usage = |reports| Usage {
-            busy: false,
-            reports,
-        };
+        let usage = |reports| (false, reports);
+        let seen = |relay: &KeyRelay| (relay.usage().busy, relay.usage().reports);
         relay.from_link(cbor(1), T0);
-        assert_eq!(relay.usage(), usage(1));
+        assert_eq!(seen(&relay), usage(1));
         relay.next_to_usb(T0);
-        assert_eq!(relay.usage(), usage(1));
+        assert_eq!(seen(&relay), usage(1));
         relay.from_usb(&keepalive_packet(5, KeepaliveStatus::UP_NEEDED), T0);
-        assert_eq!(relay.usage(), usage(2));
+        assert_eq!(seen(&relay), usage(2));
         relay.from_usb(&message(5, Command::CBOR, &[0])[0], T0);
-        assert_eq!(relay.usage(), usage(3));
+        assert_eq!(seen(&relay), usage(3));
+    }
+
+    /// Hands `request` to the authenticator and lets `replies` come back.
+    fn exchange(relay: &mut KeyRelay, request: Report, replies: &[Report]) -> (bool, u32) {
+        relay.from_link(request, T0);
+        while relay.next_to_usb(T0).is_some() {}
+        for reply in replies {
+            relay.from_usb(reply, T0);
+        }
+        (relay.usage().touch, relay.usage().successes)
+    }
+
+    fn keepalive(status: KeepaliveStatus) -> Report {
+        keepalive_packet(5, status)
+    }
+
+    fn cbor_of(command: u8) -> Report {
+        message(5, Command::CBOR, &[command])[0]
+    }
+
+    #[test]
+    fn a_touch_is_asked_for_until_the_reply() {
+        let mut relay = open();
+        relay.set_approval(false);
+        let up = keepalive(KeepaliveStatus::UP_NEEDED);
+        assert_eq!(exchange(&mut relay, cbor_of(2), &[up]), (true, 0));
+        relay.from_usb(&keepalive(KeepaliveStatus::PROCESSING), T0);
+        assert!(!relay.usage().touch);
+        relay.from_usb(&up, T0);
+        relay.from_usb(&message(5, Command::CBOR, &[0; 100])[0], T0);
+        assert!(!relay.usage().touch);
+        assert_eq!(relay.usage().successes, 1);
+        assert_eq!(relay.usage().success, Some(Operation::SignIn));
+    }
+
+    #[test]
+    fn only_a_touched_registration_sign_in_or_reset_counts_as_a_success() {
+        let up = keepalive(KeepaliveStatus::UP_NEEDED);
+        let ok = message(5, Command::CBOR, &[0])[0];
+        for (command, operation) in [
+            (1, Operation::Register),
+            (2, Operation::SignIn),
+            (7, Operation::Reset),
+        ] {
+            let mut relay = open();
+            exchange(&mut relay, cbor_of(command), &[up, ok]);
+            assert_eq!(relay.usage().success, Some(operation));
+        }
+        // A silent pre-flight, `getInfo`, `selection`, a refusal and an error.
+        let denied = message(5, Command::CBOR, &[Status::OPERATION_DENIED.0])[0];
+        for (command, replies) in [
+            (2, [ok].as_slice()),
+            (4, &[ok]),
+            (0x0b, &[up, ok]),
+            (2, &[up, denied]),
+            (2, &[up, other(5), ok]),
+        ] {
+            let mut relay = open();
+            let (touch, successes) = exchange(&mut relay, cbor_of(command), replies);
+            assert_eq!((touch, successes), (false, 0), "{command} {replies:?}");
+        }
+    }
+
+    #[test]
+    fn u2f_asks_for_a_touch_by_status_word() {
+        let mut relay = open();
+        let sign = message(5, Command::MSG, &[0, 2, 3, 0, 0, 0, 0])[0];
+        let presence = message(5, Command::MSG, &[0x69, 0x85])[0];
+        assert_eq!(exchange(&mut relay, sign, &[presence]), (true, 0));
+        // The computer asks again.
+        assert_eq!(exchange(&mut relay, sign, &[]), (true, 0));
+        let reply = message(5, Command::MSG, &[1; 80])[0];
+        relay.from_usb(&reply, T0);
+        assert_eq!((relay.usage().touch, relay.usage().successes), (false, 1));
+        // A wrong key handle, and a check-only.
+        let wrong = message(5, Command::MSG, &[0x6a, 0x80])[0];
+        assert_eq!(exchange(&mut relay, sign, &[wrong]), (false, 1));
+        let check = message(5, Command::MSG, &[0, 2, 7, 0, 0, 0, 0])[0];
+        assert_eq!(exchange(&mut relay, check, &[presence]), (false, 1));
+    }
+
+    #[test]
+    fn an_abandoned_u2f_request_does_not_hide_the_next_one() {
+        let mut relay = open();
+        let sign = message(5, Command::MSG, &[0, 2, 3, 0, 0, 0, 0])[0];
+        let presence = message(5, Command::MSG, &[0x69, 0x85])[0];
+        assert_eq!(exchange(&mut relay, sign, &[presence]), (true, 0));
+        // Nobody touches and the computer stops asking.
+        let later = T0 + TOUCH_STALE;
+        let info = message(6, Command::CBOR, &[4])[0];
+        relay.from_link(info, later);
+        assert_eq!(relay.next_to_usb(later), Some(info));
+        assert!(!relay.usage().touch);
+        relay.from_usb(&message(6, Command::CBOR, &[0])[0], later);
+        let sign_in = message(6, Command::CBOR, &[2])[0];
+        relay.from_link(sign_in, later);
+        assert_eq!(relay.next_to_usb(later), Some(sign_in));
+        relay.from_usb(&keepalive_packet(6, KeepaliveStatus::UP_NEEDED), later);
+        assert!(relay.usage().touch);
+        relay.from_usb(&message(6, Command::CBOR, &[0])[0], later);
+        assert_eq!((relay.usage().touch, relay.usage().successes), (false, 1));
+    }
+
+    #[test]
+    fn a_lost_link_or_key_ends_the_wait_for_a_touch() {
+        let ends: [fn(&mut KeyRelay); 3] =
+            [|r| r.link_down(T0), |r| drop(r.close()), |r| drop(r.hold())];
+        for end in ends {
+            let mut relay = open();
+            let up = keepalive(KeepaliveStatus::UP_NEEDED);
+            exchange(&mut relay, cbor_of(2), &[up]);
+            end(&mut relay);
+            assert!(!relay.usage().touch);
+        }
     }
 
     #[test]
