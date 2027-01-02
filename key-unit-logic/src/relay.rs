@@ -230,7 +230,10 @@ impl KeyRelay {
         let gated = if self.unasked {
             Gated::Pass
         } else {
-            self.gate.take(&report, now)
+            // An earlier request on the channel whose reply is yet to come.
+            let channel = cid(&report);
+            let owed = self.outstanding.owes(channel) || self.sent.owes(channel);
+            self.gate.take(&report, owed, now)
         };
         match gated {
             Gated::Pass => self.pass(report),

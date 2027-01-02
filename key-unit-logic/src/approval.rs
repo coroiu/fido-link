@@ -15,6 +15,10 @@
 //! read. Any other continuation packet is dropped: it could belong to a request
 //! whose start was passed on while approval was off.
 //!
+//! A request on a channel that still waits for a reply is answered
+//! `CHANNEL_BUSY`, whatever it is (`INIT` and `CANCEL` aside): the
+//! authenticator's next reply there must be the one to the request on screen.
+//!
 //! Only `PING`, `MSG`, `CBOR`, `LOCK`, `WINK`, `INIT` and `CANCEL` reach the
 //! authenticator; vendor and other commands are refused. After a denial or a
 //! timeout nothing is asked for a moment, and what would ask is refused, so
@@ -384,10 +388,11 @@ impl Gate {
         }
     }
 
-    /// A report on its way to the authenticator.
-    pub(crate) fn take(&mut self, report: &Report, now: Duration) -> Gated {
+    /// A report on its way to the authenticator. `owed`: a reply is still to
+    /// come on its channel.
+    pub(crate) fn take(&mut self, report: &Report, owed: bool, now: Duration) -> Gated {
         match Packet::parse(report) {
-            Packet::Init { cid, command, .. } => self.start(report, cid, command, now),
+            Packet::Init { cid, command, .. } => self.start(report, cid, command, owed, now),
             Packet::Continuation { cid, .. } if self.partial.pending_cid() == Some(cid) => {
                 self.collect(report, now)
             }
@@ -395,7 +400,14 @@ impl Gate {
         }
     }
 
-    fn start(&mut self, report: &Report, cid: u32, command: Command, now: Duration) -> Gated {
+    fn start(
+        &mut self,
+        report: &Report,
+        cid: u32,
+        command: Command,
+        owed: bool,
+        now: Duration,
+    ) -> Gated {
         if command == Command::INIT {
             // Resynchronises its channel: what was there is over.
             if self.partial.pending_cid() == Some(cid) {
@@ -420,7 +432,9 @@ impl Gate {
             // Not the computer's to send, and never answered.
             return Gated::Reply(None);
         }
-        if self.held_channel().is_some() {
+        // One transaction a channel: a reply says nothing of which request it
+        // answers, so an earlier one's would end the question about this one.
+        if self.held_channel().is_some() || owed {
             return Gated::Reply(Some(error_packet(cid, ErrorCode::CHANNEL_BUSY)));
         }
         if [Command::CBOR, Command::MSG, Command::PING].contains(&command) {
@@ -826,6 +840,60 @@ mod tests {
         let (mut relay, ..) = at_the_key();
         assert!(relay.from_usb(&error_packet(CID, ErrorCode::CHANNEL_BUSY), T0));
         assert_eq!(outcomes(&mut relay), [Outcome::Failed]);
+    }
+
+    /// A reply does not say which request it answers: an earlier one's must not
+    /// end the question about a later one.
+    #[test]
+    fn nothing_is_taken_on_a_channel_that_waits_for_a_reply() {
+        let info = message(CID, Command::CBOR, &[4]);
+        let sign_in = message(CID, Command::CBOR, &assertion(0, None));
+        let busy = error_packet(CID, ErrorCode::CHANNEL_BUSY);
+        for handed_over in [false, true] {
+            let mut relay = open();
+            assert!(send(&mut relay, &info, T0).is_empty());
+            if handed_over {
+                assert_eq!(to_key(&mut relay), info);
+            }
+            assert_eq!(send(&mut relay, &sign_in, T0), [busy]);
+            assert_eq!(relay.asking(), None);
+            // Nor a second one that needs no question, nor a `WINK`.
+            for other in [&info, &message(CID, Command::WINK, &[])] {
+                assert_eq!(send(&mut relay, other, T0), [busy]);
+            }
+            if !handed_over {
+                assert_eq!(to_key(&mut relay), info);
+            }
+            assert!(relay.from_usb(&answer(CID, Status(0)), T0));
+            assert_eq!(relay.take_event(), None);
+            // Once answered, it is asked about.
+            assert!(send(&mut relay, &sign_in, T0).is_empty());
+            assert!(relay.asking().is_some());
+        }
+    }
+
+    /// As a browser does it, waiting for each reply.
+    #[test]
+    fn get_info_a_pre_flight_and_a_sign_in_follow_on_one_channel() {
+        let mut relay = open();
+        for silent in [
+            message(CID, Command::CBOR, &[4]),
+            message(CID, Command::CBOR, &assertion(100, Some(false))),
+        ] {
+            assert!(send(&mut relay, &silent, T0).is_empty());
+            assert_eq!(to_key(&mut relay), silent);
+            // A reply of two reports.
+            for report in message(CID, Command::CBOR, &[0; 100]) {
+                assert!(relay.from_usb(&report, T0));
+            }
+        }
+        let sign_in = message(CID, Command::CBOR, &assertion(0, None));
+        assert!(send(&mut relay, &sign_in, T0).is_empty());
+        let id = relay.asking().unwrap().id;
+        relay.shown(id, T0);
+        assert_eq!(to_key(&mut relay), sign_in);
+        assert!(relay.from_usb(&answer(CID, Status(0)), T0));
+        assert_eq!(outcomes(&mut relay), [Outcome::Succeeded]);
     }
 
     #[test]
@@ -1384,6 +1452,7 @@ mod tests {
             let passed = message(CID, command, &[1]);
             assert!(send(&mut relay, &passed, T0).is_empty());
             assert_eq!(to_key(&mut relay), passed);
+            assert!(relay.from_usb(&passed[0], T0));
         }
     }
 

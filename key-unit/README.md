@@ -132,6 +132,8 @@ site on the screen is the check: read it before you touch.
 - No touch in 30 s is a denial. For 3 s after a denial nothing more is asked. A
   denied U2F request stays denied while the computer repeats it.
 - One question at a time: other requests are told the YubiKey is busy.
+- A request on a channel that still waits for a reply is told busy too: the
+  YubiKey's next reply there must be the one to the request on screen.
 - With 5V on, the screen is never dark, and a question keeps 5V on.
 
 U2F names no site, only its hash. A wrapped site name has `>` at the end of each
