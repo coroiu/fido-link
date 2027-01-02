@@ -12,7 +12,7 @@ use core::time::Duration;
 use bridge_core::ctap2::{CredentialId, MIN_PIN_CODE_POINTS};
 use embedded_graphics::geometry::Point;
 
-use crate::menu::{centred, BACK, LIST_HEIGHT, LIST_TOP};
+use crate::menu::{centred, draw_title, BACK, LIST_HEIGHT, LIST_TOP};
 use crate::oath::{Account, Entry, Value};
 use crate::scene::{Frame, Ink};
 use crate::ui::{List, Row, TouchButton, ICON_COLUMNS};
@@ -312,10 +312,10 @@ impl KeyPage {
             KeyPage::Info => data.draw_info(frame),
             KeyPage::Pin(pad) => pad.draw(frame, pressed),
             KeyPage::Delete(index) => {
-                centred(frame, "DELETE", 4, Ink::Bad, 2);
-                centred(frame, "PASSKEY", 16, Ink::Bad, 2);
+                centred(frame, "DELETE", 8, Ink::Bad, 2);
+                centred(frame, "PASSKEY", 20, Ink::Bad, 2);
                 if let Some(passkey) = data.passkeys.get(*index) {
-                    for (line, y) in delete_site(&passkey.site).iter().zip([32, 39]) {
+                    for (line, y) in delete_site(&passkey.site).iter().zip([33, 40]) {
                         centred(frame, line, y, Ink::Text, 1);
                     }
                     for (line, y) in wrapped(&passkey.user).iter().zip([50, 57]) {
@@ -328,7 +328,7 @@ impl KeyPage {
                 draw_confirm(frame, pressed, progress);
             }
             KeyPage::Reset => {
-                centred(frame, "ERASE ALL", 6, Ink::Bad, 2);
+                centred(frame, "ERASE ALL", 8, Ink::Bad, 2);
                 centred(frame, "PASSKEYS", 20, Ink::Bad, 2);
                 centred(frame, "AND THE PIN", 34, Ink::Bad, 1);
                 for (line, y) in [
@@ -349,12 +349,11 @@ impl KeyPage {
             }
         }
         if !self.bare() {
-            frame.rect(0, 0, 74, 16, Ink::Ground);
             let title = match self {
                 KeyPage::Message(_) => "YUBIKEY",
                 page => page.title(),
             };
-            centred(frame, title, 6, Ink::Gold, 1);
+            draw_title(frame, title, Ink::Gold);
             BACK.draw(frame, "< BACK", pressed);
         }
     }
@@ -482,21 +481,21 @@ impl PinPad {
         };
         match self.banner {
             Banner::None => {
-                centred(frame, title, 5, Ink::Gold, 2);
-                centred(frame, subtitle, 19, Ink::Text, 1);
+                centred(frame, title, 8, Ink::Gold, 2);
+                centred(frame, subtitle, 21, Ink::Text, 1);
             }
             Banner::Wrong(left) => {
-                centred(frame, "WRONG PIN", 5, Ink::Bad, 2);
+                centred(frame, "WRONG PIN", 8, Ink::Bad, 2);
                 let left = left.map_or_else(|| subtitle.to_string(), tries_left);
-                centred(frame, &left, 19, Ink::Bad, 1);
+                centred(frame, &left, 21, Ink::Bad, 1);
             }
             Banner::WrongPassword => {
-                centred(frame, "WRONG", 5, Ink::Bad, 2);
-                centred(frame, "PASSWORD", 19, Ink::Bad, 1);
+                centred(frame, "WRONG", 8, Ink::Bad, 2);
+                centred(frame, "PASSWORD", 21, Ink::Bad, 1);
             }
             Banner::NoMatch => {
-                centred(frame, "NO MATCH", 5, Ink::Bad, 2);
-                centred(frame, "NEW PIN AGAIN", 19, Ink::Bad, 1);
+                centred(frame, "NO MATCH", 8, Ink::Bad, 2);
+                centred(frame, "NEW PIN AGAIN", 21, Ink::Bad, 1);
             }
         }
         let shown = self.entry.len().min(12) as i32;

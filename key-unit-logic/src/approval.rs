@@ -659,7 +659,8 @@ impl Gate {
     }
 
     /// A report from the authenticator on its way to the computer: its answer
-    /// ends the question.
+    /// ends the question. A reply to `INIT` is none: one may come late, to an
+    /// `INIT` from before the request.
     pub(crate) fn answered(&mut self, report: &Report) {
         let Packet::Init {
             cid,
@@ -670,7 +671,7 @@ impl Gate {
         else {
             return;
         };
-        if command == Command::KEEPALIVE {
+        if command == Command::KEEPALIVE || command == Command::INIT {
             return;
         }
         let done = succeeded(command, len, data);
@@ -1161,6 +1162,33 @@ mod tests {
         assert_eq!(relay.asking(), None);
         assert_eq!(relay.shown(id, T0), None);
         assert_eq!(to_key(&mut relay), [init]);
+    }
+
+    /// `getInfo`, `INIT` without waiting, the `getInfo` reply, a sign-in, and
+    /// only then the reply to that `INIT`.
+    #[test]
+    fn a_late_init_reply_does_not_end_the_question() {
+        let mut relay = open();
+        let info = message(CID, Command::CBOR, &[4]);
+        assert!(send(&mut relay, &info, T0).is_empty());
+        assert_eq!(to_key(&mut relay), info);
+        let init = init_request(CID, &[1; 8]);
+        assert_eq!(relay.from_link(init, T0), None);
+        assert_eq!(to_key(&mut relay), [init]);
+        assert!(relay.from_usb(&answer(CID, Status(0)), T0));
+
+        let request = message(CID, Command::CBOR, &assertion(0, None));
+        assert!(send(&mut relay, &request, T0).is_empty());
+        let id = relay.asking().unwrap().id;
+        relay.shown(id, T0);
+        assert_eq!(to_key(&mut relay), request);
+        relay.from_usb(&message(CID, Command::INIT, &[0; 17])[0], T0);
+        assert_eq!(relay.asking().map(|a| a.id), Some(id));
+        assert_eq!(outcomes(&mut relay), []);
+
+        assert!(relay.from_usb(&answer(CID, Status(0)), T0));
+        assert_eq!(relay.asking(), None);
+        assert_eq!(outcomes(&mut relay), [Outcome::Succeeded]);
     }
 
     #[test]

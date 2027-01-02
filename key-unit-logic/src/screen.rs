@@ -13,6 +13,7 @@ use embedded_graphics::prelude::*;
 use embedded_graphics::primitives::Rectangle;
 use embedded_graphics::text::{Baseline, Text};
 
+use crate::bar::Bar;
 use crate::live::Shot;
 use crate::scene::{Frame, Ink, Scene, HEIGHT, SCALE};
 use crate::status::{Status, COLUMNS, ROWS};
@@ -50,6 +51,8 @@ pub struct Screen<D> {
     drawn: Frame,
     drawn_valid: bool,
     next: Frame,
+    /// Drawn over the top of the pixel art.
+    bar: Option<Bar>,
 }
 
 impl<D> Screen<D>
@@ -70,6 +73,7 @@ where
             drawn: Frame::new(),
             drawn_valid: false,
             next: Frame::new(),
+            bar: None,
         })
     }
 
@@ -133,6 +137,17 @@ where
         self.set_device(&[]);
     }
 
+    /// The status bar over the pixel art from the next frame on. The status
+    /// screen has no room for it.
+    pub fn set_bar(&mut self, bar: Bar) {
+        self.bar = Some(bar);
+    }
+
+    /// What [`Screen::set_bar`] was last given.
+    pub fn bar(&self) -> Option<Bar> {
+        self.bar
+    }
+
     /// Draws a frame of pixel art in place of the status screen. Text set
     /// meanwhile is kept for [`Screen::show_status`].
     pub fn show_scene(&mut self, scene: Scene, tick: u32) {
@@ -147,13 +162,17 @@ where
     }
 
     /// [`Screen::show_scene`] for anything drawn on the pixel grid. `draw` must
-    /// cover the whole frame.
+    /// cover the whole frame, and leave
+    /// the top [`bar::ROWS`](crate::bar::ROWS) rows to the status bar.
     pub fn show_frame(&mut self, draw: impl FnOnce(&mut Frame)) {
         if !self.art {
             self.art = true;
             self.drawn_valid = false;
         }
         draw(&mut self.next);
+        if let Some(bar) = self.bar {
+            bar.draw(&mut self.next);
+        }
         if let Err(e) = self.draw_frame() {
             log::warn!("display: {e:?}");
             // The panel is in an unknown state: redraw it all next time.

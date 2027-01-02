@@ -194,14 +194,14 @@ impl Frame {
         match scene {
             Scene::Searching if caption.off => {
                 self.rings(Direction::Up, Ink::Reply, tick, 0.55);
-                self.text("5V OFF", 3, Ink::Text, 2);
-                self.text("NO HOST", 15, Ink::Reply, 1);
+                self.text("5V OFF", 8, Ink::Text, 2);
+                self.text("NO HOST", 19, Ink::Reply, 1);
                 self.how_to_power();
             }
             Scene::Searching => {
                 self.rings(Direction::Up, Ink::Reply, tick, 0.55);
-                self.text("LOOKING FOR", 4, Ink::Text, 1);
-                self.text("HOST", 11, Ink::Text, 1);
+                self.text("LOOKING FOR", 10, Ink::Text, 1);
+                self.text("HOST", 17, Ink::Text, 1);
                 let dots = 1 + (tick / 6) as usize % 3;
                 self.text(&"..."[..dots], 151, Ink::Reply, 1);
             }
@@ -213,12 +213,12 @@ impl Frame {
                 let phase = (tick % 80) as i32;
                 let y = if phase < 40 { 48 + phase } else { 128 - phase };
                 self.rect(36, y - 1, 3, 3, Ink::Ok);
-                self.rect(60, 39, 2, 2, Ink::Ok);
+                self.rect(60, 43, 2, 2, Ink::Ok);
                 if caption.off {
-                    self.text("5V OFF", 4, Ink::Text, 3);
+                    self.text("5V OFF", 8, Ink::Text, 3);
                     self.how_to_power();
                 } else {
-                    self.text("READY", 5, Ink::Ok, 3);
+                    self.text("READY", 8, Ink::Ok, 3);
                     self.text("CONNECTED", 151, Ink::Text, 1);
                 }
             }
@@ -229,7 +229,7 @@ impl Frame {
                     (Direction::Up, Ink::Reply, "REPLY")
                 };
                 self.rings(direction, ink, tick % 36, 1.0);
-                self.text(word, 5, ink, 2);
+                self.text(word, 9, ink, 2);
                 self.text(caption.site, 151, Ink::Text, 1);
             }
             Scene::Touch => {
@@ -261,12 +261,12 @@ impl Frame {
                     let y = round(66.0 + sin(angle) * radius);
                     self.rect(x, y, 1, 1, Ink::Ok);
                 }
-                self.text(caption.done, 6, Ink::Ok, 1);
+                self.text(caption.done, 10, Ink::Ok, 1);
                 self.text(caption.after_done, 151, Ink::Text, 1);
             }
             Scene::Confirm => {
-                self.text("PRESS", 5, Ink::Gold, 2);
-                self.text("TO PAIR", 17, Ink::Gold, 2);
+                self.text("PRESS", 8, Ink::Gold, 2);
+                self.text("TO PAIR", 20, Ink::Gold, 2);
                 if blink {
                     self.rect(41, 140, 3, 3, Ink::Gold);
                 }
@@ -274,8 +274,8 @@ impl Frame {
                 self.text("OR UNPLUG", 151, Ink::Text, 1);
             }
             Scene::Dongle => {
-                self.text("NOW PRESS", 5, Ink::Gold, 1);
-                self.text("DONGLE", 14, Ink::Gold, 2);
+                self.text("NOW PRESS", 9, Ink::Gold, 1);
+                self.text("DONGLE", 17, Ink::Gold, 2);
                 if blink {
                     self.rect(32, 54, 3, 3, Ink::Gold);
                 }
@@ -287,13 +287,13 @@ impl Frame {
                 self.text("KEY UNIT OK", 151, Ink::Ok, 1);
             }
             Scene::Swapping => {
-                self.text("SWAPPING", 5, Ink::Text, 1);
-                self.text("KEYS", 14, Ink::Text, 2);
+                self.text("SWAPPING", 9, Ink::Text, 1);
+                self.text("KEYS", 17, Ink::Text, 2);
                 self.orbit(tick);
                 self.text("KEEP PLUGGED", 151, Ink::Text, 1);
             }
             Scene::Paired => {
-                self.text("PAIRED", 8, Ink::Ok, 2);
+                self.text("PAIRED", 10, Ink::Ok, 2);
                 let radius = f64::from(10 + tick % 16);
                 for i in 0..10 {
                     let angle = f64::from(i) * core::f64::consts::PI / 5.0;
@@ -304,17 +304,19 @@ impl Frame {
                 self.text("UNPLUG NOW", 151, Ink::Text, 1);
             }
             Scene::PairingFailed => {
-                self.text("PAIRING", 5, Ink::Bad, 2);
-                self.text("FAILED", 17, Ink::Bad, 2);
+                self.text("PAIRING", 8, Ink::Bad, 2);
+                self.text("FAILED", 20, Ink::Bad, 2);
                 self.text("REPLUG CABLE", 151, Ink::Text, 1);
             }
         }
     }
 
-    /// The home screen's footer while 5V is off.
+    /// The home screen's footer while 5V is off. Kept off the last rows,
+    /// where the panel's edge would hide part of it.
     fn how_to_power(&mut self) {
-        self.text("SIDE BUTTON", 149, Ink::Text, 1);
-        self.text("FOR 5V ON", 155, Ink::Text, 1);
+        self.rect(0, 146, 74, 14, Ink::Ground);
+        self.text("SIDE BUTTON", 147, Ink::Text, 1);
+        self.text("FOR 5V ON", 153, Ink::Text, 1);
     }
 
     /// Fills the whole frame.
@@ -345,21 +347,21 @@ impl Frame {
     /// The laptop with the dongle above, the key unit below.
     fn radio_devices(&mut self, tick: u32) {
         // Laptop with dongle.
-        self.rect(23, 20, 28, 19, Ink::Metal);
-        self.rect(25, 22, 24, 15, Ink::Screen);
-        self.rect(28, 25, 10, 1, Ink::Request);
-        self.rect(28, 28, 16, 1, Ink::Metal);
-        self.rect(28, 31, 7, 1, Ink::Reply);
-        self.rect(19, 39, 36, 3, Ink::Metal);
-        self.rect(32, 39, 10, 1, Ink::Dark);
-        self.rect(55, 39, 3, 2, Ink::Gold);
-        self.rect(58, 37, 6, 8, Ink::Dark);
+        self.rect(23, 24, 28, 19, Ink::Metal);
+        self.rect(25, 26, 24, 15, Ink::Screen);
+        self.rect(28, 29, 10, 1, Ink::Request);
+        self.rect(28, 32, 16, 1, Ink::Metal);
+        self.rect(28, 35, 7, 1, Ink::Reply);
+        self.rect(19, 43, 36, 3, Ink::Metal);
+        self.rect(32, 43, 10, 1, Ink::Dark);
+        self.rect(55, 43, 3, 2, Ink::Gold);
+        self.rect(58, 41, 6, 8, Ink::Dark);
         let led = if tick % 12 < 6 {
             Ink::Request
         } else {
             Ink::Screen
         };
-        self.rect(60, 39, 2, 2, led);
+        self.rect(60, 43, 2, 2, led);
 
         // Key unit with the YubiKey on top.
         self.rect(25, 110, 24, 36, Ink::Metal);
@@ -643,6 +645,41 @@ mod tests {
         for tick in 0..100 {
             // They start at row 90 and reach 0.55 * 46 rows.
             assert_eq!(count(&frame(Scene::Searching, tick), Ink::Reply, 47..64), 0);
+        }
+    }
+
+    /// Rows at the bottom that text has to stay out of.
+    const MARGIN: usize = 2;
+
+    #[test]
+    fn the_caption_that_says_how_to_switch_5v_on_fits() {
+        let mut alone = Frame::new();
+        alone.text("SIDE BUTTON", 0, Ink::Text, 1);
+        alone.text("FOR 5V ON", 6, Ink::Text, 1);
+        let whole = count(&alone, Ink::Text, 0..HEIGHT);
+        for scene in [Scene::Idle, Scene::Searching] {
+            let mut frame = Frame::new();
+            frame.render_live(scene, 0, None, false);
+            assert_eq!(count(&frame, Ink::Text, 146..HEIGHT - MARGIN), whole);
+            assert_eq!(count(&frame, Ink::Text, HEIGHT - MARGIN..HEIGHT), 0);
+        }
+    }
+
+    #[test]
+    fn no_scene_draws_up_to_the_bottom_edge() {
+        let mut frame = Frame::new();
+        for scene in Scene::ALL {
+            for tick in 0..200 {
+                for powered in [false, true] {
+                    frame.render_live(scene, tick, None, powered);
+                    for y in HEIGHT - MARGIN..HEIGHT {
+                        let behind = [Ink::Bg, Ink::Ground, Ink::Star];
+                        assert!(frame.row(y).iter().all(|ink| behind.contains(ink)));
+                    }
+                }
+                frame.render(scene, tick);
+                assert_eq!(count(&frame, Ink::Text, HEIGHT - MARGIN..HEIGHT), 0);
+            }
         }
     }
 

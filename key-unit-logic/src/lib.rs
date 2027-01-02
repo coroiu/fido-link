@@ -7,6 +7,7 @@ pub mod activity;
 pub mod app;
 pub mod approval;
 pub mod auto_brightness;
+pub mod bar;
 pub mod battery;
 pub mod ccid;
 pub mod companion;

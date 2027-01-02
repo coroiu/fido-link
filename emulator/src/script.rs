@@ -397,6 +397,13 @@ impl Script {
                     return Err(format!("diagnostics do not contain {wanted:?}: {text}").into());
                 }
             }
+            ["expect", "bar", ..] => {
+                let wanted = words[2..].join(" ");
+                let got = self.sim.bar();
+                if !got.contains(&wanted) {
+                    return Err(format!("the status bar does not say {wanted:?}: {got}").into());
+                }
+            }
             ["expect", "log", ..] => {
                 let wanted = words[2..].join(" ");
                 let got = self.sim.recent().join(" / ");
@@ -735,6 +742,22 @@ mod tests {
              expect diag BATTERY 3884 MV 62%; \
              expect diag 5V OFF; expect diag LAST ERROR NONE; expect diag EMULATOR; \
              set signal -71; expect diag LINK UP -71 DBM; tap 111 450; expect menu MENU",
+        );
+    }
+
+    #[test]
+    fn the_status_bar_follows_and_leaves_a_dark_screen_dark() {
+        let mut script = script();
+        run(
+            &mut script,
+            "expect bar battery=62 low=off charging=off dongle=Unpaired dev=off; \
+             set paired on; reset; wait 2000; expect bar dongle=Up; \
+             set signal none; wait 500; expect bar dongle=Down; \
+             set signal -60; set cable on; wait 1500; expect bar charging=on; \
+             set battery 4220; wait 1500; expect bar battery=100 low=off charging=off; \
+             set cable off; set battery 3500; wait 5000; \
+             expect bar low=on charging=off; wait 40000; expect backlight 0; \
+             set battery 3480; wait 3000; expect backlight 0",
         );
     }
 

@@ -203,9 +203,9 @@ impl Question {
     /// Covers the whole frame, and looks unlike the sign-in question.
     pub(crate) fn draw(&self, frame: &mut Frame, now: Duration) {
         frame.fill(Ink::Bg);
-        frame.rect(0, 0, 74, 23, Ink::Reply);
-        centred(frame, "COMPUTER ASKS", 3, Ink::Bg, 1);
-        centred(frame, "CHANGE?", 10, Ink::Bg, 2);
+        frame.rect(0, 7, 74, 19, Ink::Reply);
+        centred(frame, "COMPUTER ASKS", 8, Ink::Bg, 1);
+        centred(frame, "CHANGE?", 15, Ink::Bg, 2);
         match &self.change {
             Change::ApprovalOn => {
                 centred(frame, "TURN ON", 36, Ink::Text, 1);

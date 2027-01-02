@@ -114,6 +114,7 @@ END
 | `set signal DBM\|none`, `set link-fault on\|off` | the link, for the diagnostics screen and the range lock |
 | `drop-link` | the link is lost and back before the next pass |
 | `expect diag WORDS` | what the diagnostics screen says, showing or not |
+| `expect bar WORDS` | the status bar says, showing or not, such as `battery=62 low=off charging=on dongle=Up dev=off` |
 | `expect log LINE / LINE` | the diagnostics log contains these, newest first |
 | `set light COUNTS`, `set light-fault on\|off` | the light sensor (starts at 4000) |
 | `expect light quiet` | the light sensor was never touched with 5V on |

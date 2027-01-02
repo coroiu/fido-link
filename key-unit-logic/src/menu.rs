@@ -14,6 +14,7 @@ use bridge_core::approval::Operation;
 
 use crate::activity::{age, Log, Outcome as Ended};
 use crate::approval::Name;
+use crate::bar;
 use crate::diagnostics::{self, Link};
 use crate::icons::Icon;
 use crate::input::Touch;
@@ -645,7 +646,7 @@ impl Menu {
             }
             // Its own buttons, no bars.
             Page::ConfirmForget => {
-                centred(frame, "FORGET", 6, Ink::Bad, 2);
+                centred(frame, "FORGET", 8, Ink::Bad, 2);
                 centred(frame, "DONGLE", 20, Ink::Bad, 2);
                 for (line, y) in [
                     ("IT NO LONGER", 40),
@@ -674,10 +675,9 @@ impl Menu {
                 CONFIRM.draw(frame, "CONFIRM", pressed);
             }
         }
-        frame.rect(0, 0, 74, 16, Ink::Ground);
         match self.notice {
-            Some(notice) => centred(frame, notice, 6, Ink::Bad, 1),
-            None => centred(frame, title, 6, Ink::Gold, 1),
+            Some(notice) => draw_title(frame, notice, Ink::Bad),
+            None => draw_title(frame, title, Ink::Gold),
         }
         let back = if self.pages.depth() > 1 {
             "< BACK"
@@ -686,6 +686,13 @@ impl Menu {
         };
         BACK.draw(frame, back, pressed);
     }
+}
+
+/// The title bar, below the status bar and a row apart from it.
+pub(crate) fn draw_title(frame: &mut Frame, title: &str, ink: Ink) {
+    frame.rect(0, bar::ROWS, 74, 1, Ink::Bg);
+    frame.rect(0, bar::ROWS + 1, 74, 15 - bar::ROWS, Ink::Ground);
+    centred(frame, title, 10, ink, 1);
 }
 
 /// One line of text, centred across the screen.
