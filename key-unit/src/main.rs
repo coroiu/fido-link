@@ -307,6 +307,7 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
         sleep: None,
     };
     let mut app = App::new(pmu, &mut screen, boot);
+    let mut slow = SlowPass::default();
 
     loop {
         watchdog.feed()?;
@@ -324,7 +325,11 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
         if !contact {
             app.touch_lost();
         }
+        let started = uptime();
         let mut wait = app.step(&mut hardware, pmu, &mut screen);
+        if screen.showing_art() {
+            slow.note(uptime().saturating_sub(started), uptime());
+        }
         MAIN_STACK.check();
         if let Some(wake) = hardware.sleep.take() {
             sleep::enter(&mut screen, &mut hardware.backlight, &wake);
@@ -333,6 +338,27 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
             wait = wait.min(cst226se::POLL);
         }
         std::thread::sleep(wait);
+    }
+}
+
+/// The longest control loop pass that drew pixel art, logged every
+/// [`SlowPass::PERIOD`]. Nearly all of such a pass is drawing the frame.
+#[derive(Default)]
+struct SlowPass {
+    worst: Duration,
+    due: Duration,
+}
+
+impl SlowPass {
+    const PERIOD: Duration = Duration::from_secs(5);
+
+    fn note(&mut self, took: Duration, now: Duration) {
+        self.worst = self.worst.max(took);
+        if now >= self.due {
+            info!("slowest frame pass: {} ms", self.worst.as_millis());
+            self.worst = Duration::ZERO;
+            self.due = now + Self::PERIOD;
+        }
     }
 }
 
