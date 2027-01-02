@@ -20,6 +20,7 @@ pub mod health;
 pub mod icons;
 pub mod input;
 mod key_menu;
+pub mod live;
 pub mod ltr553;
 pub mod menu;
 pub mod oath;

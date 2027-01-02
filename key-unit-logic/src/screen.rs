@@ -13,6 +13,7 @@ use embedded_graphics::prelude::*;
 use embedded_graphics::primitives::Rectangle;
 use embedded_graphics::text::{Baseline, Text};
 
+use crate::live::Shot;
 use crate::scene::{Frame, Ink, Scene, HEIGHT, SCALE};
 use crate::status::{Status, COLUMNS, ROWS};
 
@@ -136,6 +137,11 @@ where
     /// meanwhile is kept for [`Screen::show_status`].
     pub fn show_scene(&mut self, scene: Scene, tick: u32) {
         self.show_frame(|frame| frame.render(scene, tick));
+    }
+
+    /// [`Screen::show_scene`] for what is really going on.
+    pub fn show_live(&mut self, shot: Shot) {
+        self.show_frame(|frame| frame.render_live(shot.scene, shot.tick, shot.done));
     }
 
     /// [`Screen::show_scene`] for anything drawn on the pixel grid. `draw` must

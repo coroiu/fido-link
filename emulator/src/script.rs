@@ -217,6 +217,15 @@ impl Script {
                     return Err(format!("the computer got {got}").into());
                 }
             }
+            ["expect", "scene", value] => {
+                let got = match self.sim.live_scene() {
+                    None => "none".into(),
+                    Some(scene) => format!("{scene:?}").to_lowercase(),
+                };
+                if got != *value {
+                    return Err(format!("the scene is {got}, not {value}").into());
+                }
+            }
             ["expect", "pairing", value] => {
                 let got = match self.sim.pairing_scene() {
                     None => "none".into(),
@@ -506,6 +515,12 @@ impl Script {
                     world.yubikey &= !world.dongle;
                 }
                 "dongle-button" => world.dongle_button = switch(value)?,
+                // Both boards, as if paired before; takes effect at a `reset`.
+                "paired" if switch(value)? => {
+                    world.key_pairing.pair();
+                    world.dongle_pairing.pair();
+                }
+                "key-waits" => world.key_waits = switch(value)?,
                 "yubikey-mute" => world.mute = switch(value)?,
                 "cbor-mute" => world.cbor_mute = switch(value)?,
                 "touch" => world.key_touched = switch(value)?,
@@ -2711,6 +2726,116 @@ mod tests {
         run(
             &mut script(),
             "hold boot; wait 4000; release boot; expect dev on; wait 400000; expect sleep awake",
+        );
+    }
+
+    /// Paired, 5V on and the YubiKey ready.
+    fn live() -> Script {
+        let mut script = script();
+        run(
+            &mut script,
+            "set paired on; reset; set key-waits on; expect scene none; press power; wait 500; \
+             expect scene idle",
+        );
+        assert!(script.sim.showing_art());
+        script
+    }
+
+    #[test]
+    fn a_registration_runs_through_the_scenes() {
+        let mut script = live();
+        run(
+            &mut script,
+            "computer register webauthn.io; expect prompt register webauthn.io; expect scene none; \
+             tap 111 320; expect scene touch; wait 3000; expect scene touch; set touch on; \
+             expect scene done; wait 3000; expect scene idle",
+        );
+    }
+
+    #[test]
+    fn traffic_shows_relaying_and_only_a_touched_success_shows_done() {
+        let mut script = live();
+        run(
+            &mut script,
+            "computer preflight webauthn.io; expect scene relaying; wait 2000; expect scene idle; \
+             computer signin webauthn.io; tap 111 430; expect scene relaying; wait 2000; \
+             expect scene idle",
+        );
+    }
+
+    #[test]
+    fn a_missing_or_distant_dongle_shows_searching() {
+        let mut script = live();
+        run(
+            &mut script,
+            "set signal none; expect scene searching; set signal -55; expect scene idle; \
+             companion range-lock on; wait 1000; expect question range-lock; down 111 333; wait 3400; up; \
+             wait 500; expect question none; expect scene idle; \
+             set signal -90; wait 5000; expect scene searching",
+        );
+    }
+
+    #[test]
+    fn whatever_is_wrong_keeps_the_status_text() {
+        for wrong in [
+            "set battery 3400; wait 4000",
+            "set adc-fault on; wait 2000",
+            "set store-fault on; companion brightness 50; wait 500",
+            "set boost-fault on; wait 2000; expect 5v off",
+            "set yubikey off; wait 500; expect 5v off",
+            "press power; wait 500; expect 5v off",
+        ] {
+            let mut script = live();
+            run(&mut script, wrong);
+            run(&mut script, "expect scene none");
+            assert!(!script.sim.showing_art(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn no_scene_without_a_pairing_or_a_yubikey_that_answers() {
+        for setup in [
+            "press power",
+            "set paired on; reset; set yubikey-mute on; press power",
+            "set paired on; reset; set yubikey off; press power",
+        ] {
+            let mut script = script();
+            run(&mut script, setup);
+            run(&mut script, "wait 1000; expect 5v on; expect scene none");
+            assert!(!script.sim.showing_art(), "{setup}");
+        }
+    }
+
+    #[test]
+    fn no_scene_while_an_update_is_on_trial() {
+        let mut script = script();
+        run(
+            &mut script,
+            "set paired on; reset; press boot 3500; wait 2000; update; wait 2000; \
+             expect image trial; press power; wait 500; expect 5v on; expect scene none; \
+             wait 15000; expect image confirmed; expect scene idle",
+        );
+    }
+
+    #[test]
+    fn the_status_screen_and_the_address_come_back_with_5v_off() {
+        let mut script = script();
+        run(
+            &mut script,
+            "set paired on; reset; press boot 3500; wait 2000; press power; wait 500; \
+             expect scene idle; press power; expect 5v off; expect scene none; \
+             expect text 5V off; expect text Dev mode ON",
+        );
+        assert!(!script.sim.showing_art());
+    }
+
+    #[test]
+    fn a_dongle_in_the_port_shows_pairing_not_a_scene() {
+        let mut script = script();
+        run(
+            &mut script,
+            "set paired on; reset; set dongle on; press power; wait 500; \
+             expect pairing confirm; expect scene none",
         );
     }
 }

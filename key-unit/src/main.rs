@@ -1,4 +1,4 @@
-//! Key unit, milestone 1: supply 5V from the battery, start the USB host, show
+//! Key unit: supply 5V from the battery, start the USB host, show
 //! what enumerates and send `CTAPHID_INIT` to its FIDO interface. A second button shows a demo of the screen design.
 //! Holding BOOT toggles WiFi developer mode.
 

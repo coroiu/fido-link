@@ -33,6 +33,7 @@ use crate::diagnostics::Link;
 use crate::fido::{Expired, InitProbe, Outcome, Report};
 use crate::health;
 use crate::input::{Button, Touch};
+use crate::live::Live;
 use crate::menu::{Command, Info, Menu, SETTLE_TIME};
 use crate::pairing;
 use crate::prompt::{Prompt, FOLLOWS, FOLLOW_ARM};
@@ -287,7 +288,7 @@ pub fn show_boot<I, D, P>(
     P: DrawTarget<Color = Rgb565>,
     P::Error: Debug,
 {
-    screen.set(Line::Title, "fido-link key unit: milestone 1");
+    screen.set(Line::Title, "fido-link key unit");
     info!("boot, reset reason {reset_reason}");
     screen.set(Line::Boot, &format!("reset reason {reset_reason}"));
 
@@ -357,6 +358,10 @@ pub struct App {
     reboot: Option<&'static str>,
     reboot_at: Option<Duration>,
     demo: Demo,
+    /// The scenes for what is really going on.
+    live: Live,
+    /// The YubiKey has answered `INIT` in this 5V session.
+    key_ready: bool,
     init: InitProbe,
     menu: Menu,
     /// At the end of the last step 5V was confirmed off, the PMU set up, no
@@ -483,6 +488,8 @@ impl App {
             // A button held through boot is not a click.
             was_pressed: [true; 3],
             demo: Demo::default(),
+            live: Live::default(),
+            key_ready: false,
             init: InitProbe::default(),
             menu: Menu::default(),
             menu_allowed: false,
@@ -651,6 +658,11 @@ impl App {
                 .filter(|until| now < *until)
                 .map(|_| Scene::PairingFailed),
         }
+    }
+
+    /// The scene showing for what is really going on, if any.
+    pub fn live_scene(&self) -> Option<Scene> {
+        self.live.showing()
     }
 
     /// [`Menu::code_lines`].
@@ -1002,6 +1014,18 @@ impl App {
         self.menu.set_activity(&self.activity, now);
         self.menu.set_recent(&self.recent, now);
         let demo = self.demo.frame(supply, now);
+        // Only while all is well: whatever is wrong is in the status text, as
+        // is an update on trial or a coming restart.
+        let scenes = self.state != State::Off
+            && self.key_ready
+            && self.paired == Some(true)
+            && self.run.is_none()
+            && self.reboot.is_none()
+            && !self.trial.is_pending()
+            && !warning
+            && !self.low_battery.is_low()
+            && !self.read_failed
+            && screen.status().detail.is_empty();
         // Like the menu, a pairing screen gives way to a warning.
         let pairing = match &self.pairing {
             Some(flow) => Some((flow.scene(now), flow.tick(now))),
@@ -1017,6 +1041,7 @@ impl App {
                 }),
         }
         .filter(|_| !warning && self.reboot.is_none());
+        let mut live = None;
         if let Some(prompt) = &self.prompt {
             screen.show_frame(|frame| prompt.draw(frame, now));
         } else if let Some(question) = &self.companion.question {
@@ -1025,8 +1050,16 @@ impl App {
             screen.show_frame(|frame| self.menu.draw(frame));
         } else if let Some((scene, tick)) = pairing.or(demo) {
             screen.show_scene(scene, tick);
+        } else if scenes {
+            let linked = matches!(self.link, Link::Up { .. }) && !self.out_of_range;
+            let shot = self.live.shot(linked, now);
+            live = Some(shot);
+            screen.show_live(shot);
         } else {
             screen.show_status();
+        }
+        if live.is_none() {
+            self.live.hide();
         }
 
         let conditions = Conditions {
@@ -1048,8 +1081,10 @@ impl App {
             // Reports go through this loop.
             return MIN_SLEEP;
         }
+        let now = board.now();
         self.demo
-            .until_next_tick(board.now())
+            .until_next_tick(now)
+            .or_else(|| self.live.until_next_tick(now))
             .map_or(POLL, |left| left.clamp(MIN_SLEEP, POLL))
     }
 
@@ -1072,6 +1107,7 @@ impl App {
         let usage = board.relay_use();
         let reports = core::mem::replace(&mut self.reports_seen, usage.reports);
         let now = board.now();
+        self.live.observe(usage, self.state != State::Off, now);
         if self.state == State::Off
             || usage.busy
             || usage.reports != reports
@@ -1598,6 +1634,7 @@ impl App {
     fn powered_on(&mut self, started: Duration, now: Duration) {
         self.state = session::step(self.state, Event::PoweredOn, now).0;
         self.on_since = now;
+        self.key_ready = false;
         self.used_at = now;
         self.was_on = true;
         info!("5V on, took {} ms", now.saturating_sub(started).as_millis());
@@ -1831,7 +1868,10 @@ impl App {
                         let ms = self.since_on(board.now());
                         info!("CTAPHID_INIT finished {ms} ms after 5V on");
                         match outcome {
-                            Outcome::Reply(_) => self.recent.note("YUBIKEY ANSWERED", board.now()),
+                            Outcome::Reply(_) => {
+                                self.key_ready = true;
+                                self.recent.note("YUBIKEY ANSWERED", board.now());
+                            }
                             _ => self.fail("YUBIKEY BAD REPLY", board.now()),
                         }
                         screen.set(Line::Fido, &outcome.line());
@@ -1847,6 +1887,7 @@ impl App {
                 }
                 UsbEvent::Gone => {
                     info!("device removed");
+                    self.key_ready = false;
                     self.recent.note("DEVICE REMOVED", board.now());
                     if let Some(flow) = self.pairing.as_mut() {
                         if flow.unplugged() {

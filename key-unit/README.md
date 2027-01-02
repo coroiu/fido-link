@@ -1,6 +1,6 @@
 # Key unit (LilyGO T-Display-S3-Pro)
 
-Milestone 1: supply 5V from the battery through the SY6970 PMU, start the USB
+Supply 5V from the battery through the SY6970 PMU, start the USB
 host, show what enumerates and send `CTAPHID_INIT` to its FIDO interface.
 **Built only; nothing here has run on a board.**
 
@@ -232,6 +232,21 @@ board awake until 5V is switched on again or the board is reset.
 
 - Hold BOOT (GPIO0) for 3 s: toggle developer mode.
 - While a registration or sign-in waits for approval, see Approval above.
+- While 5V is on and nothing else has the screen (approval, companion question,
+  pairing), pixel art shows what is going on:
+  - `LOOKING FOR HOST`: the dongle is not linked, or out of range with the range
+    lock on.
+  - `READY CONNECTED`: linked, nothing in flight.
+  - Request/reply rings: reports passed in the last second.
+  - `TOUCH YOUR KEY`: the YubiKey says it waits for a touch.
+  - `SIGNED IN`, `REGISTERED` or `KEY RESET`: 2.5 s after the YubiKey answered
+    a touched request with success. Not after an error.
+  The live scenes name no site.
+- The status text shows instead with 5V off, until the YubiKey has answered
+  `INIT`, while not paired, with a low battery or a failed battery reading, with
+  a warning or an error on screen, during an update on trial and before a
+  restart. **The art never says `5V off`.** The developer mode address is on the
+  status text, so read it with 5V off.
 - While 5V is off, a tap opens the menu: **Device**, **YubiKey**, diagnostics
   and activity (above).
 - Diagnostics, `LOG`: the last 7 things that happened or went wrong, newest
@@ -258,7 +273,7 @@ board awake until 5V is switched on again or the board is reset.
   It is held in reset unless 5V is confirmed off or a question is up (above).
 - Button GPIO12: switch 5V on. GPIO12 or GPIO16 switches it off.
 - Button GPIO16 while 5V is off: demo of the screen design (nothing shown is
-  real; only the pairing screens are also driven by real events). Each press steps through
+  real). Each press steps through
   searching, idle, request/reply, touch, done, then pairing (confirm, dongle,
   swapping keys, paired, failed) and back to the status screen. GPIO12 leaves
   the demo and switches 5V on, also on the screens that say to press. The demo

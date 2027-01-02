@@ -12,16 +12,19 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use bridge_core::approval::Class;
 use bridge_core::companion::{
     decode_answer, Answer, DongleCompanion, FromPage, Inbox, Reports as CompanionReports,
     Wifi as Network,
 };
 use bridge_core::ctap2::{Client, HidTransport};
 use bridge_core::ctaphid::{
-    error_packet, Capabilities, Command, ErrorCode, Fragmenter, InitResponse, Packet, Reassembler,
-    Report, BROADCAST_CID,
+    error_packet, keepalive_packet, Capabilities, Command, ErrorCode, Fragmenter, InitResponse,
+    KeepaliveStatus, Packet, Reassembler, Report, BROADCAST_CID,
 };
-use bridge_core::link::{Entropy, EntropyUnavailable, PairingRecord, PairingStore};
+use bridge_core::link::{
+    Entropy, EntropyUnavailable, Identity, PairingRecord, PairingStore, KEY_LEN,
+};
 use bridge_core::pairing::{PairingDevice, Reports, SlotStore, Slots, IMAGE_LEN, SLOTS};
 use bridge_core::relay::refusal;
 use embedded_graphics::pixelcolor::Rgb565;
@@ -32,7 +35,7 @@ use fake_yubikey::oath::{Card, Credential};
 use fake_yubikey::{cred, Fake, Pipe};
 use key_unit_logic::activity::Event;
 use key_unit_logic::app::{self, App, Net, Platform, UsbEvent};
-use key_unit_logic::approval::Ask;
+use key_unit_logic::approval::{Ask, KEEPALIVE_PERIOD};
 use key_unit_logic::ccid::{BulkPipe, Ccid};
 use key_unit_logic::companion::Change;
 use key_unit_logic::diagnostics::{self, Link};
@@ -170,7 +173,10 @@ pub struct World {
     pub unix_start: Option<u64>,
     /// It takes `INIT` but no CTAP2 request.
     pub cbor_mute: bool,
-    /// The YubiKey has been touched; used up by the next job that waits.
+    /// The YubiKey waits for a touch before it answers a relayed registration,
+    /// sign-in or reset.
+    pub key_waits: bool,
+    /// The YubiKey has been touched; used up by the next request that waits.
     pub key_touched: bool,
     /// The 5V boost does not come up.
     pub boost_fault: bool,
@@ -286,6 +292,7 @@ impl Default for World {
             card: fake_card(),
             unix_start: Some(UNIX_START),
             cbor_mute: false,
+            key_waits: false,
             key_touched: false,
             boost_fault: false,
             i2c_dead: false,
@@ -507,6 +514,15 @@ impl MemorySlots {
     pub fn paired(&mut self) -> bool {
         SlotStore::new(self).load().is_ok()
     }
+
+    /// A made-up record, as if paired before.
+    pub fn pair(&mut self) {
+        // Nothing checks the keys here; memory cannot fail.
+        if let Ok(identity) = Identity::generate(&mut Counter(0)) {
+            let record = PairingRecord::new(&identity, [2; KEY_LEN], [3; KEY_LEN]);
+            let _ = SlotStore::new(self).save(&record);
+        }
+    }
 }
 
 /// The emulator's keys protect nothing.
@@ -681,6 +697,9 @@ struct Board {
     relay: KeyRelay,
     /// Channels the fake YubiKey has handed out.
     channels: u32,
+    /// The channel of the relayed request that waits for a touch, and when the
+    /// next keepalive for it is due.
+    awaiting_touch: Option<(u32, Duration)>,
     /// What the fake YubiKey is receiving.
     requests: Reassembler<1024>,
     /// Clock time of this boot.
@@ -1167,6 +1186,7 @@ impl Board {
             }
         }
         self.companion_reports();
+        self.touch_task();
         loop {
             let Some(report) = lock(&self.world).from_computer.pop_front() else {
                 break;
@@ -1196,12 +1216,46 @@ impl Board {
 
     /// The fake YubiKey: `INIT` on the broadcast channel gets a new channel, a
     /// `CBOR` request success, as if touched, and any other an error.
+    /// Keepalives until the fake YubiKey is touched, then its success.
+    fn touch_task(&mut self) {
+        let Some((cid, due)) = self.awaiting_touch else {
+            return;
+        };
+        if !self.attached || self.dongle_attached {
+            self.awaiting_touch = None;
+            return;
+        }
+        let now = self.now();
+        let touched = std::mem::take(&mut lock(&self.world).key_touched);
+        let reply = if touched {
+            self.awaiting_touch = None;
+            Fragmenter::new(cid, Command::CBOR, &[0])
+                .ok()
+                .and_then(|mut reports| reports.next())
+        } else if now >= due {
+            self.awaiting_touch = Some((cid, now + KEEPALIVE_PERIOD));
+            Some(keepalive_packet(cid, KeepaliveStatus::UP_NEEDED))
+        } else {
+            None
+        };
+        if let Some(reply) = reply {
+            if self.relay.from_usb(&reply, now) && !self.link_down() {
+                lock(&self.world).computer_gets(reply);
+            }
+        }
+    }
+
     fn answer(&mut self, report: &Report) -> Option<Report> {
         let message = match self.requests.push(report) {
             Ok(message) => message?,
             Err(e) => return Some(error_packet(e.cid, e.code)),
         };
         if message.command == Command::CBOR {
+            let asks = matches!(bridge_core::approval::ctap2(message.data), Class::Ask(..));
+            if asks && lock(&self.world).key_waits {
+                self.awaiting_touch = Some((message.cid, self.now()));
+                return None;
+            }
             return Fragmenter::new(message.cid, Command::CBOR, &[0])
                 .ok()?
                 .next();
@@ -1340,6 +1394,7 @@ impl Sim {
             page: Inbox::new(),
             key_unit: Inbox::new(),
             channels: 0,
+            awaiting_touch: None,
             requests: Reassembler::new(),
             booted,
             light: Ltr553::new(FakeLight(world.clone())),
@@ -1443,6 +1498,10 @@ impl Sim {
 
     pub fn session(&self) -> State {
         self.app.state()
+    }
+
+    pub fn live_scene(&self) -> Option<Scene> {
+        self.app.live_scene()
     }
 
     pub fn pairing_scene(&self) -> Option<Scene> {

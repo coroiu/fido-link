@@ -37,6 +37,10 @@ cargo run --release              # add `-- --double` for twice the size
 | `P` | save `target/screenshot-N.png` |
 | Esc | quit |
 
+The window starts paired, and its YubiKey waits for `T` before it answers a
+sign-in or registration, so that the scenes for real states show: `1`, then `G`
+and click `ALLOW`, then `T`.
+
 The title bar shows the fake states and whether 5V is on. While 5V is off, a
 click opens the menu, unless the screen shows a refusal or a 5V
 fault, or a restart is due. The picture is dimmed by the brightness setting and
@@ -81,6 +85,9 @@ END
 | `set dongle on\|off` | the dongle in the port, in place of the YubiKey |
 | `set dongle-button on\|off` | the dongle's BOOT button, for pairing |
 | `expect pairing SCENE\|none`, `expect paired on\|off` | the pairing screen; both boards paired |
+| `set paired on` | both boards paired, without the cable; takes effect at a `reset` |
+| `set key-waits on` | a relayed registration, sign-in or reset waits for `set touch on` |
+| `expect scene idle\|searching\|relaying\|touch\|done\|none` | the scene for what is really going on |
 | `expect paired key\|dongle on\|off` | one board's record |
 | `companion info`, `companion brightness PERCENT` (0 automatic), `companion screen-off SECONDS` | the settings page asks through the dongle's vendor interface; free, no question |
 | `companion approval on`, `companion range-lock on`, `companion wifi NAME [PASSWORD]`, `companion wifi clear` | a question on the key unit: hold `down 111 333; wait 3400; up` to confirm, `tap 111 429` to deny |

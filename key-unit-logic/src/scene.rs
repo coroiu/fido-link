@@ -7,6 +7,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
 
+use bridge_core::approval::Operation;
 use libm::{cos, floor, sin};
 
 pub const WIDTH: usize = 74;
@@ -15,8 +16,19 @@ pub const SCALE: usize = 3;
 /// One animation tick.
 pub const TICK_MS: u64 = 80;
 
-/// The site in the mock. Nothing supplies a real one yet.
-const SITE: &str = "WEBAUTHN.IO";
+/// The words on a scene that depend on what is going on.
+struct Caption {
+    site: &'static str,
+    done: &'static str,
+    after_done: &'static str,
+}
+
+/// As in the mock.
+const DEMO: Caption = Caption {
+    site: "WEBAUTHN.IO",
+    done: "SIGNED IN",
+    after_done: "SLEEPING SOON",
+};
 
 /// Centre column of text and rings.
 const CENTRE: i32 = 37;
@@ -137,8 +149,29 @@ impl Frame {
         })
     }
 
-    /// Draws `scene` as it looks `tick` ticks after it appeared.
+    /// Draws `scene` as it looks `tick` ticks after it appeared, with the
+    /// demo's made-up site.
     pub fn render(&mut self, scene: Scene, tick: u32) {
+        self.draw(scene, tick, &DEMO);
+    }
+
+    /// As [`render`](Self::render) for what is really going on: no site, which
+    /// nothing supplies, and `done` is what [`Scene::Done`] reports.
+    pub fn render_live(&mut self, scene: Scene, tick: u32, done: Option<Operation>) {
+        let done = match done {
+            Some(Operation::Register) => "REGISTERED",
+            Some(Operation::Reset) => "KEY RESET",
+            Some(Operation::SignIn) | None => "SIGNED IN",
+        };
+        let caption = Caption {
+            site: "",
+            done,
+            after_done: "",
+        };
+        self.draw(scene, tick, &caption);
+    }
+
+    fn draw(&mut self, scene: Scene, tick: u32, caption: &Caption) {
         self.backdrop(tick);
         match scene {
             Scene::Searching | Scene::Idle | Scene::Relaying | Scene::Touch | Scene::Done => {
@@ -179,7 +212,7 @@ impl Frame {
                 };
                 self.rings(direction, ink, tick % 36, 1.0);
                 self.text(word, 5, ink, 2);
-                self.text(SITE, 151, Ink::Text, 1);
+                self.text(caption.site, 151, Ink::Text, 1);
             }
             Scene::Touch => {
                 let on = tick % 10 < 5;
@@ -194,7 +227,7 @@ impl Frame {
                 self.rect(finger + 6, 98, 8, 9, Ink::Skin);
                 self.text("TOUCH", 52, Ink::Gold, 3);
                 self.text("YOUR KEY", 71, Ink::Gold, 2);
-                self.text(SITE, 151, Ink::Text, 1);
+                self.text(caption.site, 151, Ink::Text, 1);
             }
             Scene::Done => {
                 for i in 0..6 {
@@ -210,8 +243,8 @@ impl Frame {
                     let y = round(66.0 + sin(angle) * radius);
                     self.rect(x, y, 1, 1, Ink::Ok);
                 }
-                self.text("SIGNED IN", 6, Ink::Ok, 1);
-                self.text("SLEEPING SOON", 151, Ink::Text, 1);
+                self.text(caption.done, 6, Ink::Ok, 1);
+                self.text(caption.after_done, 151, Ink::Text, 1);
             }
             Scene::Confirm => {
                 self.text("PRESS", 5, Ink::Gold, 2);

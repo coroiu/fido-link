@@ -40,6 +40,14 @@ Esc       quit";
 
 pub fn run(double: bool) -> Result<(), Box<dyn Error>> {
     let world: Arc<Mutex<World>> = Arc::default();
+    {
+        // Paired, and a YubiKey that wants its touch, so that the live scenes
+        // show.
+        let mut world = lock(&world);
+        world.key_pairing.pair();
+        world.dongle_pairing.pair();
+        world.key_waits = true;
+    }
     let pixels = blank_pixels();
     let options = WindowOptions {
         scale: if double { Scale::X2 } else { Scale::X1 },
