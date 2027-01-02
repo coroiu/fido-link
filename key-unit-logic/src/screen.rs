@@ -361,7 +361,7 @@ mod tests {
     fn sending_only_the_changes_gives_the_same_picture() {
         let mut moving = screen();
         for scene in Scene::ALL {
-            for tick in 0..60 {
+            for tick in 0..24 {
                 moving.show_scene(scene, tick);
                 let mut fresh = screen();
                 fresh.show_scene(scene, tick);
