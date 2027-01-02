@@ -501,6 +501,10 @@ impl KeyRelay {
         if cid != watch.cid {
             return;
         }
+        // Late, to an `INIT` from before the watched request.
+        if command == Command::INIT {
+            return;
+        }
         watch.replied = now;
         if command == Command::KEEPALIVE {
             watch.waiting = data.first() == Some(&KeepaliveStatus::UP_NEEDED.0);

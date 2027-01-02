@@ -133,6 +133,13 @@ impl Outstanding {
             {
                 request.behind -= 1;
             }
+            // To an `INIT` from before what is waited for now: passed on, and
+            // that is still owed its own.
+            Packet::Init { command, .. }
+                if command == Command::INIT && request.command != Command::INIT =>
+            {
+                request.behind = request.behind.saturating_sub(1);
+            }
             Packet::Init { command, len, .. } if command != Command::KEEPALIVE => {
                 request.left = Some(usize::from(len).saturating_sub(INIT_DATA_LEN));
             }

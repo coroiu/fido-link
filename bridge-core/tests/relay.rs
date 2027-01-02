@@ -141,3 +141,21 @@ fn a_companion_frame_has_its_own_type_and_the_same_length() {
     assert_eq!(Frame::decode(bytes), Ok(Frame::Companion([5; 64])));
     assert_eq!(Frame::decode(&bytes[..64]), Err(FrameError::WrongLength));
 }
+
+#[test]
+fn a_late_init_reply_passes_and_does_not_settle_the_next_request() {
+    let init = init_request(5, &[1; 8]);
+    let reply = packets(5, Command::INIT, 17)[0];
+    let response = packets(5, Command::CBOR, 1)[0];
+    let mut outstanding = Outstanding::new();
+    outstanding.request(&init);
+    outstanding.request(&packets(5, Command::CBOR, 1)[0]);
+    assert!(outstanding.response(&reply));
+    assert!(outstanding.response(&response));
+    assert!(!outstanding.owes(5));
+
+    // To an `INIT` alone it is the answer.
+    outstanding.request(&init);
+    assert!(outstanding.response(&reply));
+    assert!(!outstanding.owes(5));
+}
