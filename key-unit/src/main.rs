@@ -13,6 +13,7 @@ mod pairing_store;
 mod session;
 mod sleep;
 mod stack;
+mod trial_note;
 mod usb_host;
 mod usb_link;
 mod wifi_log;
@@ -195,12 +196,7 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
     app::show_boot(&mut screen, reset, pmu, pmu_init);
     watchdog.feed()?;
 
-    // Its stack is taken now: the radios leave no block that large. Without it
-    // only the YubiKey menu is lost.
     stack::log_heap("boot");
-    let jobs = manage::Runner::spawn()
-        .map_err(|e| error!("no thread for YubiKey jobs: {e}"))
-        .ok();
 
     // Developer mode carries only logs and updates, so its failure is not
     // fatal. A new image that cannot start it is rolled back.
@@ -215,6 +211,10 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
         .ok();
     if let Some(nvs) = nvs.clone() {
         pairing_store::init(nvs);
+    }
+    if let Some(nvs) = nvs.clone() {
+        trial_note::init(nvs, running.trial);
+        trial_note::report();
     }
     let settings = nvs.clone().and_then(|nvs| {
         EspDefaultNvs::new(nvs, SETTINGS, true)
@@ -240,6 +240,7 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
             Err(e) => {
                 wifi_log::discard();
                 warn!("developer mode not started: {e}");
+                trial_note::failed(&format!("WiFi start: {e}"));
                 screen.set(Line::Wifi, &format!("{}: {e}", app::DEV_FAILED));
             }
         },
@@ -285,12 +286,20 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
         woken_by,
     };
 
+    // Its stack is taken between the radios: WiFi has what it takes to start,
+    // and Bluetooth leaves no block that large. Also on trial, so that an image
+    // where the rest does not fit is not kept. Without it only the YubiKey menu
+    // is lost.
+    stack::log_heap("before job thread");
+    let jobs = manage::Runner::spawn()
+        .map_err(|e| error!("no thread for YubiKey jobs: {e}"))
+        .ok();
+    stack::log_heap("after job thread");
+
     // Not fatal: the key unit's own functions work without the radio.
     if let Err(e) = ble::start() {
         error!("BLE task not started: {e}");
     }
-    // The radios allocate more as they connect: see the job's line too.
-    stack::log_heap("radios started");
 
     // The side button's two ends on GPIO12 and GPIO16, developer mode on BOOT,
     // which only selects download mode while the chip is being reset.
@@ -318,6 +327,7 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
     };
     let mut app = App::new(pmu, &mut screen, boot);
     let mut slow = SlowPass::default();
+    let mut report_due = net;
 
     loop {
         watchdog.feed()?;
@@ -334,6 +344,13 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
         }
         if !contact {
             app.touch_lost();
+        }
+        // What was logged before the network was up may be lost.
+        if report_due && dev_net::state().listening {
+            report_due = false;
+            stack::repeat_heaps();
+            trial_note::report();
+            trial_note::reported();
         }
         let started = uptime();
         let mut wait = app.step(&mut hardware, pmu, &mut screen);
@@ -588,11 +605,14 @@ impl Platform for Board {
     fn keep_image(&mut self) -> Result<(), String> {
         ota::confirm().map_err(|e| e.to_string())?;
         CONFIRMED.store(true, Ordering::Relaxed);
+        trial_note::clear();
         Ok(())
     }
 
     fn reboot(&mut self) {
         info!("restarting");
+        let network = dev_net::state();
+        trial_note::rolling_back(network.address.is_some(), network.listening);
         esp_idf_svc::hal::reset::restart();
     }
 }

@@ -34,7 +34,7 @@ use key_unit_logic::relay::{KeyRelay, Usage, QUEUE};
 use log::{info, warn};
 
 use crate::session::Session;
-use crate::stack::Watch;
+use crate::stack::{self, Watch};
 use crate::usb_host;
 
 const SCAN_MS: i32 = 5000;
@@ -357,6 +357,7 @@ fn run(queue: Receiver<Message>) {
     block_on(async {
         let device = BLEDevice::take();
         set_mtu(device);
+        stack::log_heap("BLE started");
         let mut radio = Radio::default();
         // The last client, kept until the next one is done with: NimBLE's task
         // may still be returning from its disconnect callback.

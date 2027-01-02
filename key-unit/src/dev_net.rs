@@ -23,8 +23,8 @@ use key_unit_logic::wifi;
 use log::{error, info, warn};
 
 use crate::ota::{Running, Updater};
-use crate::stack::Watch;
-use crate::{uptime, wifi_log};
+use crate::stack::{self, Watch};
+use crate::{trial_note, uptime, wifi_log};
 
 const SSID: Option<&str> = option_env!("WIFI_SSID");
 const PASSWORD: Option<&str> = option_env!("WIFI_PASS");
@@ -125,6 +125,7 @@ pub fn start(
     let mut wifi = BlockingWifi::wrap(EspWifi::new(modem, events.clone(), None)?, events)?;
     wifi.set_configuration(&config)?;
     wifi.start()?;
+    stack::log_heap("WiFi started");
 
     let key = UPDATE_KEY
         .and_then(parse_key)
@@ -152,6 +153,7 @@ fn run(mut wifi: BlockingWifi<EspWifi<'static>>, key: Option<VerifyingKey>, runn
     let mut socket = None;
     let mut listener = None;
     let mut next_alive = Duration::ZERO;
+    let mut been_up = false;
     loop {
         beat();
         if !wifi.is_up().unwrap_or(false) {
@@ -161,6 +163,7 @@ fn run(mut wifi: BlockingWifi<EspWifi<'static>>, key: Option<VerifyingKey>, runn
             // Both calls time out inside `BlockingWifi`.
             if let Err(e) = wifi.connect().and_then(|()| wifi.wait_netif_up()) {
                 warn!("WiFi connect: {e}");
+                trial_note::failed(&format!("WiFi connect: {e}"));
                 let _ = wifi.disconnect();
                 std::thread::sleep(RETRY);
                 continue;
@@ -170,6 +173,10 @@ fn run(mut wifi: BlockingWifi<EspWifi<'static>>, key: Option<VerifyingKey>, runn
             Ok(info) => IP.store(u32::from(info.ip), Ordering::Relaxed),
             Err(e) => warn!("WiFi address: {e}"),
         }
+        if !been_up {
+            been_up = true;
+            stack::log_heap("WiFi up");
+        }
         if listener.is_none() && key.is_some() {
             listener = listen().map_err(|e| warn!("update listener: {e}")).ok();
         }
@@ -178,7 +185,8 @@ fn run(mut wifi: BlockingWifi<EspWifi<'static>>, key: Option<VerifyingKey>, runn
         if uptime() >= next_alive {
             next_alive = uptime() + ALIVE_PERIOD;
             let ip = Ipv4Addr::from(IP.load(Ordering::Relaxed));
-            info!("alive at {ip}, ota_{}", running.slot);
+            let heap = stack::Heap::now();
+            info!("alive at {ip}, ota_{}, heap {heap}", running.slot);
         }
         if socket.is_none() {
             socket = UdpSocket::bind("0.0.0.0:0")

@@ -3,8 +3,8 @@
 //! through the control loop and go out through a [`Port`]. Nothing here logs
 //! report payloads or PINs.
 //!
-//! The thread and its stack are made once, at boot, before the radios: once they
-//! run, internal memory has no block of that size left.
+//! The thread and its stack are made once, at boot, after WiFi has started and
+//! before Bluetooth: after that, internal memory has no block of that size left.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
@@ -44,7 +44,7 @@ pub struct Runner {
 }
 
 impl Runner {
-    /// Takes the stack. Call before anything else takes large blocks.
+    /// Takes the stack. Call before Bluetooth starts: see the main function.
     pub fn spawn() -> std::io::Result<Self> {
         let (orders, incoming) = mpsc::channel::<Order>();
         std::thread::Builder::new()
