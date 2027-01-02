@@ -17,8 +17,7 @@ cargo run --release              # add `-- --double` for twice the size
 | Input | Meaning |
 |---|---|
 | mouse | touch |
-| `1` | GPIO12 button (power), held while the key is |
-| `2` | GPIO16 button (demo) |
+| `1`, `2` | the side button, either end (GPIO12, GPIO16), held while the key is |
 | `3` | BOOT button (GPIO0); hold 3 s to toggle developer mode |
 | `U` | an update arrives over WiFi |
 | `N` | network task stuck |
@@ -52,7 +51,7 @@ until the emulator is closed.
 Time is simulated: scripts run at once and give the same pictures every time.
 
 ```sh
-cargo run -q -- run -e 'press demo; wait 500; shot target/searching.png'
+cargo run -q -- run -e 'press side; wait 500; shot target/on.png'
 cargo run -q -- run my.script    # one command per line, # comments
 cargo run -q -- run - <<'END'
 press power
@@ -69,7 +68,7 @@ END
 | `tap X Y` | touch and release, in panel pixels, then 0.3 s for a new screen to settle |
 | `drag X1 Y1 X2 Y2 [MS]` | swipe, 200 ms unless given |
 | `down X Y`, `move X Y`, `up [X Y]` | a touch step by step |
-| `press power\|demo\|boot [MS]` | press a button (`gpio12`, `gpio16`, `gpio0`) |
+| `press side\|power\|demo\|boot [MS]` | press a button; `power` (`gpio12`, also `side`) and `demo` (`gpio16`) are the two ends of the side button, `boot` is `gpio0` |
 | `update` | an update has been installed over WiFi |
 | `hold B`, `release B` | keep a button down |
 | `set cable\|yubikey\|yubikey-mute\|boost-fault\|adc-fault\|i2c-dead\|stuck-on\|watchdog-dead\|net-stuck\|usb-stuck\|deinit-fault on\|off` | fake states; `watchdog-dead`: the PMU watchdog clears nothing |
@@ -137,8 +136,8 @@ Buttons arrive as levels through `app::Platform`, touches as
 `input::Touch::{Down, Move, Up}` through `App::touch`; on the board they come
 from the `cst226se` driver, which the emulator does not run.
 
-Asleep, the panel is black, only GPIO12, GPIO16 and RESET do anything (a button
+Asleep, the panel is black, only the side button and RESET do anything (a button
 boots the firmware afresh) and the dongle refuses the computer's requests.
 
 The YubiKey menu switches 5V on for each job and off again, so that the touchscreen
-never runs while 5V is on; GPIO12 or GPIO16 cancels a job. The PIN pad is digits only.
+never runs while 5V is on; the side button cancels a job. The PIN pad is digits only.

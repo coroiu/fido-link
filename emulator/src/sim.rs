@@ -259,7 +259,7 @@ pub struct World {
     pub settings_stored: usize,
     /// Restart the firmware, as the RESET button does.
     pub reset: bool,
-    /// In deep sleep: only GPIO12, GPIO16 and RESET do anything.
+    /// In deep sleep: only the side button and RESET do anything.
     pub asleep: bool,
     /// The link is shutting down, or has.
     pub parking: bool,

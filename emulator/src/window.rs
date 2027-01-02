@@ -17,8 +17,7 @@ use crate::sim::{blank_pixels, lit, lock, Clock, Image, Sim, Wifi, World, HEIGHT
 
 pub const KEYS: &str = "\
 mouse     touch
-1         GPIO12 button (power)
-2         GPIO16 button (demo)
+1, 2      side button, either end
 3         BOOT button (hold 3 s: developer mode)
 U         an update arrives over WiFi
 N         network task stuck

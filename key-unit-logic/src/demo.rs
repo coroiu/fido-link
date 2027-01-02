@@ -1,10 +1,8 @@
-//! What the buttons do, and a demo of the pixel art screens until there is a
-//! radio link to drive them.
+//! What the side button does to 5V, and a demo of the pixel art screens.
 //!
-//! The power button works as the 5V button always has. The demo button steps
-//! through the screens while 5V is off; while 5V is on it switches it off.
-//! The demo is never shown unless the PMU has confirmed 5V off, so the status
-//! screen with its warnings always wins.
+//! The demo is started from the menu and stepped through by tapping the screen.
+//! It is never shown unless the PMU has confirmed 5V off, so the status screen
+//! with its warnings always wins.
 
 use core::time::Duration;
 
@@ -14,7 +12,6 @@ use crate::scene::{Scene, TICK_MS};
 pub enum Action {
     PowerOn,
     PowerOff,
-    NextScene,
 }
 
 /// The state of the 5V output as far as the buttons care.
@@ -30,13 +27,11 @@ pub enum Supply {
     Ready,
 }
 
-pub fn action(power_clicked: bool, demo_clicked: bool, supply: Supply) -> Option<Action> {
+pub fn action(side_clicked: bool, supply: Supply) -> Option<Action> {
     match supply {
-        Supply::On => (power_clicked || demo_clicked).then_some(Action::PowerOff),
+        Supply::On => side_clicked.then_some(Action::PowerOff),
         Supply::Unconfirmed => None,
-        Supply::Off | Supply::Ready if power_clicked => Some(Action::PowerOn),
-        Supply::Ready if demo_clicked => Some(Action::NextScene),
-        Supply::Off | Supply::Ready => None,
+        Supply::Off | Supply::Ready => side_clicked.then_some(Action::PowerOn),
     }
 }
 
@@ -55,6 +50,10 @@ impl Demo {
         }
         .copied();
         self.current = scene.map(|scene| (scene, now));
+    }
+
+    pub fn is_showing(&self) -> bool {
+        self.current.is_some()
     }
 
     pub fn stop(&mut self) {
@@ -89,25 +88,18 @@ mod tests {
     }
 
     #[test]
-    fn either_button_switches_5v_off() {
-        assert_eq!(action(true, false, Supply::On), Some(Action::PowerOff));
-        assert_eq!(action(false, true, Supply::On), Some(Action::PowerOff));
-        assert_eq!(action(false, false, Supply::On), None);
-    }
-
-    #[test]
-    fn only_the_power_button_switches_5v_on() {
+    fn the_side_button_switches_5v_on_and_off() {
+        assert_eq!(action(true, Supply::On), Some(Action::PowerOff));
+        assert_eq!(action(false, Supply::On), None);
         for supply in [Supply::Off, Supply::Ready] {
-            assert_eq!(action(true, false, supply), Some(Action::PowerOn));
-            assert_eq!(action(true, true, supply), Some(Action::PowerOn));
+            assert_eq!(action(true, supply), Some(Action::PowerOn));
+            assert_eq!(action(false, supply), None);
         }
-        assert_eq!(action(false, true, Supply::Ready), Some(Action::NextScene));
-        assert_eq!(action(false, true, Supply::Off), None);
     }
 
     #[test]
     fn nothing_happens_while_5v_is_unconfirmed() {
-        assert_eq!(action(true, true, Supply::Unconfirmed), None);
+        assert_eq!(action(true, Supply::Unconfirmed), None);
     }
 
     #[test]

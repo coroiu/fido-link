@@ -685,10 +685,12 @@ fn point(x: &str, y: &str) -> Result<Point, Box<dyn Error>> {
 
 fn button(name: &str) -> Result<Button, Box<dyn Error>> {
     match name {
-        "power" | "gpio12" => Ok(Button::Power),
+        "side" | "power" | "gpio12" => Ok(Button::Power),
         "demo" | "gpio16" => Ok(Button::Demo),
         "boot" | "gpio0" => Ok(Button::Boot),
-        _ => Err(format!("no button {name}: power (gpio12), demo (gpio16) or boot (gpio0)").into()),
+        _ => Err(
+            format!("no button {name}: side, power (gpio12), demo (gpio16) or boot (gpio0)").into(),
+        ),
     }
 }
 
@@ -706,6 +708,7 @@ mod tests {
 
     use super::*;
     use crate::sim::{blank_pixels, Clock};
+    use key_unit_logic::scene::Scene;
 
     fn script() -> Script {
         Script::new(Sim::new(Arc::default(), blank_pixels(), Clock::simulated()))
@@ -871,7 +874,7 @@ mod tests {
         run(
             &mut script(),
             "press power; set stuck-on on; press demo; expect 5v on; expect text MAY BE ON; \
-             set stuck-on off; wait 1100; expect 5v off; expect text 5V off. Press GPIO12",
+             set stuck-on off; wait 1100; expect 5v off; expect text 5V off. Side button for 5V",
         );
     }
 
@@ -883,11 +886,46 @@ mod tests {
         );
     }
 
+    /// From a closed menu: the demo, through the last row of the device screen.
+    const OPEN_DEMO: &str = "tap 111 240; tap 111 81; drag 111 321 111 81; wait 500; \
+         tap 111 387; expect menu closed";
+
     #[test]
-    fn the_demo_button_shows_art() {
+    fn the_menu_shows_the_demo_and_taps_step_through_it() {
         let mut script = script();
-        run(&mut script, "press demo");
-        assert!(script.sim.showing_art());
+        run(&mut script, OPEN_DEMO);
+        for _ in Scene::ALL {
+            assert!(script.sim.showing_art());
+            run(
+                &mut script,
+                "tap 111 240; expect menu closed; expect 5v off",
+            );
+        }
+        assert!(!script.sim.showing_art());
+        run(&mut script, "tap 111 240; expect menu MENU");
+    }
+
+    #[test]
+    fn the_side_button_leaves_the_demo_and_switches_5v_on() {
+        let mut script = script();
+        run(&mut script, OPEN_DEMO);
+        run(&mut script, "press side; expect 5v on");
+        assert!(!script.sim.showing_art());
+    }
+
+    #[test]
+    fn both_ends_of_the_side_button_are_one_press() {
+        // Overlapping, either one first. Gaps are `SideButton`'s tests.
+        for (first, second) in [("power", "demo"), ("demo", "power")] {
+            let mut script = script();
+            run(
+                &mut script,
+                &format!(
+                    "wait 200; hold {first}; hold {second}; release {first}; release {second}; \
+                     wait 500; expect 5v on; press {first}; expect 5v off"
+                ),
+            );
+        }
     }
 
     const OPEN_MENU: &str = "tap 111 240; tap 111 81; expect menu DEVICE";
@@ -1116,11 +1154,13 @@ mod tests {
     }
 
     #[test]
-    fn the_demo_button_leaves_the_menu() {
-        let mut script = script();
-        run(&mut script, "tap 111 240; press demo; expect menu closed");
-        assert!(script.sim.showing_art());
-        run(&mut script, "tap 111 240; expect menu MENU");
+    fn either_end_of_the_side_button_switches_5v_on_from_the_menu() {
+        for end in ["power", "demo"] {
+            run(
+                &mut script(),
+                &format!("tap 111 240; press {end}; expect 5v on; expect menu closed"),
+            );
+        }
     }
 
     /// From a closed menu: the YubiKey screen, its status read.
@@ -2196,7 +2236,7 @@ mod tests {
             "set dongle-button on; press power; wait 31000; expect pairing pairingfailed; \
              expect paired off; set dongle-button off",
         );
-        // GPIO12 tries again.
+        // The side button tries again.
         run(&mut script, "press power; expect pairing dongle");
         run(&mut script, DONGLE_BUTTON);
         run(&mut script, "expect paired on");
@@ -2214,18 +2254,29 @@ mod tests {
     }
 
     #[test]
-    fn the_other_button_and_time_end_a_pairing_screen() {
+    fn unplugging_and_time_cancel_a_pairing_screen() {
         let mut script = script();
         run(&mut script, PLUG_DONGLE);
         assert!(lock(&script.sim.world).link_paused);
         run(
             &mut script,
-            "press demo; expect 5v off; expect pairing none",
+            "set dongle off; expect 5v off; expect pairing none",
         );
         assert!(!lock(&script.sim.world).link_paused);
-        run(&mut script, "set dongle off");
         run(&mut script, PLUG_DONGLE);
         run(&mut script, "wait 61000; expect 5v off; expect paired off");
+    }
+
+    #[test]
+    fn the_side_button_confirms_once_and_cancels_the_exchange() {
+        let mut script = script();
+        run(&mut script, PLUG_DONGLE);
+        // Both ends at once confirm, and do no more than that.
+        run(
+            &mut script,
+            "hold power; hold demo; release power; release demo; expect pairing dongle; \
+             expect 5v on; wait 500; press demo; expect 5v off; expect paired off",
+        );
     }
 
     #[test]
@@ -2439,15 +2490,17 @@ mod tests {
     }
 
     #[test]
-    fn a_button_denies_and_the_power_button_still_switches_5v_off() {
-        let mut script = relaying();
-        run(
-            &mut script,
-            "computer signin webauthn.io; press demo; expect computer denied; expect 5v on; \
-             expect relayed 0; wait 3000; computer signin webauthn.io; expect touch on; \
-             press power; expect computer denied; expect 5v off; expect relayed 0; \
-             expect bus clean",
-        );
+    fn either_end_of_the_side_button_denies_and_switches_5v_off() {
+        for end in ["power", "demo"] {
+            let mut script = relaying();
+            run(
+                &mut script,
+                &format!(
+                    "computer signin webauthn.io; press {end}; expect computer denied; \
+                     expect 5v off; expect relayed 0; expect bus clean"
+                ),
+            );
+        }
     }
 
     #[test]
@@ -2528,7 +2581,7 @@ mod tests {
     }
 
     /// The range lock switched on in the menu, then 5V on for the computer.
-    const RANGE_LOCKED: &str = "tap 111 240; tap 111 81; drag 111 321 111 81; tap 111 387; \
+    const RANGE_LOCKED: &str = "tap 111 240; tap 111 81; drag 111 321 111 81; tap 111 327; \
          tap 111 450; tap 111 450; expect menu closed; press power; wait 1000; expect 5v on; \
          expect computer reply";
 
@@ -2565,7 +2618,7 @@ mod tests {
     fn diagnostics_say_that_the_dongle_is_out_of_range() {
         run(
             &mut script(),
-            "tap 111 240; tap 111 81; drag 111 321 111 81; tap 111 387; tap 111 450; \
+            "tap 111 240; tap 111 81; drag 111 321 111 81; tap 111 327; tap 111 450; \
              set signal -90; wait 4000; expect diag LINK UP -90 DBM OUT OF RANGE; \
              set signal -60; wait 100; expect diag LINK UP -60 DBM BATTERY",
         );
@@ -2608,29 +2661,30 @@ mod tests {
     }
 
     #[test]
-    fn gpio16_only_wakes() {
+    fn touch_and_boot_do_not_wake() {
         let mut script = script();
         run(&mut script, ASLEEP);
         run(
             &mut script,
-            "tap 111 240; expect sleep asleep; press boot; expect sleep asleep; \
-             press demo; expect sleep awake; expect boots 2; expect backlight 70; \
-             expect 5v off; expect adc on; wait 1000; expect 5v off; expect light active",
+            "tap 111 240; expect sleep asleep; press boot; expect sleep asleep; expect boots 1",
         );
-        assert!(!script.sim.showing_art());
-        // And it sleeps again.
-        run(&mut script, ASLEEP);
     }
 
     #[test]
-    fn gpio12_wakes_and_switches_5v_on_and_holding_it_is_not_a_second_click() {
-        let mut script = script();
-        run(&mut script, ASLEEP);
-        run(
-            &mut script,
-            "hold power; wait 3000; expect sleep awake; expect boots 2; expect 5v on; \
-             release power; wait 500; expect 5v on; press power; expect 5v off",
-        );
+    fn either_end_wakes_and_switches_5v_on_and_holding_it_is_not_a_second_click() {
+        for end in ["power", "demo"] {
+            let mut script = script();
+            run(&mut script, ASLEEP);
+            run(
+                &mut script,
+                &format!(
+                    "hold {end}; wait 3000; expect sleep awake; expect boots 2; expect 5v on; \
+                     release {end}; wait 500; expect 5v on; press {end}; expect 5v off"
+                ),
+            );
+            // And it sleeps again.
+            run(&mut script, ASLEEP);
+        }
     }
 
     #[test]
@@ -2670,7 +2724,7 @@ mod tests {
             "set park-hang on; wait 151000; expect sleep parking; computer; \
              expect computer error; tap 111 240; expect sleep awake; expect menu closed; \
              expect backlight 70; wait 151000; expect sleep parking; press demo; \
-             expect sleep awake; computer; expect computer error; expect boots 1",
+             expect sleep awake; expect 5v on; expect boots 1",
         );
     }
 

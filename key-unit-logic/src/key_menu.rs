@@ -392,7 +392,8 @@ fn draw_busy(frame: &mut Frame, intent: &Intent, touch: bool) {
         }
     }
     centred(frame, "KEEP KEY IN", 120, Ink::Text, 1);
-    centred(frame, "GPIO12 CANCELS", 149, Ink::Metal, 1);
+    centred(frame, "SIDE BUTTON", 142, Ink::Metal, 1);
+    centred(frame, "CANCELS", 149, Ink::Metal, 1);
 }
 
 pub(crate) fn draw_confirm(frame: &mut Frame, pressed: Option<Point>, progress: u8) {

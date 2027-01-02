@@ -29,6 +29,15 @@ Three things switch a forgotten or uncontrolled 5V off:
 
 See the [decision record](../.planning/decisions/2026-12-31-5v-dead-man-switch.md).
 
+## Side button
+
+GPIO12 and GPIO16 are the two ends of one rocker, too close to be pressed apart,
+so they are one button, **the side button**: either end or both, one press is
+one action (both must be let go for 80 ms before the next counts). With 5V off
+it switches 5V on, also from sleep; otherwise it switches 5V off, denying what
+is asked or cancelling a menu job on the way (a job's is just a cancel). With a
+dongle in the port it confirms or retries the pairing.
+
 ## Build and flash
 
 Needs the `esp` Rust toolchain, `ldproxy`, `espflash` and ESP-IDF v5.5.5 in
@@ -57,13 +66,15 @@ YubiKey's FIDO interface is open. Before that it answers `CTAPHID_ERROR`.
 
 ### Pairing
 
-1. Unplug the YubiKey, press GPIO12 and plug the dongle into the port.
-2. `PRESS TO PAIR`: press GPIO12.
+1. Unplug the YubiKey, press the side button and plug the dongle into the port.
+2. `PRESS TO PAIR`: press the side button.
 3. `NOW PRESS DONGLE`: press the dongle's BOOT button (30 s).
 4. `PAIRED`: unplug the dongle; 5V goes off.
 
-GPIO16, or GPIO12 on the last screen, switches 5V off. After a failure GPIO12
-tries again. The record is kept unencrypted in NVS; a new pairing replaces it.
+While the keys are being swapped, and on `PAIRED`, the side button switches 5V
+off. On `PRESS TO PAIR` it confirms and after a failure it tries again, so there
+unplug the dongle to cancel, or wait: a screen left unanswered for 60 s switches
+5V off. The record is kept unencrypted in NVS; a new pairing replaces it.
 The link is down while a dongle is in the port.
 
 ### Forgetting the dongle
@@ -98,8 +109,8 @@ FEATURES=plaintext-link ./dev.sh build         # with WiFi developer mode
 On by default (menu, Device, `APPROVAL`). A registration, sign-in or reset from
 the computer (CTAP2 `makeCredential`, `getAssertion` and `reset`, U2F register
 and authenticate) does not reach the YubiKey until it is allowed: the screen
-shows which and the site, and `ALLOW` and `DENY`. **Only a tap allows.** GPIO16
-denies; GPIO12 denies and switches 5V off, as it always does. No answer in 30 s
+shows which and the site, and `ALLOW` and `DENY`. **Only a tap allows.** The
+side button denies and switches 5V off. No answer in 30 s
 is a denial, and for 3 s after a denial nothing more is asked. A question that
 follows another arms `ALLOW` after 1 s. The YubiKey's own touch is still needed
 afterwards. U2F names no site, only its hash. A wrapped site name has `>` at the
@@ -216,15 +227,14 @@ against leaving the key unit behind, not against an attacker's radio.
 **Built and run in the emulator only.** 2 minutes after the screen goes dark the
 board goes into deep sleep, but only with 5V confirmed off and the PMU set up, no
 USB input, no YubiKey menu job, pairing, power warning, question or pending
-restart, developer mode off, no update on trial and GPIO12 and GPIO16 let go. A
+restart, developer mode off, no update on trial and the side button let go. A
 warning (`REFUSED`, `5V failed`, `5V FAULT`) keeps the screen lit and so the
 board awake until 5V is switched on again or the board is reset.
 
 - The link to the dongle is shut down first, so the dongle sees it go at once; a
   button or a touch during that keeps the board awake. A link that has not shut
   down after 60 s is slept through.
-- GPIO16 wakes. GPIO12 wakes and switches 5V on, after the usual check of the
-  port. Touch and BOOT do not wake. Waking is a fresh boot.
+- The side button wakes and switches 5V on, after the usual check of the port. Touch and BOOT do not wake. Waking is a fresh boot.
 - Asleep, the computer's requests get an error from the dongle.
 - The activity log and the diagnostics log are in RAM: each sleep clears them.
 
@@ -254,7 +264,7 @@ board awake until 5V is switched on again or the board is reset.
   RAM only.
 - YubiKey: set or change the PIN (digits only on the pad), list and delete
   passkeys, info, reset. Each operation switches 5V on, does its job and
-  switches it off, so a reset always follows a fresh power-up. Either button
+  switches it off, so a reset always follows a fresh power-up. The side button
   cancels. Delete and reset need a 3 s hold; reset also a touch on the YubiKey.
   PINs are not cached. A lost answer is reported as unknown, never resent.
 - Device: screen off time (15 s to
@@ -271,16 +281,15 @@ board awake until 5V is switched on again or the board is reset.
   confirmed off**. A touch then only wakes it; a button also does its job.
 - The touch controller (CST226SE, 0x5A, reset GPIO13) shares the PMU's I2C bus.
   It is held in reset unless 5V is confirmed off or a question is up (above).
-- Button GPIO12: switch 5V on. GPIO12 or GPIO16 switches it off.
-- Button GPIO16 while 5V is off: demo of the screen design (nothing shown is
-  real). Each press steps through
-  searching, idle, request/reply, touch, done, then pairing (confirm, dongle,
-  swapping keys, paired, failed) and back to the status screen. GPIO12 leaves
-  the demo and switches 5V on, also on the screens that say to press. The demo
-  only runs while the PMU is set up and 5V is confirmed off, so `5V MAY BE ON`
-  always replaces it.
+- The side button: see [Side button](#side-button).
+- Demo of the screen design (nothing shown is real): menu, Device, `DEMO`. Each
+  tap steps through searching, idle, request/reply, touch, done, then pairing
+  (confirm, dongle, swapping keys, paired, failed) and back to the status screen.
+  The side button leaves the demo and switches 5V on, also on the screens that
+  say to press. The demo only runs while the PMU is set up and 5V is confirmed
+  off, so `5V MAY BE ON` always replaces it.
 - 5V goes off when the device is removed, or if nothing enumerates in 30 s.
-- 5V also goes off after 2 minutes idle: `5V off: idle 2 min. Press GPIO12`, and
+- 5V also goes off after 2 minutes idle: `5V off: idle 2 min. Press side button`, and
   `IDLE 2 MIN` in the diagnostics log. Until then the computer gets errors, as
   with any 5V off. The screen goes dark and the board sleeps as usual after that.
   Idle means that for 2 minutes no report or keepalive passed between the
@@ -288,7 +297,7 @@ board awake until 5V is switched on again or the board is reset.
   time), with no request being read or waiting for approval, no YubiKey menu job
   and no dongle in the port. A request the YubiKey stops answering is idle too.
   **Typing a PIN in the browser for over 2 minutes fails**: nothing is sent
-  meanwhile, so 5V goes off under it. Press GPIO12 and start over.
+  meanwhile, so 5V goes off under it. Press the side button and start over.
 - `5V MAY BE ON` means the PMU has not confirmed the output off; it retries
   every second.
 - Charge current is 256 mA, precharge and termination 64 mA. The cell's limits
@@ -336,12 +345,13 @@ What to read in the log:
    as in [WiFi developer mode](#wifi-developer-mode)). Screen is lit, portrait,
    text is upright, not mirrored, not clipped, white on black. Battery voltage is
    plausible.
-2. With USB still connected, press the 5V button (GPIO12; "the button" below):
+2. With USB still connected, press the side button ("the button" below):
    it must show `REFUSED`. VBUS stays at the computer's voltage.
 3. Unplug USB (board stays on by battery), nothing in the port. Press the
    button: `5V on`, about 5 V on VBUS. After 30 s: `5V off`, 0 V.
 4. Switch 5V on and press RESET: 5V goes off at boot, 0 V.
-5. Switch 5V on and press the button (and again with GPIO16): 0 V each time.
+5. Switch 5V on and press one end of the button, then again with the other end,
+   then with both: 0 V each time, and one press never switches 5V back on.
 6. Developer mode: the screen says `Dev mode off` and the board is not on the
    network. Hold BOOT: it restarts and shows `Dev mode ON` with an address, and
    `./dev.sh logs` shows lines. Hold BOOT again: off. Press RESET: still off.
@@ -387,9 +397,9 @@ The PMU watchdog, with only a meter on the port (no computer):
 
 ### C. Screen, settings, updates
 
-14. 5V off, press GPIO16 (note which physical button it is): the art is upright
+14. 5V off, menu, Device, `DEMO`: the art is upright
     with the laptop at the top, not mirrored or clipped, colours match `all.png`
-    (below), the animation is smooth and buttons still react. The eleventh press
+    (below), the animation is smooth and buttons still react. The eleventh tap
     brings back the status screen, complete.
 15. Backlight: brightness changes through its five steps and the screen goes
     dark on time. A V1.0 board only switches on and off; note the board version.
@@ -417,7 +427,7 @@ key unit that will hold a real YubiKey).
 
 21. Pair, as in [Pairing](#pairing): `PAIRED`, then unplug the dongle and 5V
     goes off. Try once without pressing the dongle's button: it fails after 30 s
-    and GPIO12 tries again.
+    and the side button tries again.
 22. Plug the dongle into the computer. Diagnostics shows `LINK` `UP` and a
     signal, and `LOG` has `LINK UP`.
 23. Approval off (menu, Device), 5V on with the spare YubiKey: register and sign
@@ -440,9 +450,9 @@ key unit that will hold a real YubiKey).
 27. Approval on (the default), 5V on, linked: sign in. The question shows the
     site, `ALLOW` by tap works and 5V stays on. **The YubiKey's touch comes
     after the tap**: it must not ask for a touch before `ALLOW`.
-28. Deny by tap, by GPIO16 and by waiting 30 s: each is refused at the computer
+28. Deny by tap, by the side button (5V goes off) and by waiting 30 s: each is refused at the computer
     and the YubiKey does not blink.
-29. Press GPIO12 during a question: 5V goes off and reads 0 V. Repeat with a
+29. Press the side button during a question: 5V goes off and reads 0 V. Repeat with a
     finger on the screen.
 30. A site that only speaks U2F: register and sign in. The question shows the
     hash, and works as above.
@@ -506,19 +516,19 @@ awake and asleep: a tap wakes it only while awake.
     bit: a tap does nothing. The dongle shows the link lost.
 43. Measure the battery current asleep (board version noted), and before sleeping
     with the screen dark. 5V stays at 0 V throughout, also while waking.
-44. GPIO16 wakes: screen on, 5V off, the reset reason says deep sleep. Sleep
-    again, then GPIO12: 5V comes on. Hold GPIO12 for a few seconds through the
-    wake: 5V stays on. A short press wakes it too. BOOT does nothing.
-45. Asleep, try a sign-in: an error at once. Wake with GPIO12 and try again; note
+44. The side button wakes and 5V comes on; try each end, sleeping in between.
+    Hold it for a few seconds through the wake: 5V stays on. A short press
+    wakes it too. BOOT does nothing.
+45. Asleep, try a sign-in: an error at once. Wake with the side button and try again; note
     whether the browser picks the key up by itself or needs a retry. Note the
     time from the press to `LINK UP` and to the YubiKey answering.
 46. Asleep, the screen and backlight stay dark (V1.0 and V1.1 differ) and touch
     stays in reset (GPIO13 low). After waking both work.
-47. Asleep, plug in USB: it charges; press GPIO12: `REFUSED`, VBUS at the
+47. Asleep, plug in USB: it charges; press the side button: `REFUSED`, VBUS at the
     computer's voltage. Awake with USB in: it never sleeps.
 48. Sleep and wake ten times, some with the dongle off: no hang while the link
     shuts down (no restart by the watchdog, and it does not take 60 s), and the
-    link and touch come back each time. Press GPIO16 just as it goes to sleep.
+    link and touch come back each time. Press the side button just as it goes to sleep.
 49. Brightness automatic after waking: the light sensor works again.
 50. Plug and unplug, a long sign-in, a YubiKey menu job, an update: never
     `USB stuck: restarting`. A real hang cannot be provoked: use a debug build

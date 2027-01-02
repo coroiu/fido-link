@@ -283,7 +283,7 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
         error!("BLE task not started: {e}");
     }
 
-    // 5V on GPIO12, demo on GPIO16 (both switch 5V off), developer mode on BOOT,
+    // The side button's two ends on GPIO12 and GPIO16, developer mode on BOOT,
     // which only selects download mode while the chip is being reset.
     sleep::release_buttons();
     let buttons = [

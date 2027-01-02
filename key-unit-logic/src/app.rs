@@ -32,7 +32,7 @@ use crate::devmode::{self, LongPress, Trial, Verdict};
 use crate::diagnostics::Link;
 use crate::fido::{Expired, InitProbe, Outcome, Report};
 use crate::health;
-use crate::input::{Button, Touch};
+use crate::input::{Button, SideButton, Touch};
 use crate::live::Live;
 use crate::menu::{Command, Info, Menu, SETTLE_TIME};
 use crate::pairing;
@@ -58,10 +58,10 @@ const PORT_RETRY_PERIOD: Duration = Duration::from_secs(1);
 /// After a sleep that the PMU would not allow.
 const SLEEP_RETRY_PERIOD: Duration = Duration::from_secs(10);
 const MAY_BE_ON: &str = "5V MAY BE ON: do not plug in USB";
-const OFF_PROMPT: &str = "5V off. Press GPIO12 for 5V";
-const REFUSED: &str = "REFUSED: unplug USB, then press GPIO12";
-const FAILED: &str = "5V failed. Press GPIO12 to retry";
-const FAULT: &str = "5V FAULT. Press GPIO12 to retry";
+const OFF_PROMPT: &str = "5V off. Side button for 5V";
+const REFUSED: &str = "REFUSED: unplug USB, press side button";
+const FAILED: &str = "5V failed. Side button retries";
+const FAULT: &str = "5V FAULT. Side button retries";
 const ERROR_REFUSED: &str = "5V REFUSED: USB IN";
 const ERROR_5V_ON: &str = "5V ON FAILED";
 const ERROR_PMU_SETUP: &str = "PMU SETUP FAILED";
@@ -86,7 +86,7 @@ const PROMPT_MIN_PERCENT: u8 = 30;
 const KEY_TIMEOUT: Duration = Duration::from_secs(10);
 /// For a whole job, which is longer than the YubiKey waits for a touch.
 const JOB_TIMEOUT: Duration = Duration::from_secs(60);
-const IDLE_OFF: &str = "5V off: idle 2 min. Press GPIO12";
+const IDLE_OFF: &str = "5V off: idle 2 min. Press side button";
 const KEY_DONE: &str = "5V off. YubiKey menu done";
 const PAIRING_OVER: &str = "5V off. Pairing over";
 /// How long a pairing cut off by unplugging stays on screen.
@@ -350,7 +350,9 @@ impl Run {
 
 pub struct App {
     state: State,
-    was_pressed: [bool; 3],
+    side: SideButton,
+    /// The demo was tapped since the last step.
+    demo_tap: bool,
     dev_mode: bool,
     toggle: LongPress,
     trial: Trial,
@@ -485,8 +487,8 @@ impl App {
             reboot: None,
             reboot_at: None,
             state: State::Off,
-            // A button held through boot is not a click.
-            was_pressed: [true; 3],
+            side: SideButton::default(),
+            demo_tap: false,
             demo: Demo::default(),
             live: Live::default(),
             key_ready: false,
@@ -563,11 +565,13 @@ impl App {
         if self.waking || !self.menu_allowed || self.run.is_some() {
             return;
         }
+        // A tap on the demo moves it on.
+        if self.demo.is_showing() {
+            self.demo_tap |= matches!(touch, Touch::Up(_));
+            return;
+        }
         if let Some(command) = self.menu.touch(touch) {
             self.take(command);
-        }
-        if self.menu.title().is_some() {
-            self.demo.stop();
         }
     }
 
@@ -694,12 +698,13 @@ impl App {
         }
         let now = board.now();
         let pressed = board.buttons();
-        let mut clicked = [0, 1].map(|i| pressed[i] && !self.was_pressed[i]);
-        // The press that woke the board: GPIO12 also switches 5V on.
-        if self.woken_by.take() == Some(Button::Power) {
-            clicked[Button::Power as usize] = true;
+        let down = pressed[Button::Power as usize] || pressed[Button::Demo as usize];
+        let mut clicked = self.side.update(down, now);
+        // The press that woke the board also switches 5V on.
+        if self.woken_by.take().is_some() {
+            clicked = true;
+            self.side.consume();
         }
-        self.was_pressed = pressed;
         let input = core::mem::take(&mut self.touched) || pressed.contains(&true);
         if self.paired.is_none() {
             self.paired = Some(board.paired());
@@ -739,8 +744,8 @@ impl App {
             _ => {}
         }
 
-        // Either button cancels a menu job, and does nothing else.
-        let cancel = self.run.is_some() && (clicked[0] || clicked[1]);
+        // The side button cancels a menu job, and does nothing else.
+        let cancel = self.run.is_some() && clicked;
         if cancel {
             let unknown = self.run.as_ref().is_some_and(Run::unknown);
             self.finish_job(
@@ -756,30 +761,25 @@ impl App {
         // No switching on while the last switch-off is unconfirmed, or with a
         // reboot due.
         let action = match self.reboot {
-            // Only the touchscreen allows. Either button denies, and GPIO12
-            // still switches 5V off.
-            None if self.prompt.is_some() && (clicked[0] || clicked[1]) => {
+            // Only the touchscreen allows. The side button denies, and still
+            // switches 5V off.
+            None if self.prompt.is_some() && clicked => {
                 if let Some(prompt) = self.prompt.as_ref() {
                     board.decide(prompt.ask().id, false);
                 }
-                clicked[Button::Power as usize].then_some(Action::PowerOff)
+                Some(Action::PowerOff)
             }
             // Likewise for what the computer asks for. It was on screen: it is
             // only ever asked at the end of a pass.
-            None if self.companion.question.is_some() && (clicked[0] || clicked[1]) => {
+            None if self.companion.question.is_some() && clicked => {
                 if let Some(question) = self.companion.question.as_mut() {
                     question.deny();
                 }
-                (clicked[Button::Power as usize] && self.state != State::Off)
-                    .then_some(Action::PowerOff)
+                (self.state != State::Off).then_some(Action::PowerOff)
             }
-            // The dongle's screens have the buttons to themselves.
+            // The dongle's screens have the button to themselves.
             None if self.pairing.is_some() => self.pairing_buttons(board, screen, clicked, now),
-            None if !cancel && self.run.is_none() => demo::action(
-                clicked[Button::Power as usize],
-                clicked[Button::Demo as usize],
-                supply(pmu, self.state),
-            ),
+            None if !cancel && self.run.is_none() => demo::action(clicked, supply(pmu, self.state)),
             _ => None,
         };
 
@@ -816,11 +816,10 @@ impl App {
                 }
             }
             // The press that started this may still be held.
-            self.was_pressed = [true; 3];
+            self.side.consume();
         } else if action == Some(Action::PowerOff) {
             self.power_off(pmu, screen, "5V off (button)", now);
-        } else if action == Some(Action::NextScene) {
-            self.menu.close();
+        } else if core::mem::take(&mut self.demo_tap) && self.demo.is_showing() {
             self.demo.next(now);
         }
 
@@ -1228,6 +1227,11 @@ impl App {
                 self.toggle_dev_mode(board, screen);
             }
             Some(Command::ForgetPairing) => self.forget(board, screen),
+            Some(Command::Demo) => {
+                self.menu.close();
+                self.demo.stop();
+                self.demo.next(board.now());
+            }
             Some(Command::Yubikey(job)) => {
                 // Before 5V goes on for it.
                 board.relay_hold(true);
@@ -1555,8 +1559,8 @@ impl App {
                         self.finish_job(board, pmu, screen, KeyOutcome::Failed(failure));
                     }
                 }
-                // A button may have been held all along.
-                self.was_pressed = [true; 3];
+                // The button may have been held all along.
+                self.side.consume();
             }
             Phase::Device { .. } | Phase::Working { .. } => {}
         }
@@ -1856,7 +1860,7 @@ impl App {
                         board.link_pause(true);
                         self.recent.note("DONGLE IN PORT", board.now());
                         self.pairing = Some(pairing::Flow::new(board.now()));
-                        screen.set(Line::Fido, "Dongle: GPIO12 pairs");
+                        screen.set(Line::Fido, "Dongle: side button pairs");
                     }
                     continue;
                 }
@@ -1916,13 +1920,14 @@ impl App {
         }
     }
 
-    /// What a click means with a dongle in the port: GPIO12 goes on, anything
-    /// else switches 5V off.
+    /// What the side button means with a dongle in the port: it goes on where
+    /// there is something to go on with, and otherwise switches 5V off. Where it
+    /// goes on, unplugging and the time limit still end the pairing.
     fn pairing_buttons<B, P>(
         &mut self,
         board: &mut B,
         screen: &mut Screen<P>,
-        clicked: [bool; 2],
+        clicked: bool,
         now: Duration,
     ) -> Option<Action>
     where
@@ -1930,10 +1935,7 @@ impl App {
         P: DrawTarget<Color = Rgb565>,
         P::Error: Debug,
     {
-        if clicked[Button::Demo as usize] {
-            return Some(Action::PowerOff);
-        }
-        if !clicked[Button::Power as usize] {
+        if !clicked {
             return None;
         }
         let flow = self.pairing.as_mut()?;
@@ -2097,7 +2099,7 @@ where
     P::Error: Debug,
 {
     let message = match reason {
-        OffReason::NoDevice => "5V off: no device. Press GPIO12 to retry",
+        OffReason::NoDevice => "5V off: no device. Side button retries",
         OffReason::DeviceGone => "5V off: device removed",
     };
     switch_off(pmu, screen, message);
@@ -2124,6 +2126,34 @@ where
         Err(e) => {
             error!("could not switch 5V off: {e:?}");
             screen.set(Line::Power, MAY_BE_ON);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::status::Status;
+
+    /// The power line has two rows: nothing on it may be cut off.
+    #[test]
+    fn every_power_message_fits_its_rows() {
+        for message in [
+            OFF_PROMPT,
+            REFUSED,
+            FAILED,
+            FAULT,
+            IDLE_OFF,
+            KEY_DONE,
+            PAIRING_OVER,
+        ] {
+            let status = Status {
+                power: message.into(),
+                ..Status::default()
+            };
+            let shown = status.rows().join(" ");
+            let words: Vec<&str> = shown.split_whitespace().collect();
+            assert_eq!(words.join(" "), message);
         }
     }
 }
