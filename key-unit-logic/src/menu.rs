@@ -7,6 +7,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::net::Ipv4Addr;
 use core::time::Duration;
 
 use bridge_core::approval::Operation;
@@ -50,6 +51,8 @@ pub struct Info {
     pub low_battery: bool,
     pub battery_mv: Option<u16>,
     pub link: Link,
+    /// Developer mode's, while on the network.
+    pub address: Option<Ipv4Addr>,
     /// The range lock is on and the dongle is out of range.
     pub out_of_range: bool,
     /// 5V is confirmed off.
@@ -136,7 +139,11 @@ impl Item {
                 info.battery
                     .map_or_else(|| String::from("?"), |percent| format!("{percent}")),
             ),
-            Item::DevMode => Row::new("DEV MODE", on_off(info.dev_mode)),
+            // The address to push updates to is read here.
+            Item::DevMode => match info.address.filter(|_| info.dev_mode) {
+                Some(address) => Row::new("DEV MODE", format!("{address}")),
+                None => Row::new("DEV MODE", on_off(info.dev_mode)),
+            },
             Item::Approval => Row::new("APPROVAL", on_off(info.settings.approval())),
             Item::RangeLock => Row::new("RANGE LOCK", on_off(info.settings.range_lock())),
             Item::Demo => Row::new("DEMO", "SCREENS"),

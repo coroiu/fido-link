@@ -42,6 +42,8 @@ use key_unit_logic::diagnostics::{self, Link};
 use key_unit_logic::health::{Radio, Turn};
 use key_unit_logic::input::{Button, Touch};
 use key_unit_logic::ltr553::{self, Ltr553};
+#[cfg(test)]
+use key_unit_logic::menu::Info;
 use key_unit_logic::oath::{self, WallClock};
 use key_unit_logic::relay::{KeyRelay, Usage};
 use key_unit_logic::scene::Scene;
@@ -1498,6 +1500,12 @@ impl Sim {
 
     pub fn session(&self) -> State {
         self.app.state()
+    }
+
+    /// What the menu shows.
+    #[cfg(test)]
+    pub fn info(&self) -> Info {
+        self.app.info()
     }
 
     pub fn live_scene(&self) -> Option<Scene> {

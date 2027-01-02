@@ -141,7 +141,9 @@ where
 
     /// [`Screen::show_scene`] for what is really going on.
     pub fn show_live(&mut self, shot: Shot) {
-        self.show_frame(|frame| frame.render_live(shot.scene, shot.tick, shot.done));
+        self.show_frame(|frame| {
+            frame.render_live(shot.scene, shot.tick, shot.done, shot.powered);
+        });
     }
 
     /// [`Screen::show_scene`] for anything drawn on the pixel grid. `draw` must

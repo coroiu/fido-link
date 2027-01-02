@@ -77,6 +77,9 @@ const PMU_ERRORS: [&str; 4] = [
 ];
 /// Power lines that a tap must not cover with the menu.
 const WARNINGS: [&str; 3] = [REFUSED, FAILED, FAULT];
+const NO_DEVICE: &str = "5V off: no device. Side button retries";
+/// Below the power line of a key unit that has no dongle yet.
+const PAIR_HINT: &str = "Pair: side button, then plug in the dongle";
 const DEV_OFF: &str = "Dev mode off. Hold BOOT 3 s";
 /// How long the reason for a reboot stays readable.
 const REBOOT_NOTICE: Duration = Duration::from_millis(500);
@@ -411,6 +414,8 @@ pub struct App {
     battery_mv: Option<u16>,
     low_battery: LowBattery,
     link: Link,
+    /// Developer mode's, while on the network.
+    address: Option<Ipv4Addr>,
     version: &'static str,
     /// [`Platform::has_codes`].
     codes: bool,
@@ -518,6 +523,7 @@ impl App {
             battery_mv: None,
             low_battery: LowBattery::default(),
             link: Link::default(),
+            address: None,
             version: "",
             codes: false,
             asleep: false,
@@ -645,6 +651,7 @@ impl App {
             low_battery: self.low_battery.is_low(),
             battery_mv: self.battery_mv,
             link: self.link,
+            address: self.address,
             out_of_range: self.out_of_range,
             five_volts_off: self.five_volts_off,
             last_error: self.last_error,
@@ -736,7 +743,9 @@ impl App {
         while let Some(event) = board.take_event() {
             self.activity.record(event, now);
         }
-        match board.net() {
+        let net = board.net();
+        self.address = net.and_then(|net| net.address);
+        match net {
             Some(net) if net.installed => self.reboot = Some("Update installed: restarting"),
             Some(net) if devmode::stalled(net.last_beat, now) => {
                 self.reboot = Some("Network stuck: restarting");
@@ -1013,10 +1022,17 @@ impl App {
         self.menu.set_activity(&self.activity, now);
         self.menu.set_recent(&self.recent, now);
         let demo = self.demo.frame(supply, now);
-        // Only while all is well: whatever is wrong is in the status text, as
-        // is an update on trial or a coming restart.
-        let scenes = self.state != State::Off
-            && self.key_ready
+        // How to pair, where a pairing is what is missing.
+        if self.paired == Some(false) && self.five_volts_off {
+            screen.set(Line::Fido, PAIR_HINT);
+        }
+        // The art stands for a working session or, with 5V confirmed off, for a
+        // key unit at rest. Only while all is well: whatever is wrong is in the
+        // status text, as is an update on trial or a coming restart.
+        let powered = self.state != State::Off && self.key_ready;
+        let resting =
+            supply == Supply::Ready && self.five_volts_off && screen.status().power != NO_DEVICE;
+        let scenes = (powered || resting)
             && self.paired == Some(true)
             && self.run.is_none()
             && self.reboot.is_none()
@@ -1049,12 +1065,13 @@ impl App {
             screen.show_frame(|frame| self.menu.draw(frame));
         } else if let Some((scene, tick)) = pairing.or(demo) {
             screen.show_scene(scene, tick);
-        } else if scenes {
+        } else if scenes && !self.asleep {
+            // Not while dark: nothing would see it, and it costs power.
             let linked = matches!(self.link, Link::Up { .. }) && !self.out_of_range;
             let shot = self.live.shot(linked, now);
             live = Some(shot);
             screen.show_live(shot);
-        } else {
+        } else if !scenes {
             screen.show_status();
         }
         if live.is_none() {
@@ -2099,7 +2116,7 @@ where
     P::Error: Debug,
 {
     let message = match reason {
-        OffReason::NoDevice => "5V off: no device. Side button retries",
+        OffReason::NoDevice => NO_DEVICE,
         OffReason::DeviceGone => "5V off: device removed",
     };
     switch_off(pmu, screen, message);
@@ -2139,6 +2156,7 @@ mod tests {
     #[test]
     fn every_power_message_fits_its_rows() {
         for message in [
+            NO_DEVICE,
             OFF_PROMPT,
             REFUSED,
             FAILED,

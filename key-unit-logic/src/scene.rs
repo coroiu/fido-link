@@ -21,6 +21,8 @@ struct Caption {
     site: &'static str,
     done: &'static str,
     after_done: &'static str,
+    /// 5V is off.
+    off: bool,
 }
 
 /// As in the mock.
@@ -28,6 +30,7 @@ const DEMO: Caption = Caption {
     site: "WEBAUTHN.IO",
     done: "SIGNED IN",
     after_done: "SLEEPING SOON",
+    off: false,
 };
 
 /// Centre column of text and rings.
@@ -156,8 +159,11 @@ impl Frame {
     }
 
     /// As [`render`](Self::render) for what is really going on: no site, which
-    /// nothing supplies, and `done` is what [`Scene::Done`] reports.
-    pub fn render_live(&mut self, scene: Scene, tick: u32, done: Option<Operation>) {
+    /// nothing supplies, and `done` is what [`Scene::Done`] reports. With 5V
+    /// off (`powered` false), [`Scene::Idle`] and [`Scene::Searching`] say so
+    /// and how to switch it on: **only a screen with that caption, or the
+    /// status text, may tell the user that a computer can be plugged in.**
+    pub fn render_live(&mut self, scene: Scene, tick: u32, done: Option<Operation>, powered: bool) {
         let done = match done {
             Some(Operation::Register) => "REGISTERED",
             Some(Operation::Reset) => "KEY RESET",
@@ -167,6 +173,7 @@ impl Frame {
             site: "",
             done,
             after_done: "",
+            off: !powered,
         };
         self.draw(scene, tick, &caption);
     }
@@ -185,6 +192,12 @@ impl Frame {
         }
         let blink = tick % 10 < 5;
         match scene {
+            Scene::Searching if caption.off => {
+                self.rings(Direction::Up, Ink::Reply, tick, 0.55);
+                self.text("5V OFF", 3, Ink::Text, 2);
+                self.text("NO HOST", 15, Ink::Reply, 1);
+                self.how_to_power();
+            }
             Scene::Searching => {
                 self.rings(Direction::Up, Ink::Reply, tick, 0.55);
                 self.text("LOOKING FOR", 4, Ink::Text, 1);
@@ -201,8 +214,13 @@ impl Frame {
                 let y = if phase < 40 { 48 + phase } else { 128 - phase };
                 self.rect(36, y - 1, 3, 3, Ink::Ok);
                 self.rect(60, 39, 2, 2, Ink::Ok);
-                self.text("READY", 5, Ink::Ok, 3);
-                self.text("CONNECTED", 151, Ink::Text, 1);
+                if caption.off {
+                    self.text("5V OFF", 4, Ink::Text, 3);
+                    self.how_to_power();
+                } else {
+                    self.text("READY", 5, Ink::Ok, 3);
+                    self.text("CONNECTED", 151, Ink::Text, 1);
+                }
             }
             Scene::Relaying => {
                 let (direction, ink, word) = if tick % 72 < 36 {
@@ -291,6 +309,12 @@ impl Frame {
                 self.text("REPLUG CABLE", 151, Ink::Text, 1);
             }
         }
+    }
+
+    /// The home screen's footer while 5V is off.
+    fn how_to_power(&mut self) {
+        self.text("SIDE BUTTON", 149, Ink::Text, 1);
+        self.text("FOR 5V ON", 155, Ink::Text, 1);
     }
 
     /// Fills the whole frame.

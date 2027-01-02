@@ -10,7 +10,9 @@ in `../key-unit-logic`; `../emulator` runs them on the PC.
 ## Safety
 
 The PMU drives USB-C VBUS directly. **Only connect a computer or charger when
-the screen says `5V off`, or you have measured no voltage on VBUS.** A board
+the screen says `5V OFF` (on the home screen or in the status text), or you
+have measured no voltage on VBUS.** A dark screen is not a reading: touch it
+first. A board
 that looks off is not proof. The firmware checks
 the port before switching 5V on, but it cannot detect a cable plugged in while
 5V is already on.
@@ -242,21 +244,28 @@ board awake until 5V is switched on again or the board is reset.
 
 - Hold BOOT (GPIO0) for 3 s: toggle developer mode.
 - While a registration or sign-in waits for approval, see Approval above.
-- While 5V is on and nothing else has the screen (approval, companion question,
-  pairing), pixel art shows what is going on:
-  - `LOOKING FOR HOST`: the dongle is not linked, or out of range with the range
-    lock on.
+- Pixel art shows what is going on, unless an approval, companion question,
+  menu, pairing or the demo has the screen.
+- **Home screen**, at rest with 5V confirmed off and a dongle paired: `5V OFF`,
+  with `SIDE BUTTON FOR 5V ON` below. The dot travels between the two while the
+  dongle is linked; `NO HOST` and rings while it is not, or is out of range with
+  the range lock on. The screen goes dark and the board sleeps as usual, and a
+  tap opens the menu.
+- With 5V on, once the YubiKey has answered `INIT`. None of these says `5V OFF`:
+  - `LOOKING FOR HOST`: the dongle is not linked, or out of range.
   - `READY CONNECTED`: linked, nothing in flight.
   - Request/reply rings: reports passed in the last second.
   - `TOUCH YOUR KEY`: the YubiKey says it waits for a touch.
   - `SIGNED IN`, `REGISTERED` or `KEY RESET`: 2.5 s after the YubiKey answered
     a touched request with success. Not after an error.
-  The live scenes name no site.
-- The status text shows instead with 5V off, until the YubiKey has answered
-  `INIT`, while not paired, with a low battery or a failed battery reading, with
-  a warning or an error on screen, during an update on trial and before a
-  restart. **The art never says `5V off`.** The developer mode address is on the
-  status text, so read it with 5V off.
+  They name no site.
+- The status text shows instead: while not paired (it says how to pair), while
+  5V is on until the YubiKey has answered, when nothing was found in the port,
+  with a low battery or a failed battery reading, with a warning (`5V MAY BE
+  ON`, `REFUSED`, `5V FAULT`) or an error, during an update on trial and before
+  a restart.
+- The developer mode address is on the status text while it shows, and in the
+  menu, Device, on the `DEV MODE` row.
 - While 5V is off, a tap opens the menu: **Device**, **YubiKey**, diagnostics
   and activity (above).
 - Diagnostics, `LOG`: the last 7 things that happened or went wrong, newest

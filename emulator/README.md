@@ -128,6 +128,7 @@ END
 The script stops at the first failing command with a non-zero exit status.
 Commands other than `shot`, `print` and `expect` let some simulated time pass.
 `expect text` looks at the status texts even while the pixel art covers them.
+`expect scene` is `none` while the screen is dark.
 
 ## Adding to the UI
 

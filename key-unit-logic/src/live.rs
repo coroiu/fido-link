@@ -1,4 +1,5 @@
-//! Which pixel art scene stands for what is really going on while 5V is on.
+//! Which pixel art scene stands for what is really going on. With 5V off that
+//! is the home screen: idle or searching.
 //! Whether any of it may be on screen at all is [`app`](crate::app)'s call.
 
 use core::time::Duration;
@@ -16,6 +17,7 @@ pub const DONE_TIME: Duration = Duration::from_millis(2500);
 #[derive(Debug, Default)]
 pub struct Live {
     usage: Usage,
+    powered: bool,
     /// When a report last passed.
     traffic_at: Option<Duration>,
     done: Option<(Operation, Duration)>,
@@ -29,12 +31,15 @@ pub struct Shot {
     pub scene: Scene,
     pub tick: u32,
     pub done: Option<Operation>,
+    /// 5V is on.
+    pub powered: bool,
 }
 
 impl Live {
     /// Takes the relay's counters. With 5V off nothing is remembered but where
     /// they stand.
     pub fn observe(&mut self, usage: Usage, powered: bool, now: Duration) {
+        self.powered = powered;
         let last = core::mem::replace(&mut self.usage, usage);
         if !powered {
             self.traffic_at = None;
@@ -54,7 +59,14 @@ impl Live {
         let traffic = self
             .traffic_at
             .is_some_and(|at| now.saturating_sub(at) < LINGER);
-        if !linked {
+        if !self.powered {
+            // At rest: the relay has nothing to show.
+            if linked {
+                Scene::Idle
+            } else {
+                Scene::Searching
+            }
+        } else if !linked {
             Scene::Searching
         } else if traffic && self.usage.touch {
             Scene::Touch
@@ -79,6 +91,7 @@ impl Live {
             scene,
             tick: (now.saturating_sub(since).as_millis() / u128::from(TICK_MS)) as u32,
             done: self.done.map(|(op, _)| op),
+            powered: self.powered,
         }
     }
 
@@ -164,6 +177,15 @@ mod tests {
         live.observe(usage(1, false, 1), false, ms(10));
         live.observe(usage(1, false, 1), true, ms(20));
         assert_eq!(live.shot(true, ms(20)).scene, Scene::Idle);
+    }
+
+    #[test]
+    fn at_rest_it_is_idle_or_searching() {
+        let mut live = Live::default();
+        live.observe(usage(1, true, 1), false, ms(0));
+        let shot = live.shot(true, ms(0));
+        assert_eq!((shot.scene, shot.powered), (Scene::Idle, false));
+        assert_eq!(live.shot(false, ms(0)).scene, Scene::Searching);
     }
 
     #[test]

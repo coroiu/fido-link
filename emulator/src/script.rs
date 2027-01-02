@@ -2788,7 +2788,7 @@ mod tests {
         let mut script = script();
         run(
             &mut script,
-            "set paired on; reset; set key-waits on; expect scene none; press power; wait 500; \
+            "set paired on; reset; set key-waits on; press power; wait 500; expect 5v on; \
              expect scene idle",
         );
         assert!(script.sim.showing_art());
@@ -2835,15 +2835,55 @@ mod tests {
             "set battery 3400; wait 4000",
             "set adc-fault on; wait 2000",
             "set store-fault on; companion brightness 50; wait 500",
-            "set boost-fault on; wait 2000; expect 5v off",
-            "set yubikey off; wait 500; expect 5v off",
-            "press power; wait 500; expect 5v off",
+            "set yubikey off; press side; set boost-fault on; wait 2000; expect text 5V FAULT",
+            "set stuck-on on; press side; wait 500; expect text MAY BE ON",
+            "set cable on; press side; press side; expect text REFUSED",
+            "set yubikey off; press side; wait 31000; expect text no device",
         ] {
             let mut script = live();
             run(&mut script, wrong);
-            run(&mut script, "expect scene none");
+            // The message says which failed.
+            assert_eq!(script.sim.live_scene(), None, "{wrong}");
             assert!(!script.sim.showing_art(), "{wrong}");
         }
+    }
+
+    #[test]
+    fn at_rest_the_home_screen_shows_idle_or_searching() {
+        for off in ["press side", "set yubikey off; wait 500"] {
+            let mut script = live();
+            run(&mut script, off);
+            run(&mut script, "expect 5v off; expect scene idle");
+            assert!(script.sim.showing_art(), "{off}");
+            run(
+                &mut script,
+                "set signal none; wait 200; expect scene searching; set signal -55; \
+                 wait 200; expect scene idle",
+            );
+        }
+    }
+
+    #[test]
+    fn the_home_screen_goes_dark_wakes_and_opens_the_menu() {
+        let mut script = script();
+        run(
+            &mut script,
+            "set paired on; reset; wait 500; expect scene idle; wait 31000; \
+             expect backlight 0; expect scene none; tap 111 240; expect backlight 70; \
+             expect menu closed; expect scene idle; tap 111 240; expect menu MENU; \
+             expect scene none",
+        );
+        run(&mut script, "wait 160000; expect sleep asleep");
+    }
+
+    #[test]
+    fn an_unpaired_key_unit_says_how_to_pair() {
+        let mut script = script();
+        run(
+            &mut script,
+            "wait 500; expect scene none; expect text Pair: side button, then plug in the dongle",
+        );
+        assert!(!script.sim.showing_art());
     }
 
     #[test]
@@ -2872,15 +2912,17 @@ mod tests {
     }
 
     #[test]
-    fn the_status_screen_and_the_address_come_back_with_5v_off() {
+    fn developer_modes_address_is_on_the_device_screen() {
         let mut script = script();
         run(
             &mut script,
-            "set paired on; reset; press boot 3500; wait 2000; press power; wait 500; \
-             expect scene idle; press power; expect 5v off; expect scene none; \
-             expect text 5V off; expect text Dev mode ON",
+            "set paired on; reset; press boot 3500; wait 2000; expect scene idle; \
+             tap 111 240; tap 111 81",
         );
-        assert!(!script.sim.showing_art());
+        assert_eq!(
+            script.sim.info().address,
+            Some(std::net::Ipv4Addr::new(192, 168, 1, 42))
+        );
     }
 
     #[test]
