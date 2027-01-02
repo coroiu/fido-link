@@ -13,6 +13,7 @@ mod pairing_store;
 mod session;
 mod sleep;
 mod stack;
+mod trial_note;
 mod usb_host;
 mod usb_link;
 mod wifi_log;
@@ -86,6 +87,10 @@ const TOUCH_TIMEOUT: Duration = Duration::from_millis(30);
 const LIGHT_TIMEOUT: Duration = Duration::from_millis(30);
 /// A hung image on trial is reset after the control loop's own deadline.
 const TRIAL_BACKSTOP: Duration = Duration::from_secs(60);
+
+/// How long after boot the network may take before the YubiKey job thread is
+/// made anyway. An image on trial waits for the network instead.
+const NETWORK_WAIT: Duration = Duration::from_secs(30);
 
 /// The running image needs no more confirming.
 static CONFIRMED: AtomicBool = AtomicBool::new(false);
@@ -195,12 +200,7 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
     app::show_boot(&mut screen, reset, pmu, pmu_init);
     watchdog.feed()?;
 
-    // Its stack is taken now: the radios leave no block that large. Without it
-    // only the YubiKey menu is lost.
     stack::log_heap("boot");
-    let jobs = manage::Runner::spawn()
-        .map_err(|e| error!("no thread for YubiKey jobs: {e}"))
-        .ok();
 
     // Developer mode carries only logs and updates, so its failure is not
     // fatal. A new image that cannot start it is rolled back.
@@ -215,6 +215,10 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
         .ok();
     if let Some(nvs) = nvs.clone() {
         pairing_store::init(nvs);
+    }
+    if let Some(nvs) = nvs.clone() {
+        trial_note::init(nvs, running.trial);
+        trial_note::report();
     }
     let settings = nvs.clone().and_then(|nvs| {
         EspDefaultNvs::new(nvs, SETTINGS, true)
@@ -240,6 +244,7 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
             Err(e) => {
                 wifi_log::discard();
                 warn!("developer mode not started: {e}");
+                trial_note::failed(&format!("WiFi start: {e}"));
                 screen.set(Line::Wifi, &format!("{}: {e}", app::DEV_FAILED));
             }
         },
@@ -289,8 +294,6 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
     if let Err(e) = ble::start() {
         error!("BLE task not started: {e}");
     }
-    // The radios allocate more as they connect: see the job's line too.
-    stack::log_heap("radios started");
 
     // The side button's two ends on GPIO12 and GPIO16, developer mode on BOOT,
     // which only selects download mode while the chip is being reset.
@@ -312,12 +315,15 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
         backlight,
         light,
         net,
-        jobs,
+        trial: running.trial,
+        jobs: None,
         job: None,
         sleep: None,
     };
     let mut app = App::new(pmu, &mut screen, boot);
     let mut slow = SlowPass::default();
+    let mut jobs_due = true;
+    let mut report_due = net;
 
     loop {
         watchdog.feed()?;
@@ -334,6 +340,20 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
         }
         if !contact {
             app.touch_lost();
+        }
+        // Not before the network is up or has had its time: the job thread's
+        // stack must not be what WiFi lacks. Before a trial image is confirmed,
+        // so that one where it is cannot be kept.
+        if jobs_due && hardware.network_settled() {
+            jobs_due = false;
+            hardware.spawn_jobs();
+        }
+        // What was logged before the network was up may be lost.
+        if report_due && dev_net::state().listening {
+            report_due = false;
+            stack::repeat_heaps();
+            trial_note::report();
+            trial_note::reported();
         }
         let started = uptime();
         let mut wait = app.step(&mut hardware, pmu, &mut screen);
@@ -383,12 +403,33 @@ struct Board {
     light: Ltr553<Bus>,
     /// The network thread is running.
     net: bool,
-    /// `None` if its thread could not be made.
+    /// This image booted on trial.
+    trial: bool,
+    /// `None` until the network has settled, or if its thread could not be
+    /// made.
     jobs: Option<manage::Runner>,
     /// The YubiKey menu job running.
     job: Option<manage::Worker>,
     /// Sleep after this pass, to be woken by these.
     sleep: Option<Vec<Button>>,
+}
+
+impl Board {
+    /// The network is listening, is not wanted, or has had its time. On trial
+    /// there is no time limit: without the network the image is rolled back.
+    fn network_settled(&self) -> bool {
+        !self.net
+            || dev_net::state().listening
+            || ((!self.trial || confirmed()) && uptime() >= NETWORK_WAIT)
+    }
+
+    fn spawn_jobs(&mut self) {
+        stack::log_heap("before job thread");
+        self.jobs = manage::Runner::spawn()
+            .map_err(|e| error!("no thread for YubiKey jobs: {e}"))
+            .ok();
+        stack::log_heap("after job thread");
+    }
 }
 
 impl Platform for Board {
@@ -424,7 +465,13 @@ impl Platform for Board {
 
     fn manage_start(&mut self, channel: u32, job: Job) -> Result<(), String> {
         let port = self.usb.port().ok_or("USB host not running")?;
-        let jobs = self.jobs.as_ref().ok_or("no memory at boot")?;
+        if self.jobs.is_none() {
+            if !self.network_settled() {
+                return Err("WiFi starting: retry".into());
+            }
+            self.spawn_jobs();
+        }
+        let jobs = self.jobs.as_ref().ok_or("no memory")?;
         let worker = jobs.start(port, channel, job, self.net);
         self.job = Some(worker.ok_or("job thread gone")?);
         Ok(())
@@ -588,11 +635,14 @@ impl Platform for Board {
     fn keep_image(&mut self) -> Result<(), String> {
         ota::confirm().map_err(|e| e.to_string())?;
         CONFIRMED.store(true, Ordering::Relaxed);
+        trial_note::clear();
         Ok(())
     }
 
     fn reboot(&mut self) {
         info!("restarting");
+        let network = dev_net::state();
+        trial_note::rolling_back(network.address.is_some(), network.listening);
         esp_idf_svc::hal::reset::restart();
     }
 }
