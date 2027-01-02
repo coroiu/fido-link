@@ -134,6 +134,12 @@ impl Flow {
         }
     }
 
+    /// Time left until the animation moves on.
+    pub fn until_next_tick(&self, now: Duration) -> Duration {
+        let into = now.saturating_sub(self.since).as_millis() % u128::from(TICK_MS);
+        Duration::from_millis(TICK_MS - into as u64)
+    }
+
     /// The scene's animation tick.
     pub fn tick(&self, now: Duration) -> u32 {
         (now.saturating_sub(self.since).as_millis() / u128::from(TICK_MS)) as u32

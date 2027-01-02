@@ -42,10 +42,10 @@ use key_unit_logic::cst226se::{self, Cst226se};
 use key_unit_logic::devmode;
 use key_unit_logic::diagnostics::Link;
 use key_unit_logic::fido::Report;
-use key_unit_logic::input::Button;
+use key_unit_logic::input::{Button, Touch};
 use key_unit_logic::ltr553::Ltr553;
 use key_unit_logic::relay::Usage;
-use key_unit_logic::screen::Line;
+use key_unit_logic::screen::{Line, Stats};
 use key_unit_logic::settings::Settings;
 use key_unit_logic::sy6970::Sy6970;
 use key_unit_logic::yubikey::{Job, Progress};
@@ -196,6 +196,7 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
     app::show_boot(&mut screen, reset, pmu, pmu_init);
     watchdog.feed()?;
 
+    // With the display's DMA buffer taken.
     stack::log_heap("boot");
 
     // Developer mode carries only logs and updates, so its failure is not
@@ -326,7 +327,7 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
         sleep: None,
     };
     let mut app = App::new(pmu, &mut screen, boot);
-    let mut slow = SlowPass::default();
+    let mut timing = Timing::default();
     let mut report_due = net;
 
     loop {
@@ -339,6 +340,8 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
             touch.set_enabled(wanted, now);
             (touch.poll(now), touch.contact())
         };
+        // A finger landing or lifting, for timing; never where.
+        let tapped = matches!(event, Some(Touch::Down(_) | Touch::Up(_)));
         if let Some(event) = event {
             app.touch(event);
         }
@@ -352,11 +355,8 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
             trial_note::report();
             trial_note::reported();
         }
-        let started = uptime();
         let mut wait = app.step(&mut hardware, pmu, &mut screen);
-        if screen.showing_art() {
-            slow.note(uptime().saturating_sub(started), uptime());
-        }
+        timing.note(screen.take_stats(), tapped.then_some(now), uptime());
         MAIN_STACK.check();
         if let Some(wake) = hardware.sleep.take() {
             sleep::enter(&mut screen, &mut hardware.backlight, &wake);
@@ -368,23 +368,42 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
     }
 }
 
-/// The longest control loop pass that drew pixel art, logged every
-/// [`SlowPass::PERIOD`]. Nearly all of such a pass is drawing the frame.
+/// What drawing the pixel art costs, logged every [`Timing::PERIOD`] in which
+/// something was drawn. Only the worst of each, so that the log does not follow
+/// what is typed on the screen.
 #[derive(Default)]
-struct SlowPass {
-    worst: Duration,
+struct Timing {
+    drawn: Stats,
+    /// From reading a finger landing or lifting to the end of the pass that
+    /// drew after it. The wait for the poll before it is not in this.
+    touch: Duration,
     due: Duration,
 }
 
-impl SlowPass {
+impl Timing {
     const PERIOD: Duration = Duration::from_secs(5);
 
-    fn note(&mut self, took: Duration, now: Duration) {
-        self.worst = self.worst.max(took);
-        if now >= self.due {
-            info!("slowest frame pass: {} ms", self.worst.as_millis());
-            self.worst = Duration::ZERO;
-            self.due = now + Self::PERIOD;
+    fn note(&mut self, pass: Stats, tapped_at: Option<Duration>, now: Duration) {
+        if pass.frames > 0 {
+            if let Some(at) = tapped_at {
+                self.touch = self.touch.max(now.saturating_sub(at));
+            }
+        }
+        self.drawn.frames += pass.frames;
+        self.drawn.slowest_large = self.drawn.slowest_large.max(pass.slowest_large);
+        self.drawn.slowest_small = self.drawn.slowest_small.max(pass.slowest_small);
+        if now >= self.due && self.drawn.frames > 0 {
+            info!(
+                "draw: {} frames, slowest full redraw {} ms, animation pass {} ms, touch to draw {} ms",
+                self.drawn.frames,
+                self.drawn.slowest_large.as_millis(),
+                self.drawn.slowest_small.as_millis(),
+                self.touch.as_millis(),
+            );
+            *self = Self {
+                due: now + Self::PERIOD,
+                ..Self::default()
+            };
         }
     }
 }
