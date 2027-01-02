@@ -83,6 +83,9 @@ const U2F_CHECK_ONLY: u8 = 0x07;
 /// U2F status words: done, and "touch me".
 const U2F_OK: [u8; 2] = [0x90, 0x00];
 const U2F_PRESENCE: [u8; 2] = [0x69, 0x85];
+/// A request that waits for a touch and has had no reply for this long has
+/// been given up: a keepalive, or U2F asking again, comes far more often.
+const TOUCH_STALE: Duration = Duration::from_secs(1);
 
 /// The request the authenticator is working on that may end in a success worth
 /// showing.
@@ -97,6 +100,8 @@ struct Watch {
     touched: bool,
     /// And that was its last word.
     waiting: bool,
+    /// When the authenticator last said anything about it.
+    replied: Duration,
 }
 
 impl Watch {
@@ -126,6 +131,7 @@ impl Watch {
             operation,
             touched: false,
             waiting: false,
+            replied: Duration::ZERO,
         })
     }
 }
@@ -347,7 +353,7 @@ impl KeyRelay {
         // At most as many as `outstanding` holds, which has reported any
         // eviction to the computer already.
         let _ = self.sent.request(&report);
-        self.watch_request(&report);
+        self.watch_request(&report, now);
         Some(report)
     }
 
@@ -370,12 +376,21 @@ impl KeyRelay {
         let owed = self.outstanding.response(report);
         if sent || owed {
             self.reports = self.reports.wrapping_add(1);
-            self.watch_reply(report);
+            self.watch_reply(report, now);
         }
         owed || cid == BROADCAST_CID
     }
 
-    fn watch_request(&mut self, report: &Report) {
+    /// Forgets a touch that is no longer being waited for.
+    fn expire_watch(&mut self, now: Duration) {
+        let stale = |w: Watch| w.touched && now.saturating_sub(w.replied) >= TOUCH_STALE;
+        if self.watch.is_some_and(stale) {
+            self.watch = None;
+        }
+    }
+
+    fn watch_request(&mut self, report: &Report, now: Duration) {
+        self.expire_watch(now);
         let Some(new) = Watch::new(report) else {
             return;
         };
@@ -390,7 +405,8 @@ impl KeyRelay {
     }
 
     /// What an IN report says about the watched request.
-    fn watch_reply(&mut self, report: &Report) {
+    fn watch_reply(&mut self, report: &Report, now: Duration) {
+        self.expire_watch(now);
         let Some(watch) = self.watch.as_mut() else {
             return;
         };
@@ -406,6 +422,7 @@ impl KeyRelay {
         if cid != watch.cid {
             return;
         }
+        watch.replied = now;
         if command == Command::KEEPALIVE {
             watch.waiting = data.first() == Some(&KeepaliveStatus::UP_NEEDED.0);
             watch.touched |= watch.waiting;
@@ -647,6 +664,28 @@ mod tests {
         assert_eq!(exchange(&mut relay, sign, &[wrong]), (false, 1));
         let check = message(5, Command::MSG, &[0, 2, 7, 0, 0, 0, 0])[0];
         assert_eq!(exchange(&mut relay, check, &[presence]), (false, 1));
+    }
+
+    #[test]
+    fn an_abandoned_u2f_request_does_not_hide_the_next_one() {
+        let mut relay = open();
+        let sign = message(5, Command::MSG, &[0, 2, 3, 0, 0, 0, 0])[0];
+        let presence = message(5, Command::MSG, &[0x69, 0x85])[0];
+        assert_eq!(exchange(&mut relay, sign, &[presence]), (true, 0));
+        // Nobody touches and the computer stops asking.
+        let later = T0 + TOUCH_STALE;
+        let info = message(6, Command::CBOR, &[4])[0];
+        relay.from_link(info, later);
+        assert_eq!(relay.next_to_usb(later), Some(info));
+        assert!(!relay.usage().touch);
+        relay.from_usb(&message(6, Command::CBOR, &[0])[0], later);
+        let sign_in = message(6, Command::CBOR, &[2])[0];
+        relay.from_link(sign_in, later);
+        assert_eq!(relay.next_to_usb(later), Some(sign_in));
+        relay.from_usb(&keepalive_packet(6, KeepaliveStatus::UP_NEEDED), later);
+        assert!(relay.usage().touch);
+        relay.from_usb(&message(6, Command::CBOR, &[0])[0], later);
+        assert_eq!((relay.usage().touch, relay.usage().successes), (false, 1));
     }
 
     #[test]

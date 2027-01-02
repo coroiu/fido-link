@@ -49,7 +49,13 @@ pub struct SideButton(Side);
 impl SideButton {
     /// `pressed`: either end is down. True on the pass where a press starts.
     pub fn update(&mut self, pressed: bool, now: Duration) -> bool {
-        let clicked = pressed && matches!(self.0, Side::Up);
+        // A slow pass may see the release only once, long enough ago.
+        let released = match self.0 {
+            Side::Up => true,
+            Side::Releasing(since) => now.saturating_sub(since) >= SIDE_RELEASE,
+            Side::Unknown | Side::Down => false,
+        };
+        let clicked = pressed && released;
         self.0 = match self.0 {
             _ if pressed => Side::Down,
             Side::Unknown | Side::Up => Side::Up,
@@ -89,6 +95,16 @@ mod tests {
         assert_eq!(clicks(&[F, T, F, F, F, T]), 2);
         // Held through boot.
         assert_eq!(clicks(&[T, T, F, F, F, T]), 1);
+    }
+
+    #[test]
+    fn a_release_seen_once_by_a_slow_pass_counts() {
+        let mut side = SideButton::default();
+        let mut at = |ms, down| side.update(down, Duration::from_millis(ms));
+        assert!(!at(0, false));
+        assert!(at(200, true));
+        assert!(!at(400, false));
+        assert!(at(600, true));
     }
 
     #[test]

@@ -2877,6 +2877,17 @@ mod tests {
     }
 
     #[test]
+    fn developer_mode_that_could_not_start_is_not_hidden_by_the_art() {
+        let mut script = script();
+        run(
+            &mut script,
+            "set paired on; reset; set wifi off; press boot 3500; wait 2000; \
+             expect text Dev mode failed; expect scene none",
+        );
+        assert!(!script.sim.showing_art());
+    }
+
+    #[test]
     fn an_unpaired_key_unit_says_how_to_pair() {
         let mut script = script();
         run(

@@ -262,8 +262,8 @@ board awake until 5V is switched on again or the board is reset.
 - The status text shows instead: while not paired (it says how to pair), while
   5V is on until the YubiKey has answered, when nothing was found in the port,
   with a low battery or a failed battery reading, with a warning (`5V MAY BE
-  ON`, `REFUSED`, `5V FAULT`) or an error, during an update on trial and before
-  a restart.
+  ON`, `REFUSED`, `5V FAULT`) or an error (developer mode that could not start
+  too), during an update on trial and before a restart.
 - The developer mode address is on the status text while it shows, and in the
   menu, Device, on the `DEV MODE` row.
 - While 5V is off, a tap opens the menu: **Device**, **YubiKey**, diagnostics

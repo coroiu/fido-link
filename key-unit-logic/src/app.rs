@@ -80,6 +80,8 @@ const WARNINGS: [&str; 3] = [REFUSED, FAILED, FAULT];
 const NO_DEVICE: &str = "5V off: no device. Side button retries";
 /// Below the power line of a key unit that has no dongle yet.
 const PAIR_HINT: &str = "Pair: side button, then plug in the dongle";
+/// How the `WiFi` line starts when developer mode could not start.
+pub const DEV_FAILED: &str = "Dev mode failed";
 const DEV_OFF: &str = "Dev mode off. Hold BOOT 3 s";
 /// How long the reason for a reboot stays readable.
 const REBOOT_NOTICE: Duration = Duration::from_millis(500);
@@ -1040,7 +1042,8 @@ impl App {
             && !warning
             && !self.low_battery.is_low()
             && !self.read_failed
-            && screen.status().detail.is_empty();
+            && screen.status().detail.is_empty()
+            && !screen.status().wifi.starts_with(DEV_FAILED);
         // Like the menu, a pairing screen gives way to a warning.
         let pairing = match &self.pairing {
             Some(flow) => Some((flow.scene(now), flow.tick(now))),

@@ -1,5 +1,5 @@
 //! Key unit: supply 5V from the battery, start the USB host, show
-//! what enumerates and send `CTAPHID_INIT` to its FIDO interface. A second button shows a demo of the screen design.
+//! what enumerates and send `CTAPHID_INIT` to its FIDO interface.
 //! Holding BOOT toggles WiFi developer mode.
 
 mod ble;
@@ -240,7 +240,7 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
             Err(e) => {
                 wifi_log::discard();
                 warn!("developer mode not started: {e}");
-                screen.set(Line::Wifi, &format!("Dev mode failed: {e}"));
+                screen.set(Line::Wifi, &format!("{}: {e}", app::DEV_FAILED));
             }
         },
         None => wifi_log::discard(),
