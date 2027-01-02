@@ -16,7 +16,7 @@ use embedded_graphics::text::{Baseline, Text};
 
 use crate::bar::Bar;
 use crate::live::Shot;
-use crate::scene::{Area, Frame, Ink, Scene, HEIGHT, SCALE, WIDTH};
+use crate::scene::{Area, Frame, Scene, HEIGHT, SCALE, WIDTH};
 use crate::status::{Status, COLUMNS, ROWS};
 
 /// The panel's size in pixels, portrait.
@@ -38,6 +38,21 @@ pub enum Line {
     Detail,
 }
 
+/// Where the time of one frame went.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Cost {
+    /// From the start of rendering to the last pixel sent.
+    pub total: Duration,
+    /// Of that, rendering the grid. The rest turned it into the panel's pixels
+    /// and sent them.
+    pub compose: Duration,
+    /// Of the rest, waiting for the bus, as [`Screen::set_bus_time`] counts it.
+    pub bus: Duration,
+}
+
+/// Sends part of a frame to the panel, [`SCALE`] panel pixels a grid pixel.
+pub type Blit<D> = fn(&mut D, &Frame, Area) -> Result<(), <D as DrawTarget>::Error>;
+
 /// What drawing the animations has cost since [`Screen::take_stats`]. Only
 /// [`Screen::show_scene`] and [`Screen::show_live`] are counted: menus and
 /// prompts redraw on key presses, and this is logged, so their frames would
@@ -46,14 +61,13 @@ pub enum Line {
 pub struct Stats {
     /// Frames that sent something to the panel.
     pub frames: u32,
-    /// Of those, the slowest that sent at least half of the panel, from the
-    /// start of rendering to the last pixel sent.
-    pub slowest_large: Duration,
+    /// Of those, the slowest that sent at least half of the panel.
+    pub slowest_large: Cost,
     /// And the slowest of the others.
     pub slowest_small: Duration,
 }
 
-pub struct Screen<D> {
+pub struct Screen<D: DrawTarget> {
     panel: D,
     status: Status,
     /// The status rows on the panel, unless the pixel art is showing.
@@ -71,6 +85,8 @@ pub struct Screen<D> {
     bar: Option<Bar>,
     /// For timing the drawing; none measures nothing.
     clock: Option<fn() -> Duration>,
+    bus_time: Option<fn() -> Duration>,
+    blit: Blit<D>,
     stats: Stats,
 }
 
@@ -94,6 +110,8 @@ where
             next: Frame::new(),
             bar: None,
             clock: None,
+            bus_time: None,
+            blit,
             stats: Stats::default(),
         })
     }
@@ -101,6 +119,17 @@ where
     /// Times frames with `clock` from now on.
     pub fn set_clock(&mut self, clock: fn() -> Duration) {
         self.clock = Some(clock);
+    }
+
+    /// The time spent on the panel's bus so far, for [`Cost::bus`].
+    pub fn set_bus_time(&mut self, bus_time: fn() -> Duration) {
+        self.bus_time = Some(bus_time);
+    }
+
+    /// Sends frames with `blit`, where the panel takes something quicker than
+    /// one colour at a time.
+    pub fn set_blit(&mut self, blit: Blit<D>) {
+        self.blit = blit;
     }
 
     /// The counts since the last call.
@@ -212,20 +241,31 @@ where
         if let Some(bar) = self.bar {
             bar.draw(&mut self.next);
         }
+        let composed = clock.map(|now| now());
+        let bus_time = self.bus_time;
+        let bus_before = bus_time.map(|time| time());
         match self.draw_frame() {
             Ok(0) => {}
             Ok(_) if !animation => {}
             Ok(sent) => {
                 self.stats.frames += 1;
-                let took = clock
-                    .zip(started)
-                    .map_or(Duration::ZERO, |(now, at)| now().saturating_sub(at));
-                let slowest = if sent >= WIDTH * HEIGHT / 2 {
-                    &mut self.stats.slowest_large
-                } else {
-                    &mut self.stats.slowest_small
+                let ended = clock.map(|now| now());
+                let since = |from: Option<Duration>, to: Option<Duration>| {
+                    from.zip(to)
+                        .map_or(Duration::ZERO, |(from, to)| to.saturating_sub(from))
                 };
-                *slowest = (*slowest).max(took);
+                let cost = Cost {
+                    total: since(started, ended),
+                    compose: since(started, composed),
+                    bus: since(bus_before, bus_time.map(|time| time())),
+                };
+                if sent >= WIDTH * HEIGHT / 2 {
+                    if cost.total >= self.stats.slowest_large.total {
+                        self.stats.slowest_large = cost;
+                    }
+                } else {
+                    self.stats.slowest_small = self.stats.slowest_small.max(cost.total);
+                }
             }
             Err(e) => {
                 log::warn!("display: {e:?}");
@@ -257,7 +297,7 @@ where
         if self.drawn_valid {
             for area in self.next.areas(&self.drawn) {
                 sent += area.rows.len() * area.columns.len();
-                blit(&mut self.panel, &self.next, area)?;
+                (self.blit)(&mut self.panel, &self.next, area)?;
             }
         } else {
             let all = Area {
@@ -265,7 +305,7 @@ where
                 columns: 0..WIDTH,
             };
             sent = WIDTH * HEIGHT;
-            blit(&mut self.panel, &self.next, all)?;
+            (self.blit)(&mut self.panel, &self.next, all)?;
         }
         core::mem::swap(&mut self.drawn, &mut self.next);
         self.drawn_valid = true;
@@ -318,12 +358,11 @@ fn blit<D: DrawTarget<Color = Rgb565>>(
         Point::new((columns.start * SCALE) as i32, (rows.start * SCALE) as i32),
         Size::new((columns.len() * SCALE) as u32, (rows.len() * SCALE) as u32),
     );
-    let colors = rows.flat_map(|y| {
-        let line = frame.row(y)[columns.clone()].iter().flat_map(|ink: &Ink| {
+    let colors = (rows.start * SCALE..rows.end * SCALE).flat_map(|line| {
+        frame.line(line, columns.clone()).flat_map(|ink| {
             let (r, g, b) = ink.rgb();
             core::iter::repeat_n(Rgb565::new(r >> 3, g >> 2, b >> 3), SCALE)
-        });
-        core::iter::repeat_n(line, SCALE).flatten()
+        })
     });
     panel.fill_contiguous(&rectangle, colors)
 }
@@ -335,6 +374,7 @@ mod tests {
     use core::convert::Infallible;
 
     use super::*;
+    use crate::scene::Ink;
 
     /// A panel that keeps its pixels.
     struct Panel(Vec<Rgb565>);
@@ -376,6 +416,39 @@ mod tests {
                 let mut fresh = screen();
                 fresh.show_scene(scene, tick);
                 assert!(moving.panel.0 == fresh.panel.0, "{scene:?} {tick}");
+            }
+        }
+    }
+
+    /// As the firmware sends them: the panel's bytes.
+    fn wire_blit(panel: &mut Panel, frame: &Frame, area: Area) -> Result<(), Infallible> {
+        let top_left = Point::new(
+            (area.columns.start * SCALE) as i32,
+            (area.rows.start * SCALE) as i32,
+        );
+        let size = Size::new(
+            (area.columns.len() * SCALE) as u32,
+            (area.rows.len() * SCALE) as u32,
+        );
+        let colors = frame.wire(area).flat_map(|cell| {
+            (0..SCALE).map(move |i| {
+                let pixel = u16::from_be_bytes([cell[2 * i], cell[2 * i + 1]]);
+                Rgb565::from(embedded_graphics::pixelcolor::raw::RawU16::new(pixel))
+            })
+        });
+        panel.fill_contiguous(&Rectangle::new(top_left, size), colors)
+    }
+
+    #[test]
+    fn the_panels_bytes_give_the_same_picture() {
+        let mut wired = screen();
+        wired.set_blit(wire_blit);
+        let mut plain = screen();
+        for scene in Scene::ALL {
+            for tick in [0, 1, 7] {
+                wired.show_scene(scene, tick);
+                plain.show_scene(scene, tick);
+                assert!(wired.panel.0 == plain.panel.0, "{scene:?} {tick}");
             }
         }
     }

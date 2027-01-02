@@ -96,6 +96,14 @@ pub enum Ink {
 }
 
 impl Ink {
+    /// [`CELL_BYTES`] of it.
+    pub fn wire(self) -> [u8; CELL_BYTES] {
+        let (r, g, b) = self.rgb();
+        let pixel = u16::from(r >> 3) << 11 | u16::from(g >> 2) << 5 | u16::from(b >> 3);
+        let [high, low] = pixel.to_be_bytes();
+        core::array::from_fn(|i| if i % 2 == 0 { high } else { low })
+    }
+
     pub const fn rgb(self) -> (u8, u8, u8) {
         match self {
             Ink::Bg => (0x0d, 0x0f, 0x1f),
@@ -113,6 +121,39 @@ impl Ink {
             Ink::Flash => (0xff, 0xf6, 0xc8),
             Ink::Bad => (0xff, 0x6b, 0x7a),
         }
+    }
+}
+
+/// A grid pixel as the panel's bytes: [`SCALE`] panel pixels of RGB565, big
+/// endian.
+pub const CELL_BYTES: usize = SCALE * 2;
+
+/// A rectangle drawn over the grid that moves down by single panel pixels, for
+/// motion too slow to look smooth in whole grid pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Mote {
+    x: usize,
+    /// In panel pixels.
+    top: usize,
+    /// In grid pixels, like `x`.
+    width: usize,
+    height: usize,
+    ink: Ink,
+}
+
+impl Mote {
+    fn columns(&self) -> Range<usize> {
+        self.x..self.x + self.width
+    }
+
+    /// In panel pixels.
+    fn lines(&self) -> Range<usize> {
+        self.top..self.top + self.height * SCALE
+    }
+
+    /// The grid rows it is on, whole or in part.
+    fn rows(&self) -> Range<usize> {
+        self.top / SCALE..self.lines().end.div_ceil(SCALE)
     }
 }
 
@@ -135,6 +176,7 @@ pub struct Frame {
     pixels: Vec<Ink>,
     /// The rows that drawing is limited to, as `start..end`.
     clip: (usize, usize),
+    mote: Option<Mote>,
 }
 
 impl Default for Frame {
@@ -148,6 +190,7 @@ impl Frame {
         Self {
             pixels: vec![Ink::Bg; WIDTH * HEIGHT],
             clip: (0, HEIGHT),
+            mote: None,
         }
     }
 
@@ -155,13 +198,45 @@ impl Frame {
         &self.pixels[y * WIDTH..(y + 1) * WIDTH]
     }
 
+    /// The inks of `columns` on panel line `line`, one a grid pixel.
+    pub fn line(&self, line: usize, columns: Range<usize>) -> impl Iterator<Item = Ink> + '_ {
+        let mote = self.mote.filter(|m| m.lines().contains(&line));
+        self.row(line / SCALE)[columns.clone()]
+            .iter()
+            .zip(columns)
+            .map(move |(&ink, x)| match mote {
+                Some(m) if m.columns().contains(&x) => m.ink,
+                _ => ink,
+            })
+    }
+
+    /// `area` as the bytes the panel takes, a grid pixel at a time, panel line
+    /// by panel line.
+    pub fn wire(&self, area: Area) -> impl Iterator<Item = [u8; CELL_BYTES]> + '_ {
+        let Area { rows, columns } = area;
+        (rows.start * SCALE..rows.end * SCALE)
+            .flat_map(move |line| self.line(line, columns.clone()).map(Ink::wire))
+    }
+
     /// For each row that differs from `old`, the span covering the changes.
-    pub fn changes<'a>(&'a self, old: &'a Frame) -> impl Iterator<Item = Span> + 'a {
+    pub fn changes<'a>(&'a self, previous: &'a Frame) -> impl Iterator<Item = Span> + 'a {
         (0..HEIGHT).filter_map(move |y| {
-            let (new, old) = (self.row(y), old.row(y));
-            let start = new.iter().zip(old).position(|(a, b)| a != b)?;
-            let end = new.iter().zip(old).rposition(|(a, b)| a != b)? + 1;
-            Some(Span { y, start, end })
+            let (new, old) = (self.row(y), previous.row(y));
+            let first = new.iter().zip(old).position(|(a, b)| a != b);
+            let last = new.iter().zip(old).rposition(|(a, b)| a != b);
+            let mut span = first.zip(last).map(|(first, last)| first..last + 1);
+            if self.mote != previous.mote {
+                // Where it was and where it is.
+                for mote in [self.mote, previous.mote].into_iter().flatten() {
+                    if mote.rows().contains(&y) {
+                        let m = mote.columns();
+                        span = Some(
+                            span.map_or(m.clone(), |s| s.start.min(m.start)..s.end.max(m.end)),
+                        );
+                    }
+                }
+            }
+            span.map(|Range { start, end }| Span { y, start, end })
         })
     }
 
@@ -253,10 +328,16 @@ impl Frame {
                 for y in (48..=88).step_by(5) {
                     self.rect(CENTRE, y, 1, 1, Ink::Star);
                 }
-                // Down and back up, one row a tick.
-                let phase = (step % 80) as i32;
-                let y = if phase < 40 { 48 + phase } else { 128 - phase };
-                self.rect(36, y - 1, 3, 3, Ink::Ok);
+                // Down 40 rows and back up, a row a step, moved by panel pixels.
+                let travel = 40 * SCALE;
+                let gone = (ms * SCALE as u64 / STEP_MS % (2 * travel as u64)) as usize;
+                self.mote = Some(Mote {
+                    x: 36,
+                    top: 47 * SCALE + gone.min(2 * travel - gone),
+                    width: 3,
+                    height: 3,
+                    ink: Ink::Ok,
+                });
                 self.rect(60, 43, 2, 2, Ink::Ok);
                 if caption.off {
                     self.text("5V OFF", 8, Ink::Text, 3);
@@ -366,6 +447,7 @@ impl Frame {
     /// Fills the whole frame.
     pub(crate) fn fill(&mut self, ink: Ink) {
         self.pixels.fill(ink);
+        self.mote = None;
     }
 
     /// Runs `draw` with everything outside `rows` left untouched.
@@ -379,7 +461,7 @@ impl Frame {
 
     /// Background, stars and ground.
     fn backdrop(&mut self, tick: u32) {
-        self.pixels.fill(Ink::Bg);
+        self.fill(Ink::Bg);
         for i in 0..40 {
             if (tick % 40 + i as u32 * 7) % 40 > 4 {
                 self.rect((i * 29) % 74, (i * 47) % 140 + 2, 1, 1, Ink::Star);
@@ -670,16 +752,33 @@ mod tests {
         assert_eq!(count(&reply, Ink::Request, gap), 0);
     }
 
+    /// The panel line the idle dot starts on.
+    fn dot(tick: u32) -> Option<usize> {
+        let frame = frame(Scene::Idle, tick);
+        (47 * SCALE..90 * SCALE).find(|&line| frame.line(line, 36..39).any(|ink| ink == Ink::Ok))
+    }
+
+    #[test]
+    fn the_idle_dot_moves_every_frame_by_a_pixel_or_two() {
+        let mut old = frame(Scene::Idle, 0);
+        for tick in 1..300 {
+            let moved = dot(tick).unwrap().abs_diff(dot(tick - 1).unwrap());
+            // Less only at a turn.
+            assert!(moved <= 2, "{tick}: {moved}");
+            let new = frame(Scene::Idle, tick);
+            assert!(moved == 0 || new.changes(&old).any(|s| s.start <= 36 && s.end >= 39));
+            old = new;
+        }
+        let still = (1..300).filter(|&t| dot(t) == dot(t - 1)).count();
+        assert!(still <= 6, "{still}");
+    }
+
     #[test]
     fn the_idle_dot_goes_down_and_back() {
-        let top = |tick| {
-            let frame = frame(Scene::Idle, tick);
-            (47..90).find(|&y| frame.row(y).contains(&Ink::Ok))
-        };
-        assert_eq!(top(at(0)), Some(47));
-        assert_eq!(top(at(40)), Some(87));
-        assert_eq!(top(at(79)), Some(48));
-        assert_eq!(top(at(80)), Some(47));
+        let top = |step| dot(at(step)).unwrap() / SCALE;
+        assert_eq!(top(0), 47);
+        assert_eq!(top(40), 87);
+        assert_eq!(top(80), 47);
     }
 
     #[test]
@@ -757,14 +856,11 @@ mod tests {
 
     #[test]
     fn speeds_are_the_mocks_at_any_frame_rate() {
-        // The idle dot: one row every 80 ms, down 40 and back.
-        let row = |ms: u64| {
-            let frame = frame(Scene::Idle, (ms / TICK_MS) as u32);
-            (47..90).find(|&y| frame.row(y).contains(&Ink::Ok))
-        };
-        assert_eq!(row(0), Some(47));
-        assert_eq!(row(20 * STEP_MS + TICK_MS), Some(67));
-        assert_eq!(row(40 * STEP_MS + TICK_MS), Some(87));
+        // The idle dot: a row every 80 ms, down 40 and back.
+        let row = |ms: u64| dot((ms / TICK_MS) as u32).unwrap().div_ceil(SCALE);
+        assert_eq!(row(0), 47);
+        assert_eq!(row(20 * STEP_MS + TICK_MS), 67);
+        assert_eq!(row(40 * STEP_MS), 87);
     }
 
     #[test]

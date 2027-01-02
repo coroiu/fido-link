@@ -390,13 +390,19 @@ impl Timing {
             }
         }
         self.drawn.frames += pass.frames;
-        self.drawn.slowest_large = self.drawn.slowest_large.max(pass.slowest_large);
+        if pass.slowest_large.total > self.drawn.slowest_large.total {
+            self.drawn.slowest_large = pass.slowest_large;
+        }
         self.drawn.slowest_small = self.drawn.slowest_small.max(pass.slowest_small);
         if now >= self.due && self.drawn.frames > 0 {
+            let full = self.drawn.slowest_large;
             info!(
-                "draw: {} animation frames, slowest full redraw {} ms, animation pass {} ms, touch to draw {} ms",
+                "draw: {} animation frames, slowest full redraw {} ms (compose {}, send {}, of which SPI {}), animation pass {} ms, touch to draw {} ms",
                 self.drawn.frames,
-                self.drawn.slowest_large.as_millis(),
+                full.total.as_millis(),
+                full.compose.as_millis(),
+                full.total.saturating_sub(full.compose).as_millis(),
+                full.bus.as_millis(),
                 self.drawn.slowest_small.as_millis(),
                 self.touch.as_millis(),
             );
