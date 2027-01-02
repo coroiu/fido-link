@@ -7,13 +7,17 @@
 //! for the `CBOR` ones, the answers are dropped, and new requests on those
 //! channels wait until the old ones are finished.
 //!
+//! When a question is taken back, by a denial or otherwise, `CTAPHID_CANCEL`
+//! goes to the authenticator and its late replies are dropped in the same way.
+//!
 //! While the key unit uses the authenticator itself, the relay is
 //! [held](KeyRelay::hold): requests are answered `CHANNEL_BUSY`, nothing is
 //! handed out and no reply is passed on.
 //!
 //! While the dongle is [out of range](KeyRelay::set_range), no new
-//! request is taken and nothing waits for the user. What has already been passed
-//! on goes on to its end: its reply is relayed, and `CANCEL` still reaches it.
+//! request is taken and nothing waits for the user: a request being asked about
+//! is denied, also when the authenticator has it. What else has been passed on
+//! goes on to its end: its reply is relayed, and `CANCEL` still reaches it.
 //!
 //! With the range lock on, a lost link closes the relay at once, until the
 //! control loop has found the dongle near on a later link: it may be busy for
@@ -21,8 +25,9 @@
 //!
 //! With approval on, which it is until
 //! [`set_approval`](KeyRelay::set_approval) says otherwise, a registration or
-//! sign-in is kept here until the user has [decided](KeyRelay::decide) on it:
-//! see [`crate::approval`].
+//! sign-in is kept here until it is [on screen](KeyRelay::shown), and can be
+//! [denied](KeyRelay::deny) until the authenticator has answered it: see
+//! [`crate::approval`].
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -36,7 +41,7 @@ use bridge_core::ctaphid::{
 use bridge_core::relay::{refusal, Outstanding};
 
 use crate::activity::{Event, Outcome};
-use crate::approval::{Ask, Gate, Gated};
+use crate::approval::{Ask, Due, Gate, Gated, Stop};
 
 /// Reports held for the authenticator. The longest CTAPHID message is 129.
 pub const QUEUE: usize = 130;
@@ -50,6 +55,11 @@ fn millis(time: Duration) -> u64 {
 
 fn cid(report: &Report) -> u32 {
     Packet::parse(report).cid()
+}
+
+/// `CANCEL` on `channel`. An empty message: always one report.
+fn cancel_report(channel: u32) -> Option<Report> {
+    Fragmenter::new(channel, Command::CANCEL, &[]).ok()?.next()
 }
 
 /// How much the computer is using the authenticator, for the
@@ -220,23 +230,68 @@ impl KeyRelay {
         let gated = if self.unasked {
             Gated::Pass
         } else {
-            self.gate.take(&report, now)
+            // An earlier request on the channel whose reply is yet to come.
+            let channel = cid(&report);
+            let owed = self.outstanding.owes(channel) || self.sent.owes(channel);
+            self.gate.take(&report, owed, now)
         };
         match gated {
-            Gated::Pass => {
-                let dropped = self.outstanding.request(&report);
-                self.to_usb.push_back(report);
-                dropped
-            }
+            Gated::Pass => self.pass(report),
             Gated::Reply(reply) => reply,
-            Gated::Answer(reply) => self.answer(reply),
             Gated::Release(reports) => {
                 let dropped = reports.first().and_then(|r| self.outstanding.request(r));
                 self.enqueue(reports).or(dropped)
             }
             // Owed from now on, so that it is answered if the key goes away.
             Gated::Hold(first) => self.outstanding.request(&first),
+            Gated::Cancel => {
+                let channel = cid(&report);
+                // One that the authenticator has whole is its to answer, which
+                // also says if it was too late. Any other is taken back here.
+                if self.gate.unsent() || self.to_usb.iter().any(|r| cid(r) == channel) {
+                    let stop = self.gate.stop(Outcome::Cancelled)?;
+                    self.take_back(stop, now)
+                } else {
+                    self.pass(report)
+                }
+            }
+            Gated::Resync => {
+                let channel = cid(&report);
+                self.to_usb.retain(|r| cid(r) != channel);
+                self.pass(report)
+            }
         }
+    }
+
+    fn pass(&mut self, report: Report) -> Option<Report> {
+        let dropped = self.outstanding.request(&report);
+        self.to_usb.push_back(report);
+        dropped
+    }
+
+    /// Takes a request that was being asked about back from the authenticator,
+    /// as far as it got there. Returns the computer's answer.
+    fn take_back(&mut self, stop: Stop, now: Duration) -> Option<Report> {
+        if self.watch.is_some_and(|w| w.cid == stop.cid) {
+            self.watch = None;
+        }
+        // U2F between two polls: nothing of this question is queued or at the
+        // authenticator, and what is on its channel belongs to something else.
+        if stop.reply.is_none() {
+            self.gate.note(stop.event);
+            return None;
+        }
+        self.to_usb.retain(|r| cid(r) != stop.cid);
+        let until = millis(now + DRAIN_TIMEOUT);
+        if self.sent.give_up_one(stop.cid, &mut self.cancelled, until) {
+            if stop.cbor {
+                self.cancels.extend(cancel_report(stop.cid));
+            }
+            self.gate.abandoned(stop.cid, stop.event);
+        } else {
+            self.gate.note(stop.event);
+        }
+        self.answer(stop.reply)
     }
 
     /// The key unit's own answer to a request that was owed one.
@@ -261,15 +316,15 @@ impl KeyRelay {
         None
     }
 
-    /// Whether registrations and sign-ins have to be approved on the key unit.
-    /// A change ends what waits for the user or is only partly read. Returns
-    /// what to send to the dongle for it.
-    pub fn set_approval(&mut self, on: bool) -> Vec<Report> {
+    /// Whether registrations and sign-ins are shown on the key unit, to be
+    /// denied there. A change ends what waits for the user or is only partly
+    /// read. Returns what to send to the dongle for it.
+    pub fn set_approval(&mut self, on: bool, now: Duration) -> Vec<Report> {
         if self.unasked != on {
             return Vec::new();
         }
         self.unasked = !on;
-        self.refuse_unsent(Outcome::Cancelled)
+        self.refuse_waiting(Outcome::Refused, now)
     }
 
     /// How many links have been lost, to tell one from the next.
@@ -281,19 +336,20 @@ impl KeyRelay {
     /// is: the [`link_drops`](Self::link_drops) read before its signal was.
     /// Returns what to send to the dongle: going out of range ends what waits
     /// for the user or is only partly read.
-    pub fn set_range(&mut self, lock: bool, near_on: Option<u32>) -> Vec<Report> {
+    pub fn set_range(&mut self, lock: bool, near_on: Option<u32>, now: Duration) -> Vec<Report> {
         self.range_lock = lock;
         self.near_on = near_on;
         if !self.away() {
             return Vec::new();
         }
-        self.refuse_unsent(Outcome::Refused)
+        self.refuse_waiting(Outcome::Refused, now)
     }
 
     /// Answers what waits for the user or is only partly read.
-    fn refuse_unsent(&mut self, outcome: Outcome) -> Vec<Report> {
-        let (partial, held) = self.gate.refuse_all(outcome);
-        let held = self.answer(held);
+    fn refuse_waiting(&mut self, outcome: Outcome, now: Duration) -> Vec<Report> {
+        let partial = self.gate.drop_partial();
+        let stop = self.gate.stop(outcome);
+        let held = stop.and_then(|stop| self.take_back(stop, now));
         partial.into_iter().chain(held).collect()
     }
 
@@ -312,27 +368,47 @@ impl KeyRelay {
         self.gate.take_event()
     }
 
-    /// The user's answer to [`asking`](Self::asking). `id` is the one that was
-    /// shown: an answer to a request that has gone does nothing. Returns what
-    /// to send to the dongle.
-    pub fn decide(&mut self, id: u32, allow: bool, now: Duration) -> Option<Report> {
-        let decided = self.gate.decide(id, allow, now);
-        match decided {
-            Gated::Release(reports) => self.enqueue(reports),
-            Gated::Answer(reply) => self.answer(reply),
-            Gated::Reply(reply) => reply,
-            Gated::Pass | Gated::Hold(_) => None,
+    /// The screen shows [`asking`](Self::asking), question `id`: the request
+    /// may go to the authenticator. Call on every pass that it shows. Returns
+    /// an error to send to the dongle if there was no room for it.
+    pub fn shown(&mut self, id: u32, now: Duration) -> Option<Report> {
+        let reports = self.gate.shown(id, now)?;
+        let error = self.enqueue(reports);
+        if error.is_some() {
+            if let Some(stop) = self.gate.stop(Outcome::Failed) {
+                self.gate.note(stop.event);
+            }
         }
+        error
+    }
+
+    /// The user denies [`asking`](Self::asking). `id` is the one that was shown:
+    /// a denial of a request that has gone, answered ones included, does
+    /// nothing. Returns what to send to the dongle.
+    pub fn deny(&mut self, id: u32, now: Duration) -> Option<Report> {
+        let stop = self.gate.deny(id, now)?;
+        self.take_back(stop, now)
     }
 
     /// Keepalives and timeouts of what waits for the user. Call at least every
     /// [`KEEPALIVE_PERIOD`](crate::approval::KEEPALIVE_PERIOD) and send what it
     /// returns to the dongle.
     pub fn poll(&mut self, now: Duration) -> Option<Report> {
-        let report = self.gate.poll(now)?;
-        // Ends the wait, unless it is a keepalive.
-        self.outstanding.response(&report);
-        Some(report)
+        self.expire_cancelled(now);
+        match self.gate.poll(now)? {
+            Due::Report(report) => {
+                // Ends the wait, unless it is a keepalive.
+                self.outstanding.response(&report);
+                Some(report)
+            }
+            Due::Stop(stop) => self.take_back(stop, now),
+        }
+    }
+
+    fn expire_cancelled(&mut self, now: Duration) {
+        self.cancelled.expire(millis(now));
+        let cancelled = &self.cancelled;
+        self.gate.give_up(|cid| cancelled.owes(cid));
     }
 
     /// The next report for the OUT endpoint. Take one only when it is free.
@@ -343,7 +419,7 @@ impl KeyRelay {
         if let Some(cancel) = self.cancels.pop_front() {
             return Some(cancel);
         }
-        self.cancelled.expire(millis(now));
+        self.expire_cancelled(now);
         // Channels still being drained keep their place; others pass them.
         let at = self
             .to_usb
@@ -367,12 +443,15 @@ impl KeyRelay {
         if self.cancelled.owes(cid) {
             self.cancelled.response(report);
             self.cancelled.extend(cid, millis(now + DRAIN_TIMEOUT));
+            self.gate.answered_late(report);
             return false;
         }
         // As in `DongleRelay::from_key`: broadcast replies carry a nonce, and
         // several may be on their way at once, this board's own among them.
         let sent = self.sent.response(report);
-        self.gate.answered(report);
+        if sent {
+            self.gate.answered(report);
+        }
         let owed = self.outstanding.response(report);
         if sent || owed {
             self.reports = self.reports.wrapping_add(1);
@@ -491,8 +570,13 @@ impl KeyRelay {
     /// computer is waiting for.
     fn forget(&mut self) -> Vec<Report> {
         // A partly read request is not owed yet. What waits for the user is.
-        let (partial, _) = self.gate.refuse_all(Outcome::Cancelled);
+        let partial = self.gate.drop_partial();
         let partial = partial.filter(|r| !self.outstanding.owes(cid(r)));
+        if let Some(stop) = self.gate.stop(Outcome::Cancelled) {
+            self.gate.note(stop.event);
+        }
+        // Nothing more will be heard of what was taken back.
+        self.gate.give_up(|_| false);
         self.to_usb.clear();
         self.watch = None;
         self.cancels.clear();
@@ -504,16 +588,22 @@ impl KeyRelay {
     /// The dongle is gone: give up what it was waiting for.
     pub fn link_down(&mut self, now: Duration) {
         self.link_drops = self.link_drops.wrapping_add(1);
+        // A request being asked about goes too. If the authenticator has it,
+        // what it says still counts for the activity log.
+        self.gate.drop_partial();
+        if let Some(stop) = self.gate.stop(Outcome::Cancelled) {
+            if stop.reply.is_some() && self.sent.owes(stop.cid) {
+                self.gate.abandoned(stop.cid, stop.event);
+            } else {
+                self.gate.note(stop.event);
+            }
+        }
         let cancels = &mut self.cancels;
         self.sent
             .give_up(&mut self.cancelled, millis(now + DRAIN_TIMEOUT), |id| {
-                // An empty message: always one report.
-                if let Ok(mut reports) = Fragmenter::new(id, Command::CANCEL, &[]) {
-                    cancels.extend(reports.next());
-                }
+                cancels.extend(cancel_report(id));
             });
         // What is still queued or waiting for the user never left.
-        self.gate.clear();
         self.watch = None;
         self.outstanding = Outstanding::new();
         self.to_usb.clear();
@@ -536,7 +626,7 @@ mod tests {
     /// Without approval, whose tests are in `approval`.
     fn open() -> KeyRelay {
         let mut relay = KeyRelay::new();
-        relay.set_approval(false);
+        relay.set_approval(false, T0);
         relay.open();
         relay
     }
@@ -608,7 +698,7 @@ mod tests {
     #[test]
     fn a_touch_is_asked_for_until_the_reply() {
         let mut relay = open();
-        relay.set_approval(false);
+        relay.set_approval(false, T0);
         let up = keepalive(KeepaliveStatus::UP_NEEDED);
         assert_eq!(exchange(&mut relay, cbor_of(2), &[up]), (true, 0));
         relay.from_usb(&keepalive(KeepaliveStatus::PROCESSING), T0);
@@ -740,8 +830,11 @@ mod tests {
 
     #[test]
     fn a_half_read_request_is_answered_when_approval_is_turned_off_or_the_key_goes() {
-        let ends: [fn(&mut KeyRelay) -> Vec<Report>; 3] =
-            [|r| r.set_approval(false), KeyRelay::close, KeyRelay::hold];
+        let ends: [fn(&mut KeyRelay) -> Vec<Report>; 3] = [
+            |r| r.set_approval(false, T0),
+            KeyRelay::close,
+            KeyRelay::hold,
+        ];
         for end in ends {
             let mut relay = KeyRelay::new();
             relay.open();
@@ -764,10 +857,10 @@ mod tests {
             None
         );
         assert!(relay.asking().is_some());
-        assert!(relay.set_approval(true).is_empty());
+        assert!(relay.set_approval(true, T0).is_empty());
         assert!(relay.asking().is_some());
         let denied = message(5, Command::CBOR, &[Status::OPERATION_DENIED.0]);
-        assert_eq!(relay.set_approval(false), denied);
+        assert_eq!(relay.set_approval(false, T0), denied);
         assert_eq!(relay.asking(), None);
         assert_eq!(relay.next_to_usb(T0), None);
         assert!(relay.close().is_empty());
@@ -794,7 +887,7 @@ mod tests {
                     if hand_out {
                         got = handed_out(&mut relay);
                     }
-                    assert!(relay.set_approval(true).is_empty());
+                    assert!(relay.set_approval(true, T0).is_empty());
                     for &report in &request[before..] {
                         assert_eq!(relay.from_link(report, T0), None);
                     }
@@ -1163,13 +1256,13 @@ mod tests {
     #[test]
     fn out_of_range_refuses_new_requests_until_back() {
         let mut relay = open();
-        assert!(relay.set_range(true, None).is_empty());
+        assert!(relay.set_range(true, None, T0).is_empty());
         assert_eq!(relay.from_link(request(), T0), Some(other(5)));
         let long = message(5, Command::CBOR, &[2; 100]);
         assert_eq!(relay.from_link(long[0], T0), Some(other(5)));
         assert_eq!(relay.from_link(long[1], T0), None);
         assert_eq!(relay.next_to_usb(T0), None);
-        assert!(relay.set_range(false, None).is_empty());
+        assert!(relay.set_range(false, None, T0).is_empty());
         assert_eq!(relay.from_link(request(), T0), None);
         assert_eq!(relay.next_to_usb(T0), Some(request()));
     }
@@ -1180,7 +1273,7 @@ mod tests {
         let long = message(5, Command::CBOR, &[2; 100]);
         relay.from_link(long[0], T0);
         assert_eq!(relay.next_to_usb(T0), Some(long[0]));
-        assert!(relay.set_range(true, None).is_empty());
+        assert!(relay.set_range(true, None, T0).is_empty());
         // The rest of the message, then a cancel, then the reply.
         assert_eq!(relay.from_link(long[1], T0), None);
         assert_eq!(relay.next_to_usb(T0), Some(long[1]));
@@ -1195,15 +1288,16 @@ mod tests {
         relay.from_link(sign_in(5), T0);
         let id = relay.asking().unwrap().id;
         assert_eq!(
-            relay.set_range(true, None),
+            relay.set_range(true, None, T0),
             [cbor_status(5, Status::OPERATION_DENIED)]
         );
         assert_eq!(relay.asking(), None);
         assert_eq!(relay.take_event().unwrap().outcome, Outcome::Refused);
         // A late tap, keepalives and a second look do nothing.
-        assert_eq!(relay.decide(id, true, T0), None);
+        assert_eq!(relay.deny(id, T0), None);
+        assert_eq!(relay.shown(id, T0), None);
         assert_eq!(relay.poll(T0 + Duration::from_secs(1)), None);
-        assert!(relay.set_range(true, None).is_empty());
+        assert!(relay.set_range(true, None, T0).is_empty());
         assert_eq!(relay.next_to_usb(T0), None);
         // Nothing is owed any more.
         assert!(relay.close().is_empty());
@@ -1214,15 +1308,15 @@ mod tests {
         let mut relay = asking();
         let long = message(5, Command::CBOR, &[2; 100]);
         assert_eq!(relay.from_link(long[0], T0), None);
-        assert_eq!(relay.set_range(true, None), [other(5)]);
-        relay.set_range(false, None);
+        assert_eq!(relay.set_range(true, None, T0), [other(5)]);
+        relay.set_range(false, None, T0);
         // Its rest does not bring it back.
         relay.from_link(long[1], T0);
         assert_eq!(relay.asking(), None);
     }
 
     #[test]
-    fn going_out_of_range_drops_a_u2f_permission() {
+    fn going_out_of_range_ends_a_u2f_question() {
         // Register, with 32 bytes of challenge and of application ID.
         let mut apdu = alloc::vec![0, 1, 0, 0, 0, 0, 64];
         apdu.extend([7; 64]);
@@ -1234,14 +1328,14 @@ mod tests {
         let mut relay = asking();
         send(&mut relay);
         let id = relay.asking().unwrap().id;
-        relay.decide(id, true, T0);
-        relay.set_range(true, None);
+        relay.shown(id, T0);
+        relay.set_range(true, None, T0);
         send(&mut relay);
         assert_eq!(relay.next_to_usb(T0), None);
-        relay.set_range(false, None);
-        // Asked again.
+        relay.set_range(false, None, T0);
+        // Asked again, and shown again before it passes.
         send(&mut relay);
-        assert!(relay.asking().is_some());
+        assert!(relay.asking().is_some_and(|a| a.id != id));
         assert_eq!(relay.next_to_usb(T0), None);
     }
 
@@ -1249,14 +1343,14 @@ mod tests {
     fn a_new_link_is_out_of_range_until_found_near() {
         let mut relay = open();
         let before = relay.link_drops();
-        assert!(relay.set_range(true, Some(before)).is_empty());
+        assert!(relay.set_range(true, Some(before), T0).is_empty());
         assert_eq!(relay.from_link(request(), T0), None);
         relay.link_down(T0);
         assert_eq!(relay.from_link(request(), T0), Some(other(5)));
         // A verdict on the old link, arriving late.
-        relay.set_range(true, Some(before));
+        relay.set_range(true, Some(before), T0);
         assert_eq!(relay.from_link(request(), T0), Some(other(5)));
-        relay.set_range(true, Some(relay.link_drops()));
+        relay.set_range(true, Some(relay.link_drops()), T0);
         assert_eq!(relay.from_link(request(), T0), None);
     }
 

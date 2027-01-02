@@ -209,11 +209,13 @@ fn activity_rows(log: &Log, recording: bool, now: Duration) -> Vec<Row> {
             Operation::Reset => "RESET",
         };
         let (outcome, ink) = match entry.event.outcome {
-            Ended::Allowed => ("ALLOWED", Ink::Ok),
+            Ended::Succeeded => ("SUCCEEDED", Ink::Ok),
+            Ended::Failed => ("FAILED", Ink::Bad),
             Ended::Denied => ("DENIED", Ink::Bad),
             Ended::TimedOut => ("TIMED OUT", Ink::Gold),
             Ended::Refused => ("REFUSED", Ink::Bad),
             Ended::Cancelled => ("CANCELLED", Ink::Metal),
+            Ended::Withheld => ("DONE: UNSENT", Ink::Gold),
         };
         let when = age(now.saturating_sub(entry.at));
         let mut row = Row::new(short_site(&entry.event.site), format!("{operation} {when}"));
@@ -958,7 +960,7 @@ mod tests {
         let mut log = Log::default();
         for i in 0..count {
             let site = Name::Domain(format!("site{i}.io"));
-            let event = Event::new(Operation::SignIn, site, Ended::Allowed);
+            let event = Event::new(Operation::SignIn, site, Ended::Succeeded);
             log.record(event, Duration::from_secs(i as u64));
         }
         log
@@ -986,7 +988,7 @@ mod tests {
         assert_eq!(menu.title(), Some("ACTIVITY"));
         let log = logged(2);
         menu.set_activity(&log, Duration::from_secs(121));
-        let row = |site: &str, when: &str| (site.into(), when.into(), "ALLOWED".into());
+        let row = |site: &str, when: &str| (site.into(), when.into(), "SUCCEEDED".into());
         assert_eq!(
             activity(&menu),
             [

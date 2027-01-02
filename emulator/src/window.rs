@@ -45,7 +45,6 @@ pub fn run(double: bool) -> Result<(), Box<dyn Error>> {
         let mut world = lock(&world);
         world.key_pairing.pair();
         world.dongle_pairing.pair();
-        world.key_waits = true;
     }
     let pixels = blank_pixels();
     let options = WindowOptions {

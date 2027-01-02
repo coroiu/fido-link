@@ -181,6 +181,18 @@ impl Outstanding {
         }
     }
 
+    /// As [`give_up`](Self::give_up), for `cid` alone, whose `CANCEL` is the
+    /// caller's to send. Returns whether anything was owed on it.
+    pub fn give_up_one(&mut self, cid: u32, cancelled: &mut Outstanding, until: u64) -> bool {
+        let Some(mut request) = self.take(cid) else {
+            return false;
+        };
+        request.until = until;
+        cancelled.take(cid);
+        cancelled.put(request);
+        true
+    }
+
     /// Waits until `until` for more of `cid`'s response: it is still coming.
     pub fn extend(&mut self, cid: u32, until: u64) {
         for request in self.requests.iter_mut().flatten() {

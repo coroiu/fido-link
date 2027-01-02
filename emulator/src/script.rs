@@ -305,7 +305,9 @@ impl Script {
                             Name::Key => "key",
                         };
                         let outcome = match event.outcome {
-                            Ended::Allowed => "allowed",
+                            Ended::Succeeded => "succeeded",
+                            Ended::Failed => "failed",
+                            Ended::Withheld => "unsent",
                             Ended::Denied => "denied",
                             Ended::TimedOut => "timeout",
                             Ended::Refused => "refused",
@@ -521,6 +523,7 @@ impl Script {
                     world.dongle_pairing.pair();
                 }
                 "key-waits" => world.key_waits = switch(value)?,
+                "signs-first" => world.signs_first = switch(value)?,
                 "yubikey-mute" => world.mute = switch(value)?,
                 "cbor-mute" => world.cbor_mute = switch(value)?,
                 "touch" => world.key_touched = switch(value)?,
@@ -809,7 +812,7 @@ mod tests {
         );
         run(
             &mut script,
-            "expect prompt signin webauthn.io; expect 5v on; tap 111 320; \
+            "expect prompt signin webauthn.io; expect 5v on; set touch on; wait 300; \
              expect computer reply; expect relayed 1; expect 5v on; \
              expect text LOW BATTERY",
         );
@@ -1916,12 +1919,12 @@ mod tests {
              expect touch on; wait 500; down 111 333; wait 1000; \
              computer signin webauthn.io; expect companion interrupted; \
              expect question none; expect prompt signin webauthn.io; wait 3000; up; \
-             expect prompt signin webauthn.io; expect relayed 0; \
+             expect prompt signin webauthn.io; \
              companion range-lock on; expect companion busy",
         );
         run(
             &mut script,
-            "tap 111 320; expect computer reply; companion range-lock on",
+            "set touch on; wait 300; expect computer reply; companion range-lock on",
         );
         // An interruption is not a refusal.
         run(&mut script, "expect companion asking; expect bus clean");
@@ -2077,18 +2080,6 @@ mod tests {
         );
         run(&mut script, HOLD);
         run(&mut script, "expect companion ok");
-    }
-
-    #[test]
-    fn a_sign_in_that_follows_a_question_arms_later() {
-        // The tap lands 0.4 s after the sign-in appears: late enough for a
-        // first question, not for one that follows.
-        companion(
-            "press power; wait 500; companion range-lock on; expect companion asking; \
-             computer signin webauthn.io; expect companion interrupted; tap 111 320; \
-             expect prompt signin webauthn.io; expect relayed 0; wait 500; tap 111 320; \
-             expect relayed 1",
-        );
     }
 
     #[test]
@@ -2368,7 +2359,8 @@ mod tests {
     /// 5V on, the YubiKey open to the computer.
     /// The first reply answers the key unit's own `INIT`: broadcasts all go back.
     const RELAYING: &str = "press power; wait 200; expect computer reply; expect computer nothing";
-    const ALLOW: &str = "tap 111 320";
+    /// On the YubiKey: what allows a request.
+    const TOUCH: &str = "set touch on; wait 300";
     const DENY: &str = "tap 111 430";
 
     fn relaying() -> Script {
@@ -2388,7 +2380,7 @@ mod tests {
             &mut script,
             "expect activity none; computer signin webauthn.io",
         );
-        run(&mut script, ALLOW);
+        run(&mut script, TOUCH);
         run(&mut script, "computer register github.com");
         run(&mut script, DENY);
         run(
@@ -2401,7 +2393,7 @@ mod tests {
             &mut script,
             "expect activity signin b.example cancelled / signin example.com timeout / \
              register github.com refused / register github.com denied / \
-             signin webauthn.io allowed",
+             signin webauthn.io succeeded",
         );
         run(&mut script, TO_ACTIVITY);
         // Kept until the restart, and no longer.
@@ -2430,10 +2422,10 @@ mod tests {
         let mut script = paired();
         run(&mut script, RELAYING);
         run(&mut script, "computer signin webauthn.io");
-        run(&mut script, ALLOW);
+        run(&mut script, TOUCH);
         run(
             &mut script,
-            "press power; expect 5v off; expect activity signin webauthn.io allowed; \
+            "press power; expect 5v off; expect activity signin webauthn.io succeeded; \
              set store-fault on",
         );
         run(&mut script, TO_FORGET);
@@ -2442,38 +2434,76 @@ mod tests {
     }
 
     #[test]
-    fn a_sign_in_waits_for_a_tap() {
+    fn a_sign_in_is_shown_until_the_key_is_touched() {
         let mut script = relaying();
         run(&mut script, "expect touch off; computer signin webauthn.io");
         run(
             &mut script,
             "expect prompt signin webauthn.io; expect touch on; expect keepalives; \
-             expect computer nothing; expect relayed 0; wait 5000; expect keepalives; \
-             expect relayed 0",
+             expect computer nothing; expect relayed 1; wait 5000; expect keepalives; \
+             expect prompt signin webauthn.io",
         );
-        run(&mut script, ALLOW);
+        run(&mut script, TOUCH);
         run(
             &mut script,
             "expect prompt none; expect relayed 1; expect computer reply; expect touch off; \
-             expect 5v on",
+             expect 5v on; expect activity signin webauthn.io succeeded",
         );
     }
 
     #[test]
-    fn deny_and_silence_refuse_a_registration() {
+    fn deny_stops_the_key_and_silence_times_out() {
         let mut script = relaying();
         run(&mut script, "computer register github.com");
         run(&mut script, "expect prompt register github.com");
         run(&mut script, DENY);
+        // The request and its `CANCEL`.
         run(
             &mut script,
-            "expect computer denied; expect prompt none; expect relayed 0; expect 5v on",
+            "expect computer denied; expect computer nothing; expect prompt none; \
+             expect relayed 2; expect 5v on",
+        );
+        run(
+            &mut script,
+            "expect computer nothing; expect activity register github.com denied",
         );
         run(
             &mut script,
             "wait 3000; computer register github.com; wait 31000; expect computer timeout; \
-             expect prompt none; expect relayed 0",
+             expect prompt none; expect computer nothing; expect relayed 4",
         );
+    }
+
+    /// The touch lands before the `CANCEL` does: nothing of it reaches the
+    /// computer, and the log does not call it denied.
+    #[test]
+    fn a_touch_as_deny_is_tapped_is_not_passed_on() {
+        let mut script = relaying();
+        run(
+            &mut script,
+            "set signs-first on; computer signin webauthn.io",
+        );
+        run(&mut script, DENY);
+        run(
+            &mut script,
+            "wait 500; expect prompt none; expect activity signin webauthn.io unsent",
+        );
+        run(
+            &mut script,
+            "expect computer denied; expect computer nothing",
+        );
+    }
+
+    #[test]
+    fn a_request_does_not_idle_5v_off_while_it_waits() {
+        let mut script = relaying();
+        run(
+            &mut script,
+            "wait 115000; computer signin webauthn.io; wait 25000; expect 5v on; \
+             expect prompt signin webauthn.io",
+        );
+        run(&mut script, TOUCH);
+        run(&mut script, "expect computer reply; expect 5v on");
     }
 
     #[test]
@@ -2484,7 +2514,7 @@ mod tests {
         run(
             &mut script,
             "expect computer denied; computer signin webauthn.io; expect computer denied; \
-             expect prompt none; computer reset; expect computer denied; expect relayed 0; \
+             expect prompt none; computer reset; expect computer denied; expect relayed 2; \
              wait 3000; computer reset; expect prompt reset",
         );
     }
@@ -2497,7 +2527,7 @@ mod tests {
                 &mut script,
                 &format!(
                     "computer signin webauthn.io; press {end}; expect computer denied; \
-                     expect 5v off; expect relayed 0; expect bus clean"
+                     expect 5v off; expect computer nothing; expect bus clean"
                 ),
             );
         }
@@ -2514,20 +2544,13 @@ mod tests {
     }
 
     #[test]
-    fn a_question_that_replaces_another_is_not_allowed_by_the_same_tap() {
+    fn a_second_request_is_told_busy() {
         let mut script = relaying();
         run(
             &mut script,
-            "computer signin webauthn.io; computer cancel; expect computer cancelled; \
-             computer signin evil.example",
+            "computer signin webauthn.io; computer signin evil.example; expect computer busy; \
+             expect prompt signin webauthn.io; expect relayed 1",
         );
-        run(&mut script, ALLOW);
-        run(
-            &mut script,
-            "expect prompt signin evil.example; expect relayed 0; wait 1000",
-        );
-        run(&mut script, ALLOW);
-        run(&mut script, "expect prompt none; expect relayed 1");
     }
 
     #[test]
@@ -2555,7 +2578,7 @@ mod tests {
             &mut script,
             "computer signin webauthn.io; computer cancel; expect computer cancelled; \
              expect prompt none; computer signin webauthn.io; set yubikey off; \
-             expect computer error; expect prompt none; expect 5v off; expect relayed 0",
+             expect computer error; expect prompt none; expect 5v off",
         );
     }
 
@@ -2576,7 +2599,7 @@ mod tests {
         run(
             &mut script,
             "computer signin webauthn.io; expect prompt none; expect relayed 1; \
-             expect computer reply",
+             set touch on; wait 300; expect computer reply",
         );
     }
 
@@ -2599,7 +2622,7 @@ mod tests {
              set signal -75; wait 4000; computer signin webauthn.io; expect computer error; \
              set signal -60; wait 100; computer signin webauthn.io; \
              expect prompt signin webauthn.io; set signal none; wait 100; \
-             expect prompt none; expect computer denied; expect relayed 0; \
+             expect prompt none; expect computer denied; \
              expect log OUT OF RANGE / LINK DOWN / IN RANGE / OUT OF RANGE",
         );
     }
@@ -2788,7 +2811,7 @@ mod tests {
         let mut script = script();
         run(
             &mut script,
-            "set paired on; reset; set key-waits on; press power; wait 500; expect 5v on; \
+            "set paired on; reset; press power; wait 500; expect 5v on; \
              expect scene idle",
         );
         assert!(script.sim.showing_art());
@@ -2801,7 +2824,7 @@ mod tests {
         run(
             &mut script,
             "computer register webauthn.io; expect prompt register webauthn.io; expect scene none; \
-             tap 111 320; expect scene touch; wait 3000; expect scene touch; set touch on; \
+             wait 3000; expect prompt register webauthn.io; set touch on; \
              expect scene done; wait 3000; expect scene idle",
         );
     }
