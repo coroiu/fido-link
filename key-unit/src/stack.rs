@@ -1,5 +1,5 @@
 //! Memory numbers, logged for sizing on hardware: stack high-water marks (how
-//! many bytes of a task's stack have never been used) and the internal heap.
+//! many bytes of a task's stack have never been used) and the heaps.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
@@ -35,12 +35,15 @@ impl Watch {
     }
 }
 
-/// What is left of internal memory, which stacks and the radios share.
+/// What is left of internal memory, which stacks and the radios share, and of
+/// PSRAM.
 #[derive(Clone, Copy)]
 pub struct Heap {
     free: usize,
     largest: usize,
     lowest: usize,
+    psram_free: usize,
+    psram_total: usize,
 }
 
 impl Heap {
@@ -52,6 +55,8 @@ impl Heap {
                 free: sys::heap_caps_get_free_size(caps),
                 largest: sys::heap_caps_get_largest_free_block(caps),
                 lowest: sys::heap_caps_get_minimum_free_size(caps),
+                psram_free: sys::heap_caps_get_free_size(sys::MALLOC_CAP_SPIRAM),
+                psram_total: sys::heap_caps_get_total_size(sys::MALLOC_CAP_SPIRAM),
             }
         }
     }
@@ -63,10 +68,12 @@ impl std::fmt::Display for Heap {
             free,
             largest,
             lowest,
+            psram_free,
+            psram_total,
         } = self;
         write!(
             f,
-            "{free} bytes free, largest block {largest}, lowest so far {lowest}"
+            "{free} bytes free, largest block {largest}, lowest so far {lowest}, PSRAM {psram_free} of {psram_total} free"
         )
     }
 }
@@ -75,7 +82,7 @@ impl std::fmt::Display for Heap {
 /// carry them.
 static HEAPS: Mutex<Vec<(&str, Heap)>> = Mutex::new(Vec::new());
 
-/// Logs and remembers the internal heap.
+/// Logs and remembers the heaps.
 pub fn log_heap(at: &'static str) {
     let heap = Heap::now();
     info!("heap at {at}: {heap}");

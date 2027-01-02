@@ -354,11 +354,17 @@ board awake until 5V is switched on again or the board is reset.
 - The YubiKey menu job runs on its own thread, not watched by the watchdog; the
   control loop gives up on it after 60 s. Its stack use is unmeasured (32 KB;
   see the checklist).
-- Internal memory is tight with WiFi and Bluetooth both up (PSRAM is off). The
-  job thread is made at boot, after WiFi has started and before Bluetooth.
-  The lowest free measured, with 5V off, is about 28 KB; with 5V on it is not
-  measured. The log says what is left (`heap at ...`, repeated once WiFi is up,
-  and in each `alive` line).
+- The 8 MB PSRAM takes what ESP-IDF's WiFi, lwIP and NimBLE host can put there,
+  to relieve internal memory (lowest free without it, 5V off: about 28 KB). With
+  it: **not measured.** The log says what is left of both (`heap at ...`,
+  repeated once WiFi is up, and in each `alive` line). The job thread is still
+  made at boot, after WiFi has started and before Bluetooth.
+- Keys, PINs and tokens stay internal: `malloc` never returns PSRAM and the
+  build fails if that setting changes (`src/psram.rs`).
+- Without working PSRAM the board boots, but the link to the dongle is off and
+  an image on trial is not kept. The memory test at boot is off (it aborts on
+  failure), so faulty PSRAM that answers is not detected.
+- Deep sleep current with PSRAM set up is not measured.
 - A USB host that keeps running but misses a removal is not noticed: the tasks
   still report. The idle limit switches 5V off only once the computer has also
   been quiet for 2 minutes: each request it goes on sending restarts the time,
