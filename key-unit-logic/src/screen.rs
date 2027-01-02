@@ -5,6 +5,7 @@ use alloc::borrow::ToOwned;
 use alloc::format;
 use alloc::string::String;
 use core::fmt::Debug;
+use core::time::Duration;
 
 use embedded_graphics::mono_font::ascii::FONT_10X20;
 use embedded_graphics::mono_font::MonoTextStyleBuilder;
@@ -15,7 +16,7 @@ use embedded_graphics::text::{Baseline, Text};
 
 use crate::bar::Bar;
 use crate::live::Shot;
-use crate::scene::{Frame, Ink, Scene, HEIGHT, SCALE};
+use crate::scene::{Area, Frame, Ink, Scene, HEIGHT, SCALE, WIDTH};
 use crate::status::{Status, COLUMNS, ROWS};
 
 /// The panel's size in pixels, portrait.
@@ -37,6 +38,21 @@ pub enum Line {
     Detail,
 }
 
+/// What drawing the animations has cost since [`Screen::take_stats`]. Only
+/// [`Screen::show_scene`] and [`Screen::show_live`] are counted: menus and
+/// prompts redraw on key presses, and this is logged, so their frames would
+/// give away such things as the length of a PIN.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// Frames that sent something to the panel.
+    pub frames: u32,
+    /// Of those, the slowest that sent at least half of the panel, from the
+    /// start of rendering to the last pixel sent.
+    pub slowest_large: Duration,
+    /// And the slowest of the others.
+    pub slowest_small: Duration,
+}
+
 pub struct Screen<D> {
     panel: D,
     status: Status,
@@ -53,6 +69,9 @@ pub struct Screen<D> {
     next: Frame,
     /// Drawn over the top of the pixel art.
     bar: Option<Bar>,
+    /// For timing the drawing; none measures nothing.
+    clock: Option<fn() -> Duration>,
+    stats: Stats,
 }
 
 impl<D> Screen<D>
@@ -74,7 +93,19 @@ where
             drawn_valid: false,
             next: Frame::new(),
             bar: None,
+            clock: None,
+            stats: Stats::default(),
         })
+    }
+
+    /// Times frames with `clock` from now on.
+    pub fn set_clock(&mut self, clock: fn() -> Duration) {
+        self.clock = Some(clock);
+    }
+
+    /// The counts since the last call.
+    pub fn take_stats(&mut self) -> Stats {
+        core::mem::take(&mut self.stats)
     }
 
     /// For shutting the panel down before sleep. Nothing is drawn after that:
@@ -151,32 +182,56 @@ where
     /// Draws a frame of pixel art in place of the status screen. Text set
     /// meanwhile is kept for [`Screen::show_status`].
     pub fn show_scene(&mut self, scene: Scene, tick: u32) {
-        self.show_frame(|frame| frame.render(scene, tick));
+        self.paint(true, |frame| frame.render(scene, tick));
     }
 
     /// [`Screen::show_scene`] for what is really going on.
     pub fn show_live(&mut self, shot: Shot) {
-        self.show_frame(|frame| {
+        self.paint(true, |frame| {
             frame.render_live(shot.scene, shot.tick, shot.done, shot.powered);
         });
     }
 
     /// [`Screen::show_scene`] for anything drawn on the pixel grid. `draw` must
     /// cover the whole frame, and leave
-    /// the top [`bar::ROWS`](crate::bar::ROWS) rows to the status bar.
+    /// the top [`bar::ROWS`](crate::bar::ROWS) rows to the status bar. Not
+    /// counted in [`Stats`].
     pub fn show_frame(&mut self, draw: impl FnOnce(&mut Frame)) {
+        self.paint(false, draw);
+    }
+
+    /// Draws one frame of pixel art, counting it in [`Stats`] if `animation`.
+    fn paint(&mut self, animation: bool, draw: impl FnOnce(&mut Frame)) {
         if !self.art {
             self.art = true;
             self.drawn_valid = false;
         }
+        let clock = self.clock;
+        let started = clock.map(|now| now());
         draw(&mut self.next);
         if let Some(bar) = self.bar {
             bar.draw(&mut self.next);
         }
-        if let Err(e) = self.draw_frame() {
-            log::warn!("display: {e:?}");
-            // The panel is in an unknown state: redraw it all next time.
-            self.drawn_valid = false;
+        match self.draw_frame() {
+            Ok(0) => {}
+            Ok(_) if !animation => {}
+            Ok(sent) => {
+                self.stats.frames += 1;
+                let took = clock
+                    .zip(started)
+                    .map_or(Duration::ZERO, |(now, at)| now().saturating_sub(at));
+                let slowest = if sent >= WIDTH * HEIGHT / 2 {
+                    &mut self.stats.slowest_large
+                } else {
+                    &mut self.stats.slowest_small
+                };
+                *slowest = (*slowest).max(took);
+            }
+            Err(e) => {
+                log::warn!("display: {e:?}");
+                // The panel is in an unknown state: redraw it all next time.
+                self.drawn_valid = false;
+            }
         }
     }
 
@@ -195,21 +250,26 @@ where
         self.draw_status();
     }
 
-    /// Sends the changes between `drawn` and `next` to the panel.
-    fn draw_frame(&mut self) -> Result<(), D::Error> {
+    /// Sends the changes between `drawn` and `next` to the panel. Returns how
+    /// many grid pixels that was.
+    fn draw_frame(&mut self) -> Result<usize, D::Error> {
+        let mut sent = 0;
         if self.drawn_valid {
-            for span in self.next.changes(&self.drawn) {
-                let pixels = &self.next.row(span.y)[span.start..span.end];
-                blit(&mut self.panel, span.start, span.y, pixels)?;
+            for area in self.next.areas(&self.drawn) {
+                sent += area.rows.len() * area.columns.len();
+                blit(&mut self.panel, &self.next, area)?;
             }
         } else {
-            for y in 0..HEIGHT {
-                blit(&mut self.panel, 0, y, self.next.row(y))?;
-            }
+            let all = Area {
+                rows: 0..HEIGHT,
+                columns: 0..WIDTH,
+            };
+            sent = WIDTH * HEIGHT;
+            blit(&mut self.panel, &self.next, all)?;
         }
         core::mem::swap(&mut self.drawn, &mut self.next);
         self.drawn_valid = true;
-        Ok(())
+        Ok(sent)
     }
 
     /// Draws the status rows that differ from those on the panel. Does nothing
@@ -246,21 +306,99 @@ where
     }
 }
 
-/// Draws part of one grid row, each grid pixel as a square on the panel.
+/// Draws part of the grid, each grid pixel as a square on the panel, in one
+/// transfer.
 fn blit<D: DrawTarget<Color = Rgb565>>(
     panel: &mut D,
-    x: usize,
-    y: usize,
-    pixels: &[Ink],
+    frame: &Frame,
+    area: Area,
 ) -> Result<(), D::Error> {
-    let area = Rectangle::new(
-        Point::new((x * SCALE) as i32, (y * SCALE) as i32),
-        Size::new((pixels.len() * SCALE) as u32, SCALE as u32),
+    let Area { rows, columns } = area;
+    let rectangle = Rectangle::new(
+        Point::new((columns.start * SCALE) as i32, (rows.start * SCALE) as i32),
+        Size::new((columns.len() * SCALE) as u32, (rows.len() * SCALE) as u32),
     );
-    let line = pixels.iter().flat_map(|ink| {
-        let (r, g, b) = ink.rgb();
-        core::iter::repeat_n(Rgb565::new(r >> 3, g >> 2, b >> 3), SCALE)
+    let colors = rows.flat_map(|y| {
+        let line = frame.row(y)[columns.clone()].iter().flat_map(|ink: &Ink| {
+            let (r, g, b) = ink.rgb();
+            core::iter::repeat_n(Rgb565::new(r >> 3, g >> 2, b >> 3), SCALE)
+        });
+        core::iter::repeat_n(line, SCALE).flatten()
     });
-    let colors = core::iter::repeat_n(line, SCALE).flatten();
-    panel.fill_contiguous(&area, colors)
+    panel.fill_contiguous(&rectangle, colors)
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use core::convert::Infallible;
+
+    use super::*;
+
+    /// A panel that keeps its pixels.
+    struct Panel(Vec<Rgb565>);
+
+    impl OriginDimensions for Panel {
+        fn size(&self) -> Size {
+            Size::new(PANEL_WIDTH, PANEL_HEIGHT)
+        }
+    }
+
+    impl DrawTarget for Panel {
+        type Color = Rgb565;
+        type Error = Infallible;
+
+        fn draw_iter<I>(&mut self, pixels: I) -> Result<(), Infallible>
+        where
+            I: IntoIterator<Item = Pixel<Rgb565>>,
+        {
+            for Pixel(at, color) in pixels {
+                if self.bounding_box().contains(at) {
+                    self.0[at.y as usize * PANEL_WIDTH as usize + at.x as usize] = color;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn screen() -> Screen<Panel> {
+        let pixels = vec![Rgb565::BLACK; (PANEL_WIDTH * PANEL_HEIGHT) as usize];
+        Screen::new(Panel(pixels)).unwrap()
+    }
+
+    #[test]
+    fn sending_only_the_changes_gives_the_same_picture() {
+        let mut moving = screen();
+        for scene in Scene::ALL {
+            for tick in 0..24 {
+                moving.show_scene(scene, tick);
+                let mut fresh = screen();
+                fresh.show_scene(scene, tick);
+                assert!(moving.panel.0 == fresh.panel.0, "{scene:?} {tick}");
+            }
+        }
+    }
+
+    #[test]
+    fn frames_are_counted_only_when_something_is_sent() {
+        let mut screen = screen();
+        screen.show_scene(Scene::Idle, 0);
+        screen.show_scene(Scene::Idle, 0);
+        assert_eq!(screen.take_stats().frames, 1);
+        assert_eq!(screen.take_stats(), Stats::default());
+    }
+
+    #[test]
+    fn menu_and_prompt_frames_are_not_counted() {
+        let mut screen = screen();
+        // As a PIN pad does on each digit.
+        for ink in [Ink::Ok, Ink::Bad, Ink::Gold] {
+            screen.show_frame(|frame| frame.fill(ink));
+        }
+        assert_eq!(screen.take_stats(), Stats::default());
+        // The animation that follows is.
+        screen.show_scene(Scene::Idle, 0);
+        assert_eq!(screen.take_stats().frames, 1);
+    }
 }

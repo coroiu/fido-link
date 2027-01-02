@@ -1137,8 +1137,10 @@ impl App {
             return MIN_SLEEP;
         }
         let now = board.now();
-        self.demo
-            .until_next_tick(now)
+        self.pairing
+            .as_ref()
+            .map(|flow| flow.until_next_tick(now))
+            .or_else(|| self.demo.until_next_tick(now))
             .or_else(|| self.live.until_next_tick(now))
             .map_or(POLL, |left| left.clamp(MIN_SLEEP, POLL))
     }

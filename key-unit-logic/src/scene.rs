@@ -13,8 +13,14 @@ use libm::{cos, floor, sin};
 pub const WIDTH: usize = 74;
 pub const HEIGHT: usize = 160;
 pub const SCALE: usize = 3;
-/// One animation tick.
-pub const TICK_MS: u64 = 80;
+/// One animation tick, a frame: 30 a second.
+pub const TICK_MS: u64 = 33;
+/// The mocks' tick. The scenes' speeds and blink times are in these, so the
+/// frame rate does not change them.
+const STEP_MS: u64 = 80;
+/// Rows of changes are sent as one area if that adds at most this many
+/// unchanged grid pixels: about what it costs to address another area.
+const MERGE_WASTE: usize = 16;
 
 /// The words on a scene that depend on what is going on.
 struct Caption {
@@ -118,6 +124,13 @@ pub struct Span {
     pub end: usize,
 }
 
+/// A rectangle of the grid to send to the panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Area {
+    pub rows: Range<usize>,
+    pub columns: Range<usize>,
+}
+
 pub struct Frame {
     pixels: Vec<Ink>,
     /// The rows that drawing is limited to, as `start..end`.
@@ -152,6 +165,33 @@ impl Frame {
         })
     }
 
+    /// [`changes`](Self::changes) as rectangles, neighbouring rows joined where
+    /// their columns are nearly the same.
+    pub fn areas<'a>(&'a self, old: &'a Frame) -> impl Iterator<Item = Area> + 'a {
+        let mut spans = self.changes(old).peekable();
+        core::iter::from_fn(move || {
+            let first = spans.next()?;
+            let mut area = Area {
+                rows: first.y..first.y + 1,
+                columns: first.start..first.end,
+            };
+            while let Some(&next) = spans.peek() {
+                let columns = area.columns.start.min(next.start)..area.columns.end.max(next.end);
+                let apart = area.columns.len() * area.rows.len() + next.end - next.start;
+                let joined = columns.len() * (area.rows.len() + 1);
+                if next.y != area.rows.end || joined > apart + MERGE_WASTE {
+                    break;
+                }
+                area = Area {
+                    rows: area.rows.start..next.y + 1,
+                    columns,
+                };
+                spans.next();
+            }
+            Some(area)
+        })
+    }
+
     /// Draws `scene` as it looks `tick` ticks after it appeared, with the
     /// demo's made-up site.
     pub fn render(&mut self, scene: Scene, tick: u32) {
@@ -179,30 +219,34 @@ impl Frame {
     }
 
     fn draw(&mut self, scene: Scene, tick: u32, caption: &Caption) {
-        self.backdrop(tick);
+        // Whole steps for what jumps and blinks, the exact one for what moves.
+        let ms = u64::from(tick) * TICK_MS;
+        let step = (ms / STEP_MS) as u32;
+        let exact = ms as f64 / STEP_MS as f64;
+        self.backdrop(step);
         match scene {
             Scene::Searching | Scene::Idle | Scene::Relaying | Scene::Touch | Scene::Done => {
-                self.radio_devices(tick)
+                self.radio_devices(step)
             }
             Scene::Confirm
             | Scene::Dongle
             | Scene::Swapping
             | Scene::Paired
-            | Scene::PairingFailed => self.cabled_devices(scene, tick),
+            | Scene::PairingFailed => self.cabled_devices(scene, step),
         }
-        let blink = tick % 10 < 5;
+        let blink = step % 10 < 5;
         match scene {
             Scene::Searching if caption.off => {
-                self.rings(Direction::Up, Ink::Reply, tick, 0.55);
+                self.rings(Direction::Up, Ink::Reply, exact, 0.55);
                 self.text("5V OFF", 8, Ink::Text, 2);
                 self.text("NO HOST", 19, Ink::Reply, 1);
                 self.how_to_power();
             }
             Scene::Searching => {
-                self.rings(Direction::Up, Ink::Reply, tick, 0.55);
+                self.rings(Direction::Up, Ink::Reply, exact, 0.55);
                 self.text("LOOKING FOR", 10, Ink::Text, 1);
                 self.text("HOST", 17, Ink::Text, 1);
-                let dots = 1 + (tick / 6) as usize % 3;
+                let dots = 1 + (step / 6) as usize % 3;
                 self.text(&"..."[..dots], 151, Ink::Reply, 1);
             }
             Scene::Idle => {
@@ -210,7 +254,7 @@ impl Frame {
                     self.rect(CENTRE, y, 1, 1, Ink::Star);
                 }
                 // Down and back up, one row a tick.
-                let phase = (tick % 80) as i32;
+                let phase = (step % 80) as i32;
                 let y = if phase < 40 { 48 + phase } else { 128 - phase };
                 self.rect(36, y - 1, 3, 3, Ink::Ok);
                 self.rect(60, 43, 2, 2, Ink::Ok);
@@ -223,17 +267,17 @@ impl Frame {
                 }
             }
             Scene::Relaying => {
-                let (direction, ink, word) = if tick % 72 < 36 {
+                let (direction, ink, word) = if step % 72 < 36 {
                     (Direction::Down, Ink::Request, "REQUEST")
                 } else {
                     (Direction::Up, Ink::Reply, "REPLY")
                 };
-                self.rings(direction, ink, tick % 36, 1.0);
+                self.rings(direction, ink, exact % 36.0, 1.0);
                 self.text(word, 9, ink, 2);
                 self.text(caption.site, 151, Ink::Text, 1);
             }
             Scene::Touch => {
-                let on = tick % 10 < 5;
+                let on = step % 10 < 5;
                 self.rect(35, 100, 4, 4, if on { Ink::Flash } else { Ink::Gold });
                 if on {
                     for (x, y) in [(29, 101), (44, 101), (29, 95), (44, 95)] {
@@ -254,7 +298,7 @@ impl Frame {
                 for i in 0..12 {
                     self.rect(32 + i, 71 - i, 3, 3, Ink::Ok);
                 }
-                let radius = f64::from(14 + tick % 14);
+                let radius = 14.0 + exact % 14.0;
                 for i in 0..8 {
                     let angle = f64::from(i) * core::f64::consts::PI / 4.0;
                     let x = round(f64::from(CENTRE) + cos(angle) * radius);
@@ -289,12 +333,12 @@ impl Frame {
             Scene::Swapping => {
                 self.text("SWAPPING", 9, Ink::Text, 1);
                 self.text("KEYS", 17, Ink::Text, 2);
-                self.orbit(tick);
+                self.orbit(exact);
                 self.text("KEEP PLUGGED", 151, Ink::Text, 1);
             }
             Scene::Paired => {
                 self.text("PAIRED", 10, Ink::Ok, 2);
-                let radius = f64::from(10 + tick % 16);
+                let radius = 10.0 + exact % 16.0;
                 for i in 0..10 {
                     let angle = f64::from(i) * core::f64::consts::PI / 5.0;
                     let x = round(f64::from(CENTRE) + cos(angle) * radius);
@@ -414,9 +458,9 @@ impl Frame {
     }
 
     /// Two keys circling each other, each with a trail.
-    fn orbit(&mut self, tick: u32) {
+    fn orbit(&mut self, step: f64) {
         const KEYS: [(f64, Ink); 2] = [(0.0, Ink::Request), (core::f64::consts::PI, Ink::Reply)];
-        let turn = f64::from(tick) * 0.18;
+        let turn = step * 0.18;
         for k in (1..=8).rev() {
             for (offset, ink) in KEYS {
                 let angle = turn + offset - f64::from(k) * 0.16;
@@ -457,13 +501,13 @@ impl Frame {
 
     /// Three arcs travelling from one device to the other. `strength` is the
     /// part of the way they reach.
-    fn rings(&mut self, direction: Direction, ink: Ink, tick: u32, strength: f64) {
+    fn rings(&mut self, direction: Direction, ink: Ink, step: f64, strength: f64) {
         let (from, sign) = match direction {
             Direction::Down => (46.0, 1.0),
             Direction::Up => (90.0, -1.0),
         };
         for k in 0..3 {
-            let r = (f64::from(tick) * 1.5 + f64::from(k) * 16.0) % 48.0;
+            let r = (step * 1.5 + f64::from(k) * 16.0) % 48.0;
             if r < 3.0 || r > 46.0 * strength {
                 continue;
             }
@@ -587,6 +631,11 @@ mod tests {
         frame
     }
 
+    /// The first tick of the mocks' step `step`.
+    fn at(step: u32) -> u32 {
+        (u64::from(step) * STEP_MS).div_ceil(TICK_MS) as u32
+    }
+
     fn count(frame: &Frame, ink: Ink, rows: core::ops::Range<usize>) -> usize {
         rows.map(|y| frame.row(y).iter().filter(|&&p| p == ink).count())
             .sum()
@@ -613,10 +662,10 @@ mod tests {
     fn requests_go_down_then_replies_go_up() {
         // Below the heading and clear of the laptop's own details.
         let gap = 47..90;
-        let request = frame(Scene::Relaying, 4);
+        let request = frame(Scene::Relaying, at(4));
         assert!(count(&request, Ink::Request, gap.clone()) > 0);
         assert_eq!(count(&request, Ink::Reply, gap.clone()), 0);
-        let reply = frame(Scene::Relaying, 40);
+        let reply = frame(Scene::Relaying, at(40));
         assert!(count(&reply, Ink::Reply, gap.clone()) > 0);
         assert_eq!(count(&reply, Ink::Request, gap), 0);
     }
@@ -627,10 +676,10 @@ mod tests {
             let frame = frame(Scene::Idle, tick);
             (47..90).find(|&y| frame.row(y).contains(&Ink::Ok))
         };
-        assert_eq!(top(0), Some(47));
-        assert_eq!(top(40), Some(87));
-        assert_eq!(top(79), Some(48));
-        assert_eq!(top(80), Some(47));
+        assert_eq!(top(at(0)), Some(47));
+        assert_eq!(top(at(40)), Some(87));
+        assert_eq!(top(at(79)), Some(48));
+        assert_eq!(top(at(80)), Some(47));
     }
 
     #[test]
@@ -704,6 +753,76 @@ mod tests {
         assert_eq!(count(&frame, Ink::Ok, 0..HEIGHT), WIDTH * HEIGHT);
         frame.rect(100, 200, 3, 3, Ink::Bg);
         assert_eq!(count(&frame, Ink::Ok, 0..HEIGHT), WIDTH * HEIGHT);
+    }
+
+    #[test]
+    fn speeds_are_the_mocks_at_any_frame_rate() {
+        // The idle dot: one row every 80 ms, down 40 and back.
+        let row = |ms: u64| {
+            let frame = frame(Scene::Idle, (ms / TICK_MS) as u32);
+            (47..90).find(|&y| frame.row(y).contains(&Ink::Ok))
+        };
+        assert_eq!(row(0), Some(47));
+        assert_eq!(row(20 * STEP_MS + TICK_MS), Some(67));
+        assert_eq!(row(40 * STEP_MS + TICK_MS), Some(87));
+    }
+
+    #[test]
+    fn a_ring_moves_less_than_a_mock_step_each_frame() {
+        let rings = |tick| {
+            let frame = frame(Scene::Searching, tick);
+            (64..90)
+                .flat_map(|y| frame.row(y).to_vec())
+                .map(|ink| ink == Ink::Reply)
+                .collect::<Vec<_>>()
+        };
+        let moved = (0..200)
+            .filter(|&tick| rings(tick) != rings(tick + 1))
+            .count();
+        // A step of 80 ms would change them 83 times at most.
+        assert!(moved > 120, "{moved}");
+    }
+
+    #[test]
+    fn a_whole_new_frame_is_one_area() {
+        let mut new = Frame::new();
+        new.fill(Ink::Ok);
+        let areas: Vec<Area> = new.areas(&Frame::new()).collect();
+        assert_eq!(
+            areas,
+            [Area {
+                rows: 0..HEIGHT,
+                columns: 0..WIDTH
+            }]
+        );
+    }
+
+    #[test]
+    fn areas_cover_every_change_without_much_else() {
+        let mut old = Frame::new();
+        old.render(Scene::Relaying, 0);
+        for tick in 1..100 {
+            let new = frame(Scene::Relaying, tick);
+            let areas: Vec<Area> = new.areas(&old).collect();
+            for span in new.changes(&old) {
+                assert!(areas.iter().any(|a| a.rows.contains(&span.y)
+                    && a.columns.start <= span.start
+                    && a.columns.end >= span.end));
+            }
+            let sent: usize = areas.iter().map(|a| a.rows.len() * a.columns.len()).sum();
+            let changed: usize = new.changes(&old).map(|s| s.end - s.start).sum();
+            let rows = new.changes(&old).count();
+            assert!(sent <= changed + MERGE_WASTE * rows);
+            old = new;
+        }
+    }
+
+    #[test]
+    fn rows_far_apart_in_columns_stay_separate() {
+        let mut new = Frame::new();
+        new.rect(0, 5, 2, 1, Ink::Ok);
+        new.rect(60, 6, 2, 1, Ink::Ok);
+        assert_eq!(new.areas(&Frame::new()).count(), 2);
     }
 
     #[test]
