@@ -37,8 +37,8 @@ cargo run --release              # add `-- --double` for twice the size
 | Esc | quit |
 
 The window starts paired, and its YubiKey waits for `T` before it answers a
-sign-in or registration, so that the scenes for real states show: `1`, then `G`
-and click `ALLOW`, then `T`.
+sign-in or registration: `1`, then `G`, then `T` to allow it or a click on
+`DENY`.
 
 The title bar shows the fake states and whether 5V is on. While 5V is off, a
 click opens the menu, unless the screen shows a refusal or a 5V
@@ -85,7 +85,8 @@ END
 | `set dongle-button on\|off` | the dongle's BOOT button, for pairing |
 | `expect pairing SCENE\|none`, `expect paired on\|off` | the pairing screen; both boards paired |
 | `set paired on` | both boards paired, without the cable; takes effect at a `reset` |
-| `set key-waits on` | a relayed registration, sign-in or reset waits for `set touch on` |
+| `set key-waits off` | a relayed registration, sign-in or reset succeeds at once; by default it waits for `set touch on` |
+| `set signs-first on` | the touch beats the next `CANCEL`: the fake YubiKey signs all the same |
 | `expect scene idle\|searching\|relaying\|touch\|done\|none` | the scene for what is really going on |
 | `expect paired key\|dongle on\|off` | one board's record |
 | `companion info`, `companion brightness PERCENT` (0 automatic), `companion screen-off SECONDS` | the settings page asks through the dongle's vendor interface; free, no question |
@@ -104,8 +105,8 @@ END
 | `computer register\|signin\|preflight SITE`, `computer reset`, `computer cancel` | CTAP2 requests from the computer; `preflight` is a silent one |
 | `expect computer reply\|busy\|error\|denied\|timeout\|cancelled\|nothing` | the oldest report it got back, keepalives aside, which is then dropped |
 | `expect keepalives` | it got keepalives since the last such line |
-| `expect prompt register SITE\|signin SITE\|reset\|none` | the approval screen |
-| `expect activity signin SITE OUTCOME / ...\|none` | the activity log, newest first; outcomes `allowed`, `denied`, `timeout`, `refused`, `cancelled` |
+| `expect prompt register SITE\|signin SITE\|reset\|none` | the approval screen; `tap 111 430` denies, `set touch on` allows |
+| `expect activity signin SITE OUTCOME / ...\|none` | the activity log, newest first; outcomes `succeeded`, `failed`, `denied`, `timeout`, `refused`, `cancelled`, `unsent` |
 | `expect touch on\|off` | whether the touch controller would be out of reset |
 | `expect bus clean` | 5V was never switched off with the touch controller on the bus |
 | `expect relayed N` | relayed reports that reached the YubiKey |

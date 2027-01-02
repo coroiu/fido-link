@@ -1,8 +1,14 @@
-//! Holds a registration or sign-in from the computer until the user has decided
-//! on it, part of [`KeyRelay`](crate::relay::KeyRelay). No I/O and no clock.
-//! Which requests ask is [`bridge_core::approval`]'s; payloads and sites are
-//! never logged. How each request ended is handed to the control loop for the
+//! Watches a registration or sign-in from the computer from the moment it is
+//! asked until the authenticator has answered it, part of
+//! [`KeyRelay`](crate::relay::KeyRelay). No I/O and no clock. Which requests ask
+//! is [`bridge_core::approval`]'s; payloads and sites are never logged. How each
+//! request ended is handed to the control loop for the
 //! [activity log](crate::activity).
+//!
+//! **Touching the authenticator is what allows a request.** The key unit only
+//! shows it, with a way to deny. Nothing of it reaches the authenticator until
+//! the control loop says that the screen shows it, so that the authenticator
+//! never asks for a touch that the screen does not explain.
 //!
 //! `CTAPHID_CBOR`, `CTAPHID_MSG` and `CTAPHID_PING` messages are reassembled
 //! here first, so the authenticator sees nothing of one until all of it has been
@@ -14,14 +20,16 @@
 //! timeout nothing is asked for a moment, and what would ask is refused, so
 //! that the computer cannot keep a question on screen.
 //!
-//! - **CTAP2**: the request waits, with `UPNEEDED` keepalives to the computer.
-//!   Deny answers `OPERATION_DENIED`, silence `USER_ACTION_TIMEOUT`, and
-//!   `CTAPHID_CANCEL` `KEEPALIVE_CANCEL`. Other requests meanwhile are answered
-//!   `CHANNEL_BUSY`.
-//! - **U2F**: nothing can wait; the computer asks again and again. It is told
-//!   "conditions not satisfied" (user presence needed) until the user allows,
-//!   and then that very message, on its channel, passes one at a time until the
-//!   authenticator has answered it.
+//! - **CTAP2**: until it is on screen the request waits, with `UPNEEDED`
+//!   keepalives to the computer; then the authenticator has it and sends its
+//!   own. Deny answers `OPERATION_DENIED`, silence `USER_ACTION_TIMEOUT`, and
+//!   the relay sends `CTAPHID_CANCEL` to the authenticator and drops whatever
+//!   it says. Other requests meanwhile are answered `CHANNEL_BUSY`.
+//! - **U2F**: nothing can wait; the computer asks again and again. Until the
+//!   request is on screen it is told "conditions not satisfied" (user presence
+//!   needed) here; after that the same message, on its channel, passes one at a
+//!   time. A denied one is told "conditions not satisfied" here for as long as
+//!   it is repeated.
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -46,18 +54,21 @@ pub const MAX_REQUEST: usize = 4096;
 const FRAGMENT_TIMEOUT: Duration = Duration::from_millis(TRANSACTION_TIMEOUT_MS as u64);
 /// A U2F request not repeated for this long has been given up.
 const U2F_ABANDONED: Duration = Duration::from_secs(3);
-/// How long an allowed U2F request may take to be touched.
-const U2F_GRANT: Duration = Duration::from_secs(30);
 /// A denied U2F request does not ask again while it is repeated within this.
 const U2F_REFUSED: Duration = Duration::from_secs(5);
 /// Nothing is asked for this long after a denial or a timeout.
 pub const DENIAL_PAUSE: Duration = Duration::from_secs(3);
 /// U2F status words.
 const PRESENCE_NEEDED: [u8; 2] = [0x69, 0x85];
+const U2F_OK: [u8; 2] = [0x90, 0x00];
 const WRONG_LENGTH: [u8; 2] = [0x67, 0x00];
 const UNSUPPORTED: [u8; 2] = [0x6d, 0x00];
+/// Denied U2F messages remembered.
+const REFUSALS: usize = 4;
 /// Ended requests held for the control loop, which takes them every pass.
 const ENDED: usize = 8;
+/// `CTAP2_ERR_ACTION_TIMEOUT`: the authenticator gave up waiting for a touch.
+const ACTION_TIMEOUT: u8 = 0x3a;
 
 /// What the user is asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,17 +105,40 @@ pub(crate) enum Gated {
     Pass,
     /// Nothing reaches the authenticator; send this to the computer, if any.
     Reply(Option<Report>),
-    /// As [`Reply`](Self::Reply), and the request that was waiting is over.
-    Answer(Option<Report>),
     /// A whole message for the authenticator.
     Release(Vec<Report>),
-    /// Now waiting for the user. The first report of the request.
+    /// Now waiting to be shown. The first report of the request.
     Hold(Report),
+    /// The computer cancels the request that is being asked about.
+    Cancel,
+    /// Relay it, and drop what is still queued for its channel: it ends the
+    /// request that was being asked about.
+    Resync,
+}
+
+/// A request that is over before the authenticator answered it, for the relay to
+/// take back.
+pub(crate) struct Stop {
+    pub(crate) cid: u32,
+    /// `CBOR`, which `CTAPHID_CANCEL` stops; or else U2F.
+    pub(crate) cbor: bool,
+    /// The computer's answer, if it waits for one.
+    pub(crate) reply: Option<Report>,
+    pub(crate) event: Event,
+}
+
+/// What [`Gate::poll`] finds due.
+pub(crate) enum Due {
+    /// For the computer.
+    Report(Report),
+    /// The user had long enough.
+    Stop(Stop),
 }
 
 enum Waiting {
     Ctap2 {
         cid: u32,
+        /// Until it is on screen; empty once passed on.
         reports: Vec<Report>,
         deadline: Duration,
         keepalive: Duration,
@@ -114,33 +148,23 @@ enum Waiting {
         deadline: Duration,
         /// When the computer last asked.
         asked: Duration,
+        /// On screen: the message may pass.
+        shown: bool,
+        /// Passed on and not yet answered.
+        in_flight: bool,
     },
 }
 
-/// One U2F message on one channel: what a permission is for.
-#[derive(Clone, PartialEq, Eq)]
+/// One U2F message on one channel.
 struct U2fRequest {
     cid: u32,
     message: Vec<u8>,
 }
 
-struct U2fDecision {
-    request: U2fRequest,
-    allowed: bool,
+/// A denied U2F message, on any channel.
+struct Refusal {
+    message: Vec<u8>,
     until: Duration,
-    /// Passed on and not yet answered.
-    in_flight: bool,
-}
-
-impl U2fDecision {
-    fn refused(request: U2fRequest, now: Duration) -> Self {
-        Self {
-            request,
-            allowed: false,
-            until: now + U2F_REFUSED,
-            in_flight: false,
-        }
-    }
 }
 
 /// Puts a new question, with its own `id`.
@@ -169,7 +193,10 @@ pub(crate) struct Gate {
     /// When the last packet of the partial message came.
     last_packet: Duration,
     waiting: Option<(Ask, Waiting)>,
-    u2f: Option<U2fDecision>,
+    refused: VecDeque<Refusal>,
+    /// Requests taken back from the authenticator that it has not answered yet:
+    /// what it says decides how they are noted.
+    stopping: VecDeque<(u32, Event)>,
     ids: u32,
     /// Nothing is asked before this.
     quiet_until: Duration,
@@ -178,11 +205,11 @@ pub(crate) struct Gate {
 }
 
 /// Notes how a request ended, pushing out the oldest note if nobody took it.
-fn note(ended: &mut VecDeque<Event>, operation: Operation, site: Name, outcome: Outcome) {
+fn note(ended: &mut VecDeque<Event>, event: Event) {
     if ended.len() >= ENDED {
         ended.pop_front();
     }
-    ended.push_back(Event::new(operation, site, outcome));
+    ended.push_back(event);
 }
 
 /// A message of one report.
@@ -194,47 +221,139 @@ fn status(cid: u32, status: Status) -> Option<Report> {
     single(cid, Command::CBOR, &[status.0])
 }
 
+/// Whether a reply's first packet says that the authenticator did it: signed,
+/// registered or reset.
+fn succeeded(command: Command, len: u16, data: &[u8]) -> bool {
+    if command == Command::CBOR {
+        data.first() == Some(&0)
+    } else {
+        // A U2F error is a bare status word, so anything longer is a reply.
+        command == Command::MSG && (len > 2 || data.starts_with(&U2F_OK))
+    }
+}
+
 impl Gate {
     pub(crate) const fn new() -> Self {
         Self {
             partial: Reassembler::new(),
             last_packet: Duration::ZERO,
             waiting: None,
-            u2f: None,
+            refused: VecDeque::new(),
+            stopping: VecDeque::new(),
             ids: 0,
             quiet_until: Duration::ZERO,
             ended: VecDeque::new(),
         }
     }
 
-    /// As [`refuse_all`](Self::refuse_all), with nobody left to tell.
-    pub(crate) fn clear(&mut self) {
-        self.partial.reset();
-        self.end(Outcome::Cancelled);
-        self.u2f = None;
-    }
-
-    /// Gives up everything that has not been passed on, noting `outcome` for a
-    /// question that goes. Returns the error for a partly read request, and the
-    /// answer to a waiting CTAP2 one.
-    pub(crate) fn refuse_all(&mut self, outcome: Outcome) -> (Option<Report>, Option<Report>) {
+    /// Forgets a partly read request, returning the error for it.
+    pub(crate) fn drop_partial(&mut self) -> Option<Report> {
         let partial = self
             .partial
             .pending_cid()
             .map(|cid| error_packet(cid, ErrorCode::OTHER));
         self.partial.reset();
-        let held = self
-            .held_channel()
-            .and_then(|cid| status(cid, Status::OPERATION_DENIED));
-        self.end(outcome);
-        self.u2f = None;
-        (partial, held)
+        partial
     }
 
-    /// Drops the question, if there is one, noting how it ended.
-    fn end(&mut self, outcome: Outcome) {
-        if let Some((ask, _)) = self.waiting.take() {
-            note(&mut self.ended, ask.operation, ask.site, outcome);
+    /// Takes the question back, if there is one, to be noted as `outcome`.
+    pub(crate) fn stop(&mut self, outcome: Outcome) -> Option<Stop> {
+        let (ask, waiting) = self.waiting.take()?;
+        let (cid, cbor, reply) = match waiting {
+            Waiting::Ctap2 { cid, .. } => {
+                let answer = match outcome {
+                    Outcome::TimedOut => Status::USER_ACTION_TIMEOUT,
+                    Outcome::Cancelled => Status::KEEPALIVE_CANCEL,
+                    _ => Status::OPERATION_DENIED,
+                };
+                (cid, true, status(cid, answer))
+            }
+            Waiting::U2f {
+                request, in_flight, ..
+            } => {
+                let cid = request.cid;
+                // Only a message that was passed on is still unanswered.
+                let reply = in_flight
+                    .then(|| single(cid, Command::MSG, &PRESENCE_NEEDED))
+                    .flatten();
+                (cid, false, reply)
+            }
+        };
+        Some(Stop {
+            cid,
+            cbor,
+            reply,
+            event: Event::new(ask.operation, ask.site, outcome),
+        })
+    }
+
+    /// Takes the question back for a denial or a timeout, after which nothing is
+    /// asked for a moment and a U2F message stays refused.
+    fn refuse(&mut self, outcome: Outcome, now: Duration) -> Option<Stop> {
+        self.quiet_until = now + DENIAL_PAUSE;
+        if let Some((_, Waiting::U2f { request, .. })) = &self.waiting {
+            if self.refused.len() >= REFUSALS {
+                self.refused.pop_front();
+            }
+            self.refused.push_back(Refusal {
+                message: request.message.clone(),
+                until: now + U2F_REFUSED,
+            });
+        }
+        self.stop(outcome)
+    }
+
+    /// Notes how a request ended.
+    pub(crate) fn note(&mut self, event: Event) {
+        note(&mut self.ended, event);
+    }
+
+    /// The request on `cid` was taken back from the authenticator: note it once
+    /// that has said what it did.
+    pub(crate) fn abandoned(&mut self, cid: u32, event: Event) {
+        if self.stopping.len() >= ENDED {
+            if let Some((_, oldest)) = self.stopping.pop_front() {
+                self.note(oldest);
+            }
+        }
+        self.stopping.push_back((cid, event));
+    }
+
+    /// A report for a request that was taken back. A success means the user was
+    /// too late to stop the authenticator, though the computer gets nothing.
+    pub(crate) fn answered_late(&mut self, report: &Report) {
+        let Packet::Init {
+            cid,
+            command,
+            len,
+            data,
+        } = Packet::parse(report)
+        else {
+            return;
+        };
+        if command == Command::KEEPALIVE {
+            return;
+        }
+        let Some(at) = self.stopping.iter().position(|(c, _)| *c == cid) else {
+            return;
+        };
+        if let Some((_, mut event)) = self.stopping.remove(at) {
+            if succeeded(command, len, data) {
+                event.outcome = Outcome::Withheld;
+            }
+            self.note(event);
+        }
+    }
+
+    /// Notes the requests taken back that are no longer waited for.
+    pub(crate) fn give_up(&mut self, waited_for: impl Fn(u32) -> bool) {
+        let mut at = 0;
+        while let Some(&(cid, _)) = self.stopping.get(at) {
+            if waited_for(cid) {
+                at += 1;
+            } else if let Some((_, event)) = self.stopping.remove(at) {
+                self.note(event);
+            }
         }
     }
 
@@ -252,7 +371,12 @@ impl Gate {
         self.waiting.as_ref().map(|(ask, _)| ask.clone())
     }
 
-    /// The channel of the CTAP2 request that waits.
+    /// Whether a CTAP2 request is still waiting to be shown.
+    pub(crate) fn unsent(&self) -> bool {
+        matches!(&self.waiting, Some((_, Waiting::Ctap2 { reports, .. })) if !reports.is_empty())
+    }
+
+    /// The channel of the CTAP2 request that is being asked about.
     fn held_channel(&self) -> Option<u32> {
         match self.waiting {
             Some((_, Waiting::Ctap2 { cid, .. })) => Some(cid),
@@ -278,14 +402,16 @@ impl Gate {
                 self.partial.reset();
             }
             if self.held_channel() == Some(cid) {
-                self.end(Outcome::Cancelled);
+                if let Some(stop) = self.stop(Outcome::Cancelled) {
+                    self.note(stop.event);
+                }
+                return Gated::Resync;
             }
             return Gated::Pass;
         }
         if command == Command::CANCEL {
             if self.held_channel() == Some(cid) {
-                self.end(Outcome::Cancelled);
-                return Gated::Answer(status(cid, Status::KEEPALIVE_CANCEL));
+                return Gated::Cancel;
             }
             // A partial request is not being processed: nothing to cancel.
             return Gated::Pass;
@@ -349,46 +475,71 @@ impl Gate {
             }
             Class::Unsupported => Gated::Reply(status(cid, Status::INVALID_COMMAND)),
             Class::Ask(operation, site) if command == Command::MSG => {
-                if let Some(decision) = self
-                    .u2f
-                    .as_mut()
-                    .filter(|d| d.request.cid == cid && d.request.message == message.data)
-                    .filter(|d| now < d.until)
+                let presence = || Gated::Reply(single(cid, command, &PRESENCE_NEEDED));
+                if let Some(refusal) = self
+                    .refused
+                    .iter_mut()
+                    .find(|r| r.message == message.data && now < r.until)
                 {
-                    if !decision.allowed {
-                        decision.until = now + U2F_REFUSED;
-                    } else if !decision.in_flight {
-                        decision.in_flight = true;
-                        return Gated::Release(reports());
+                    refusal.until = now + U2F_REFUSED;
+                    return presence();
+                }
+                match &mut self.waiting {
+                    Some((
+                        _,
+                        Waiting::U2f {
+                            request,
+                            asked,
+                            shown,
+                            in_flight,
+                            ..
+                        },
+                    )) if request.cid == cid && request.message == message.data => {
+                        *asked = now;
+                        if *shown && !*in_flight {
+                            *in_flight = true;
+                            return Gated::Release(reports());
+                        }
                     }
-                } else {
-                    match &mut self.waiting {
-                        Some((_, Waiting::U2f { request, asked, .. }))
-                            if request.cid == cid && request.message == message.data =>
-                        {
-                            *asked = now;
-                        }
-                        Some(_) => {}
-                        None if now < self.quiet_until => {}
-                        None => {
-                            let waiting = Waiting::U2f {
-                                request: U2fRequest {
-                                    cid,
-                                    message: message.data.into(),
-                                },
-                                deadline: now + APPROVAL_TIMEOUT,
-                                asked: now,
-                            };
-                            let site = site.into();
-                            ask(&mut self.ids, &mut self.waiting, operation, site, waiting);
-                        }
+                    Some(_) => {}
+                    None if now < self.quiet_until => {}
+                    None => {
+                        let waiting = Waiting::U2f {
+                            request: U2fRequest {
+                                cid,
+                                message: message.data.into(),
+                            },
+                            deadline: now + APPROVAL_TIMEOUT,
+                            asked: now,
+                            shown: false,
+                            in_flight: false,
+                        };
+                        let site = site.into();
+                        ask(&mut self.ids, &mut self.waiting, operation, site, waiting);
                     }
                 }
-                Gated::Reply(single(cid, command, &PRESENCE_NEEDED))
+                presence()
             }
             Class::Ask(operation, site) if now < self.quiet_until => {
-                note(&mut self.ended, operation, site.into(), Outcome::Refused);
+                let event = Event::new(operation, site.into(), Outcome::Refused);
+                note(&mut self.ended, event);
                 Gated::Reply(status(cid, Status::OPERATION_DENIED))
+            }
+            // The authenticator has a U2F message and may yet sign it: that
+            // question stays until it has answered.
+            Class::Ask(..)
+                if matches!(
+                    self.waiting,
+                    Some((
+                        _,
+                        Waiting::U2f {
+                            in_flight: true,
+                            ..
+                        }
+                    ))
+                ) =>
+            {
+                Gated::Reply(Some(error_packet(cid, ErrorCode::CHANNEL_BUSY)))
             }
             Class::Ask(operation, site) => {
                 let reports = reports();
@@ -403,64 +554,52 @@ impl Gate {
                     keepalive: now,
                 };
                 // Takes the place of a U2F question.
-                self.end(Outcome::Cancelled);
+                if let Some(stop) = self.stop(Outcome::Cancelled) {
+                    self.note(stop.event);
+                }
                 ask(&mut self.ids, &mut self.waiting, operation, site, waiting);
                 Gated::Hold(first)
             }
         }
     }
 
-    pub(crate) fn decide(&mut self, id: u32, allow: bool, now: Duration) -> Gated {
-        let Some((ask, waiting)) = self.waiting.take_if(|(ask, _)| ask.id == id) else {
-            return Gated::Reply(None);
-        };
-        let (gated, outcome) = match waiting {
-            // Too late, whatever the screen still showed.
-            Waiting::Ctap2 { cid, deadline, .. } if now >= deadline => {
-                self.quiet_until = now + DENIAL_PAUSE;
-                let reply = status(cid, Status::USER_ACTION_TIMEOUT);
-                (Gated::Answer(reply), Outcome::TimedOut)
+    /// The screen shows question `id`. Returns the request to pass on, if it
+    /// was waiting for that.
+    pub(crate) fn shown(&mut self, id: u32, now: Duration) -> Option<Vec<Report>> {
+        match self.waiting.as_mut().filter(|(ask, _)| ask.id == id) {
+            Some((
+                _,
+                Waiting::Ctap2 {
+                    reports, deadline, ..
+                },
+            )) if now < *deadline && !reports.is_empty() => Some(core::mem::take(reports)),
+            Some((_, Waiting::U2f { shown, .. })) => {
+                *shown = true;
+                None
             }
-            Waiting::Ctap2 { reports, .. } if allow => (Gated::Release(reports), Outcome::Allowed),
-            Waiting::Ctap2 { cid, .. } => {
-                self.quiet_until = now + DENIAL_PAUSE;
-                let reply = status(cid, Status::OPERATION_DENIED);
-                (Gated::Answer(reply), Outcome::Denied)
-            }
-            Waiting::U2f {
-                request, deadline, ..
-            } => {
-                let outcome = if !allow {
-                    Outcome::Denied
-                } else if now < deadline {
-                    Outcome::Allowed
-                } else {
-                    Outcome::TimedOut
-                };
-                self.u2f = Some(if outcome == Outcome::Allowed {
-                    U2fDecision {
-                        request,
-                        allowed: true,
-                        until: now + U2F_GRANT,
-                        in_flight: false,
-                    }
-                } else {
-                    self.quiet_until = now + DENIAL_PAUSE;
-                    U2fDecision::refused(request, now)
-                });
-                (Gated::Reply(None), outcome)
-            }
-        };
-        note(&mut self.ended, ask.operation, ask.site, outcome);
-        gated
+            _ => None,
+        }
     }
 
-    /// The report that is due to the computer, if any.
-    pub(crate) fn poll(&mut self, now: Duration) -> Option<Report> {
+    /// The user denies question `id`. Nothing for one that has gone.
+    pub(crate) fn deny(&mut self, id: u32, now: Duration) -> Option<Stop> {
+        let (_, waiting) = self.waiting.as_ref().filter(|(ask, _)| ask.id == id)?;
+        let (Waiting::Ctap2 { deadline, .. } | Waiting::U2f { deadline, .. }) = waiting;
+        // Too late, whatever the screen still showed.
+        let outcome = if now < *deadline {
+            Outcome::Denied
+        } else {
+            Outcome::TimedOut
+        };
+        self.refuse(outcome, now)
+    }
+
+    /// What is due: to the computer, or a question whose time is up.
+    pub(crate) fn poll(&mut self, now: Duration) -> Option<Due> {
         if let Some(cid) = self.partial.pending_cid() {
             if now.saturating_sub(self.last_packet) >= FRAGMENT_TIMEOUT {
                 self.partial.reset();
-                return Some(error_packet(cid, ErrorCode::MSG_TIMEOUT));
+                return Some(Due::Report(error_packet(cid, ErrorCode::MSG_TIMEOUT)));
             }
         }
         match &mut self.waiting {
@@ -468,19 +607,18 @@ impl Gate {
                 _,
                 Waiting::Ctap2 {
                     cid,
+                    reports,
                     deadline,
                     keepalive,
-                    ..
                 },
             )) => {
                 if now >= *deadline {
-                    let cid = *cid;
-                    self.end(Outcome::TimedOut);
-                    self.quiet_until = now + DENIAL_PAUSE;
-                    status(cid, Status::USER_ACTION_TIMEOUT)
-                } else if now >= *keepalive {
+                    self.refuse(Outcome::TimedOut, now).map(Due::Stop)
+                } else if !reports.is_empty() && now >= *keepalive {
+                    // Once passed on, the authenticator sends its own.
                     *keepalive = now + KEEPALIVE_PERIOD;
-                    Some(keepalive_packet(*cid, KeepaliveStatus::UP_NEEDED))
+                    let status = KeepaliveStatus::UP_NEEDED;
+                    Some(Due::Report(keepalive_packet(*cid, status)))
                 } else {
                     None
                 }
@@ -488,46 +626,80 @@ impl Gate {
             Some((
                 _,
                 Waiting::U2f {
-                    request,
                     deadline,
                     asked,
+                    in_flight,
+                    ..
                 },
             )) => {
                 if now >= *deadline {
-                    // As a denial: the computer goes on asking.
-                    self.u2f = Some(U2fDecision::refused(request.clone(), now));
-                    self.quiet_until = now + DENIAL_PAUSE;
-                    self.end(Outcome::TimedOut);
-                } else if now.saturating_sub(*asked) >= U2F_ABANDONED {
-                    self.end(Outcome::Cancelled);
+                    self.refuse(Outcome::TimedOut, now).map(Due::Stop)
+                } else if !*in_flight && now.saturating_sub(*asked) >= U2F_ABANDONED {
+                    self.stop(Outcome::Cancelled).map(Due::Stop)
+                } else {
+                    None
                 }
-                None
             }
             None => None,
         }
     }
 
-    /// A report from the authenticator: an answer to an allowed U2F request,
-    /// other than "touch me", uses the permission up.
+    /// A report from the authenticator on its way to the computer: its answer
+    /// ends the question.
     pub(crate) fn answered(&mut self, report: &Report) {
-        let Some(decision) = self.u2f.as_mut().filter(|d| d.allowed) else {
-            return;
-        };
-        if let Packet::Init {
+        let Packet::Init {
             cid,
             command,
             len,
             data,
         } = Packet::parse(report)
-        {
-            if cid != decision.request.cid {
-                return;
+        else {
+            return;
+        };
+        if command == Command::KEEPALIVE {
+            return;
+        }
+        let done = succeeded(command, len, data);
+        let outcome = match self.waiting.as_mut() {
+            Some((
+                _,
+                Waiting::Ctap2 {
+                    cid: asked,
+                    reports,
+                    ..
+                },
+            )) if *asked == cid && reports.is_empty() => {
+                let code = data.first().copied().filter(|_| command == Command::CBOR);
+                match code {
+                    _ if done => Outcome::Succeeded,
+                    Some(ACTION_TIMEOUT) => Outcome::TimedOut,
+                    Some(c) if c == Status::USER_ACTION_TIMEOUT.0 => Outcome::TimedOut,
+                    Some(c) if c == Status::KEEPALIVE_CANCEL.0 => Outcome::Cancelled,
+                    _ => Outcome::Failed,
+                }
             }
-            if command == Command::MSG && !(len == 2 && data.starts_with(&PRESENCE_NEEDED)) {
-                self.u2f = None;
-            } else if command == Command::MSG || command == Command::ERROR {
-                decision.in_flight = false;
+            Some((
+                _,
+                Waiting::U2f {
+                    request, in_flight, ..
+                },
+            )) if request.cid == cid && *in_flight => {
+                let waits =
+                    command == Command::MSG && len == 2 && data.starts_with(&PRESENCE_NEEDED);
+                if waits || command == Command::ERROR {
+                    *in_flight = false;
+                    return;
+                }
+                if done {
+                    Outcome::Succeeded
+                } else {
+                    Outcome::Failed
+                }
             }
+            _ => return,
+        };
+        if let Some(stop) = self.stop(outcome) {
+            self.note(stop.event);
         }
     }
 }
@@ -600,13 +772,155 @@ mod tests {
     }
 
     #[test]
-    fn nothing_reaches_the_key_until_it_is_allowed() {
+    fn nothing_reaches_the_key_until_it_is_on_screen() {
         let (mut relay, request, id) = asking();
         assert!(to_key(&mut relay).is_empty());
-        assert_eq!(relay.decide(id, true, after(1000)), None);
+        // Another question's being shown does not count.
+        assert_eq!(relay.shown(id + 1, T0), None);
+        assert!(to_key(&mut relay).is_empty());
+        assert_eq!(relay.shown(id, after(10)), None);
         assert_eq!(to_key(&mut relay), request);
+        // Said again on every pass, and passed on once.
+        assert_eq!(relay.shown(id, after(20)), None);
+        assert!(to_key(&mut relay).is_empty());
+        // Asked about until the key answers; its keepalives are its own.
+        assert_eq!(relay.poll(after(1000)), None);
+        assert!(relay.from_usb(&up_needed(), after(1000)));
+        assert!(relay.usage().busy);
+        assert!(relay.asking().is_some());
+        assert!(relay.from_usb(&answer(CID, Status(0)), T0));
         assert_eq!(relay.asking(), None);
-        assert!(relay.from_usb(&answer(CID, Status(1)), T0));
+        assert_eq!(outcomes(&mut relay), [Outcome::Succeeded]);
+    }
+
+    fn up_needed() -> Report {
+        keepalive_packet(CID, KeepaliveStatus::UP_NEEDED)
+    }
+
+    fn cancel_of(cid: u32) -> Report {
+        message(cid, Command::CANCEL, &[])[0]
+    }
+
+    /// Asking, with the request on screen and all of it at the key.
+    fn at_the_key() -> (KeyRelay, Vec<Report>, u32) {
+        let (mut relay, request, id) = asking();
+        relay.shown(id, T0);
+        assert_eq!(to_key(&mut relay), request);
+        (relay, request, id)
+    }
+
+    #[test]
+    fn what_the_key_says_ends_the_question() {
+        for (status, outcome) in [
+            (Status(0), Outcome::Succeeded),
+            (Status::OPERATION_DENIED, Outcome::Failed),
+            (Status::USER_ACTION_TIMEOUT, Outcome::TimedOut),
+            (Status(ACTION_TIMEOUT), Outcome::TimedOut),
+            (Status::KEEPALIVE_CANCEL, Outcome::Cancelled),
+        ] {
+            let (mut relay, ..) = at_the_key();
+            assert!(relay.from_usb(&answer(CID, status), T0));
+            assert_eq!(relay.asking(), None);
+            assert_eq!(outcomes(&mut relay), [outcome], "{status:?}");
+        }
+        let (mut relay, ..) = at_the_key();
+        assert!(relay.from_usb(&error_packet(CID, ErrorCode::CHANNEL_BUSY), T0));
+        assert_eq!(outcomes(&mut relay), [Outcome::Failed]);
+    }
+
+    #[test]
+    fn deny_stops_the_key_and_drops_what_it_says() {
+        let (mut relay, _, id) = at_the_key();
+        assert_eq!(
+            relay.deny(id, after(1000)),
+            Some(answer(CID, Status::OPERATION_DENIED))
+        );
+        assert_eq!(relay.asking(), None);
+        assert_eq!(to_key(&mut relay), [cancel_of(CID)]);
+        // Noted once the key has said what it did.
+        assert_eq!(relay.take_event(), None);
+        assert!(!relay.from_usb(&up_needed(), T0));
+        assert_eq!(relay.take_event(), None);
+        assert!(!relay.from_usb(&answer(CID, Status::KEEPALIVE_CANCEL), T0));
+        assert_eq!(outcomes(&mut relay), [Outcome::Denied]);
+        // Twice is nothing.
+        assert_eq!(relay.deny(id, after(1100)), None);
+        assert!(relay.close().is_empty());
+    }
+
+    /// The touch beat the `CANCEL`: the reply is still not passed on, and the
+    /// log does not call it denied.
+    #[test]
+    fn a_touch_that_beats_deny_is_not_passed_on_and_not_called_denied() {
+        let (mut relay, _, id) = at_the_key();
+        relay.deny(id, T0);
+        let signature = message(CID, Command::CBOR, &[0; 100]);
+        for report in &signature {
+            assert!(!relay.from_usb(report, T0));
+        }
+        assert_eq!(outcomes(&mut relay), [Outcome::Withheld]);
+    }
+
+    /// The reply is here before the tap: it goes on, and the tap does nothing.
+    #[test]
+    fn deny_after_the_reply_does_nothing() {
+        let (mut relay, _, id) = at_the_key();
+        let signature = message(CID, Command::CBOR, &[0; 100]);
+        assert!(relay.from_usb(&signature[0], T0));
+        assert_eq!(relay.deny(id, T0), None);
+        assert!(relay.from_usb(&signature[1], T0));
+        assert!(to_key(&mut relay).is_empty());
+        assert_eq!(outcomes(&mut relay), [Outcome::Succeeded]);
+    }
+
+    #[test]
+    fn a_key_that_never_answers_the_cancel_is_noted_in_the_end() {
+        let (mut relay, _, id) = at_the_key();
+        relay.deny(id, T0);
+        assert_eq!(to_key(&mut relay), [cancel_of(CID)]);
+        assert_eq!(relay.poll(after(2999)), None);
+        assert_eq!(relay.take_event(), None);
+        assert_eq!(relay.poll(after(3000)), None);
+        assert_eq!(outcomes(&mut relay), [Outcome::Denied]);
+        // So is one that leaves, or that a menu job takes.
+        let ends: [fn(&mut KeyRelay); 2] = [|r| drop(r.close()), |r| drop(r.hold())];
+        for end in ends {
+            let (mut relay, _, id) = at_the_key();
+            relay.deny(id, T0);
+            end(&mut relay);
+            assert_eq!(outcomes(&mut relay), [Outcome::Denied]);
+        }
+    }
+
+    /// Deny while the request is still on its way out of the OUT endpoint.
+    #[test]
+    fn deny_part_way_to_the_key_stops_the_rest_and_cancels() {
+        let (mut relay, request, id) = asking();
+        relay.shown(id, T0);
+        assert_eq!(relay.next_to_usb(T0), Some(request[0]));
+        relay.deny(id, T0);
+        assert_eq!(to_key(&mut relay), [cancel_of(CID)]);
+        // Before any of it was handed over, there is nothing to cancel.
+        let (mut relay, _, id) = asking();
+        relay.shown(id, T0);
+        assert_eq!(
+            relay.deny(id, T0),
+            Some(answer(CID, Status::OPERATION_DENIED))
+        );
+        assert!(to_key(&mut relay).is_empty());
+        assert_eq!(outcomes(&mut relay), [Outcome::Denied]);
+    }
+
+    #[test]
+    fn the_next_request_on_the_channel_waits_for_the_stopped_one() {
+        let (mut relay, _, id) = at_the_key();
+        relay.deny(id, T0);
+        let info = message(CID, Command::CBOR, &[4]);
+        assert!(send(&mut relay, &info, T0).is_empty());
+        assert_eq!(to_key(&mut relay), [cancel_of(CID)]);
+        assert!(!relay.from_usb(&answer(CID, Status::KEEPALIVE_CANCEL), T0));
+        assert_eq!(to_key(&mut relay), info);
+        assert!(relay.from_usb(&answer(CID, Status(0)), T0));
     }
 
     #[test]
@@ -647,7 +961,7 @@ mod tests {
     fn denial_and_silence_answer_and_reach_nothing() {
         let (mut relay, _, id) = asking();
         assert_eq!(
-            relay.decide(id, false, T0),
+            relay.deny(id, T0),
             Some(answer(CID, Status::OPERATION_DENIED))
         );
         assert!(to_key(&mut relay).is_empty());
@@ -659,17 +973,90 @@ mod tests {
             Some(answer(CID, Status::USER_ACTION_TIMEOUT))
         );
         assert_eq!(relay.asking(), None);
-        assert_eq!(relay.decide(id, true, T0 + APPROVAL_TIMEOUT), None);
+        assert_eq!(relay.shown(id, T0 + APPROVAL_TIMEOUT), None);
         assert!(to_key(&mut relay).is_empty());
         assert!(relay.close().is_empty());
 
-        // Allowed too late, before the timeout was noticed.
+        // On screen too late, before the timeout was noticed.
         let (mut relay, _, id) = asking();
+        assert_eq!(relay.shown(id, T0 + APPROVAL_TIMEOUT), None);
+        assert!(to_key(&mut relay).is_empty());
+
+        // A key that is never touched: it is stopped, and a touch that still
+        // gets there is not passed on.
+        let (mut relay, ..) = at_the_key();
         assert_eq!(
-            relay.decide(id, true, T0 + APPROVAL_TIMEOUT),
+            relay.poll(T0 + APPROVAL_TIMEOUT),
             Some(answer(CID, Status::USER_ACTION_TIMEOUT))
         );
-        assert!(to_key(&mut relay).is_empty());
+        assert_eq!(to_key(&mut relay), [cancel_of(CID)]);
+        assert!(!relay.from_usb(&answer(CID, Status(0)), T0));
+        assert_eq!(outcomes(&mut relay), [Outcome::Withheld]);
+    }
+
+    #[test]
+    fn the_computer_can_cancel_what_the_key_has() {
+        let (mut relay, ..) = at_the_key();
+        let cancel = cancel_of(CID);
+        assert_eq!(relay.from_link(cancel, T0), None);
+        assert_eq!(to_key(&mut relay), [cancel]);
+        // The key has the last word, also if it was touched first.
+        assert!(relay.asking().is_some());
+        assert!(relay.from_usb(&answer(CID, Status::KEEPALIVE_CANCEL), T0));
+        assert_eq!(outcomes(&mut relay), [Outcome::Cancelled]);
+
+        let (mut relay, ..) = at_the_key();
+        relay.from_link(cancel, T0);
+        assert!(relay.from_usb(&answer(CID, Status(0)), T0));
+        assert_eq!(outcomes(&mut relay), [Outcome::Succeeded]);
+
+        // Only part of it got there: answered here, and stopped.
+        let (mut relay, request, id) = asking();
+        relay.shown(id, T0);
+        assert_eq!(relay.next_to_usb(T0), Some(request[0]));
+        assert_eq!(
+            relay.from_link(cancel, T0),
+            Some(answer(CID, Status::KEEPALIVE_CANCEL))
+        );
+        assert_eq!(to_key(&mut relay), [cancel]);
+    }
+
+    #[test]
+    fn init_ends_a_question_and_keeps_the_rest_of_it_from_the_key() {
+        let (mut relay, request, id) = asking();
+        relay.shown(id, T0);
+        assert_eq!(relay.next_to_usb(T0), Some(request[0]));
+        let init = init_request(CID, &[1; 8]);
+        assert_eq!(relay.from_link(init, T0), None);
+        assert_eq!(to_key(&mut relay), [init]);
+        assert_eq!(relay.asking(), None);
+    }
+
+    #[test]
+    fn a_lost_link_cancels_and_still_notes_a_touch() {
+        let (mut relay, ..) = at_the_key();
+        relay.link_down(T0);
+        assert_eq!(relay.asking(), None);
+        assert_eq!(to_key(&mut relay), [cancel_of(CID)]);
+        assert!(!relay.from_usb(&answer(CID, Status(0)), T0));
+        assert_eq!(outcomes(&mut relay), [Outcome::Withheld]);
+    }
+
+    #[test]
+    fn going_out_of_range_or_a_menu_job_takes_the_question_from_the_key() {
+        let (mut relay, ..) = at_the_key();
+        assert_eq!(
+            relay.set_range(true, None, T0),
+            [answer(CID, Status::OPERATION_DENIED)]
+        );
+        assert_eq!(to_key(&mut relay), [cancel_of(CID)]);
+        assert!(!relay.from_usb(&answer(CID, Status(0)), T0));
+        assert_eq!(outcomes(&mut relay), [Outcome::Withheld]);
+
+        let (mut relay, ..) = at_the_key();
+        assert_eq!(relay.close(), [error_packet(CID, ErrorCode::OTHER)]);
+        assert!(!relay.from_usb(&answer(CID, Status(0)), T0));
+        assert_eq!(outcomes(&mut relay), [Outcome::Cancelled]);
     }
 
     #[test]
@@ -681,7 +1068,7 @@ mod tests {
             [answer(CID, Status::KEEPALIVE_CANCEL)]
         );
         assert_eq!(relay.asking(), None);
-        assert_eq!(relay.decide(id, true, T0), None);
+        assert_eq!(relay.shown(id, T0), None);
         assert!(to_key(&mut relay).is_empty());
         // Answered: nothing is owed any more.
         assert!(relay.close().is_empty());
@@ -704,7 +1091,7 @@ mod tests {
         let init = init_request(CID, &[1; 8]);
         assert_eq!(relay.from_link(init, T0), None);
         assert_eq!(relay.asking(), None);
-        assert_eq!(relay.decide(id, true, T0), None);
+        assert_eq!(relay.shown(id, T0), None);
         assert_eq!(to_key(&mut relay), [init]);
     }
 
@@ -713,7 +1100,7 @@ mod tests {
         let (mut relay, request, old) = asking();
         send(&mut relay, &message(CID, Command::CANCEL, &[]), T0);
         send(&mut relay, &request, T0);
-        assert_eq!(relay.decide(old, true, T0), None);
+        assert_eq!(relay.shown(old, T0), None);
         assert!(to_key(&mut relay).is_empty());
         assert!(relay.asking().is_some_and(|a| a.id != old));
     }
@@ -723,7 +1110,7 @@ mod tests {
         let (mut relay, _, id) = asking();
         assert_eq!(relay.close(), [error_packet(CID, ErrorCode::OTHER)]);
         assert_eq!(relay.asking(), None);
-        assert_eq!(relay.decide(id, true, T0), None);
+        assert_eq!(relay.shown(id, T0), None);
 
         let (mut relay, ..) = asking();
         relay.link_down(T0);
@@ -754,7 +1141,7 @@ mod tests {
     #[test]
     fn with_approval_off_everything_passes() {
         let mut relay = open();
-        relay.set_approval(false);
+        relay.set_approval(false, T0);
         let request = message(CID, Command::CBOR, &assertion(100, None));
         assert!(send(&mut relay, &request, T0).is_empty());
         assert_eq!(relay.asking(), None);
@@ -769,31 +1156,115 @@ mod tests {
         message(CID, Command::MSG, &apdu)
     }
 
+    fn presence() -> Report {
+        message(CID, Command::MSG, &PRESENCE_NEEDED)[0]
+    }
+
+    /// A relay with `u2f_sign` on screen.
+    fn u2f_shown() -> (KeyRelay, u32) {
+        let mut relay = open();
+        assert_eq!(send(&mut relay, &u2f_sign(), T0), [presence()]);
+        let id = relay.asking().unwrap().id;
+        relay.shown(id, T0);
+        (relay, id)
+    }
+
     #[test]
-    fn u2f_is_put_off_until_allowed_and_allowed_once() {
+    fn u2f_passes_once_on_screen_one_at_a_time_until_the_key_answers() {
         let mut relay = open();
         let request = u2f_sign();
-        let wait = message(CID, Command::MSG, &PRESENCE_NEEDED)[0];
-        assert_eq!(send(&mut relay, &request, T0), [wait]);
+        assert_eq!(send(&mut relay, &request, T0), [presence()]);
         let ask = relay.asking().unwrap();
         assert_eq!(ask.site, Name::Hash([0xab; 4]));
-        // Asking again is the same question.
-        assert_eq!(send(&mut relay, &request, after(500)), [wait]);
+        // Asking again is the same question, and waits for the screen.
+        assert_eq!(send(&mut relay, &request, after(500)), [presence()]);
         assert_eq!(relay.asking().map(|a| a.id), Some(ask.id));
         assert!(to_key(&mut relay).is_empty());
 
-        assert_eq!(relay.decide(ask.id, true, after(1000)), None);
-        assert!(send(&mut relay, &request, after(1100)).is_empty());
+        assert_eq!(relay.shown(ask.id, after(600)), None);
+        assert!(send(&mut relay, &request, after(700)).is_empty());
         assert_eq!(to_key(&mut relay), request);
-        // Not touched yet: still allowed.
-        assert!(relay.from_usb(&wait, T0));
-        assert!(send(&mut relay, &request, after(1200)).is_empty());
+        // Not touched yet.
+        assert!(relay.from_usb(&presence(), T0));
+        assert!(relay.asking().is_some());
+        assert!(send(&mut relay, &request, after(800)).is_empty());
         assert_eq!(to_key(&mut relay), request);
         let signature = message(CID, Command::MSG, &[1; 80]);
         assert!(relay.from_usb(&signature[0], T0));
+        assert_eq!(relay.asking(), None);
         assert!(relay.from_usb(&signature[1], T0));
-        assert_eq!(send(&mut relay, &request, after(1300)), [wait]);
+        assert_eq!(outcomes(&mut relay), [Outcome::Succeeded]);
+        assert_eq!(send(&mut relay, &request, after(900)), [presence()]);
+        assert!(relay.asking().is_some_and(|a| a.id != ask.id));
+    }
+
+    #[test]
+    fn a_u2f_denial_between_polls_reaches_nothing_and_holds() {
+        let (mut relay, id) = u2f_shown();
+        // Nothing of the computer's is waiting for an answer.
+        assert_eq!(relay.deny(id, after(100)), None);
+        assert_eq!(outcomes(&mut relay), [Outcome::Denied]);
+        // Polls well past the pause, and from another channel.
+        for ms in [200, 4_000, 8_000, 12_000, 16_000] {
+            assert_eq!(send(&mut relay, &u2f_sign(), after(ms)), [presence()]);
+            assert_eq!(relay.asking(), None);
+        }
+        let other = u2f_message(6, 1, 3);
+        assert_eq!(send(&mut relay, &other, after(16_100)).len(), 1);
+        assert_eq!(relay.asking(), None);
+        assert!(to_key(&mut relay).is_empty());
+        // Once the computer has stopped for a while, it is a new request.
+        send(&mut relay, &u2f_sign(), after(30_000));
         assert!(relay.asking().is_some());
+    }
+
+    #[test]
+    fn a_u2f_denial_while_the_key_has_the_poll_answers_it_and_drops_the_reply() {
+        for (reply, outcome) in [
+            (presence(), Outcome::Denied),
+            (message(CID, Command::MSG, &[1; 40])[0], Outcome::Withheld),
+        ] {
+            let (mut relay, id) = u2f_shown();
+            send(&mut relay, &u2f_sign(), T0);
+            assert_eq!(to_key(&mut relay), u2f_sign());
+            assert_eq!(relay.deny(id, T0), Some(presence()));
+            // U2F has no `CANCEL`.
+            assert!(to_key(&mut relay).is_empty());
+            assert!(!relay.from_usb(&reply, T0));
+            assert_eq!(outcomes(&mut relay), [outcome]);
+            assert_eq!(send(&mut relay, &u2f_sign(), after(100)), [presence()]);
+            assert!(to_key(&mut relay).is_empty());
+        }
+    }
+
+    #[test]
+    fn taking_back_a_u2f_question_between_polls_leaves_its_channel_alone() {
+        let ping = message(CID, Command::PING, &[1]);
+        let (mut relay, id) = u2f_shown();
+        assert!(send(&mut relay, &ping, T0).is_empty());
+        assert_eq!(relay.deny(id, T0), None);
+        assert_eq!(to_key(&mut relay), ping);
+        assert!(relay.from_usb(&ping[0], T0));
+
+        // Given up by the computer, with its next request not yet answered.
+        let (mut relay, _) = u2f_shown();
+        send(&mut relay, &ping, T0);
+        assert_eq!(to_key(&mut relay), ping);
+        assert_eq!(relay.poll(after(3000)), None);
+        assert_eq!(relay.asking(), None);
+        assert!(relay.from_usb(&ping[0], T0));
+    }
+
+    #[test]
+    fn a_ctap2_request_does_not_take_over_while_the_key_has_a_u2f_poll() {
+        let (mut relay, _) = u2f_shown();
+        send(&mut relay, &u2f_sign(), T0);
+        let other = message(6, Command::CBOR, &assertion(0, None));
+        assert_eq!(
+            send(&mut relay, &other, T0),
+            [error_packet(6, ErrorCode::CHANNEL_BUSY)]
+        );
+        assert_eq!(relay.asking().unwrap().site, Name::Hash([0xab; 4]));
     }
 
     fn u2f_message(cid: u32, challenge: u8, p1: u8) -> Vec<Report> {
@@ -804,26 +1275,18 @@ mod tests {
         message(cid, Command::MSG, &apdu)
     }
 
-    fn allowed_u2f() -> KeyRelay {
-        let mut relay = open();
-        send(&mut relay, &u2f_sign(), T0);
-        let id = relay.asking().unwrap().id;
-        relay.decide(id, true, T0);
-        relay
-    }
-
     #[test]
-    fn a_u2f_permission_is_for_that_message_on_that_channel_one_at_a_time() {
+    fn only_that_message_on_that_channel_passes() {
         for other in [
             u2f_message(CID, 2, 3),
             u2f_message(CID, 1, 8),
             u2f_message(6, 1, 3),
         ] {
-            let mut relay = allowed_u2f();
+            let (mut relay, _) = u2f_shown();
             send(&mut relay, &other, T0);
             assert!(to_key(&mut relay).is_empty());
         }
-        let mut relay = allowed_u2f();
+        let (mut relay, _) = u2f_shown();
         for _ in 0..4 {
             send(&mut relay, &u2f_sign(), T0);
         }
@@ -831,15 +1294,20 @@ mod tests {
     }
 
     #[test]
-    fn a_u2f_allow_after_the_deadline_is_a_denial() {
-        let mut relay = open();
-        send(&mut relay, &u2f_sign(), T0);
-        let id = relay.asking().unwrap().id;
-        let late = T0 + APPROVAL_TIMEOUT;
-        relay.decide(id, true, late);
-        send(&mut relay, &u2f_sign(), late);
-        assert!(to_key(&mut relay).is_empty());
+    fn a_u2f_question_that_is_not_touched_in_time_is_refused() {
+        let (mut relay, id) = u2f_shown();
+        for ms in (1000..30_000).step_by(1000) {
+            send(&mut relay, &u2f_sign(), after(ms));
+            to_key(&mut relay);
+            relay.from_usb(&presence(), T0);
+            assert_eq!(relay.poll(after(ms)), None);
+        }
+        assert_eq!(relay.poll(T0 + APPROVAL_TIMEOUT), None);
         assert_eq!(relay.asking(), None);
+        assert_eq!(relay.shown(id, T0 + APPROVAL_TIMEOUT), None);
+        send(&mut relay, &u2f_sign(), T0 + APPROVAL_TIMEOUT);
+        assert!(to_key(&mut relay).is_empty());
+        assert_eq!(outcomes(&mut relay), [Outcome::TimedOut]);
     }
 
     #[test]
@@ -853,7 +1321,7 @@ mod tests {
                 T0 + APPROVAL_TIMEOUT
             } else {
                 let id = relay.asking().unwrap().id;
-                relay.decide(id, false, T0);
+                relay.deny(id, T0);
                 T0
             };
             let soon = ended + DENIAL_PAUSE - Duration::from_millis(1);
@@ -883,7 +1351,7 @@ mod tests {
         let ask = relay.asking().unwrap();
         assert_eq!((ask.operation, ask.site), (Operation::Reset, Name::Key));
         assert!(to_key(&mut relay).is_empty());
-        relay.decide(ask.id, true, T0);
+        relay.shown(ask.id, T0);
         assert_eq!(to_key(&mut relay), reset);
     }
 
@@ -925,7 +1393,7 @@ mod tests {
         let request = u2f_sign();
         send(&mut relay, &request, T0);
         let id = relay.asking().unwrap().id;
-        relay.decide(id, false, T0);
+        relay.deny(id, T0);
         for ms in [1000, 5000, 9000] {
             assert_eq!(send(&mut relay, &request, after(ms)).len(), 1);
             assert_eq!(relay.asking(), None);
@@ -951,22 +1419,24 @@ mod tests {
 
     #[test]
     fn every_ended_question_is_noted_once() {
-        let (mut relay, _, id) = asking();
+        let (mut relay, _, id) = at_the_key();
         assert_eq!(relay.take_event(), None);
-        relay.decide(id, true, T0);
-        relay.decide(id, false, T0);
+        relay.from_usb(&answer(CID, Status(0)), T0);
+        relay.from_usb(&answer(CID, Status(0)), T0);
+        relay.deny(id, T0);
         assert_eq!(
             relay.take_event(),
             Some(Event::new(
                 Operation::SignIn,
                 Name::Domain("a.io".into()),
-                Outcome::Allowed
+                Outcome::Succeeded
             ))
         );
         assert_eq!(relay.take_event(), None);
 
         let (mut relay, _, id) = asking();
-        relay.decide(id, false, T0);
+        relay.deny(id, T0);
+        relay.deny(id, T0);
         assert_eq!(outcomes(&mut relay), [Outcome::Denied]);
 
         let (mut relay, ..) = asking();
@@ -974,13 +1444,13 @@ mod tests {
         assert_eq!(outcomes(&mut relay), [Outcome::TimedOut]);
 
         let (mut relay, _, id) = asking();
-        relay.decide(id, true, T0 + APPROVAL_TIMEOUT);
+        relay.deny(id, T0 + APPROVAL_TIMEOUT);
         assert_eq!(outcomes(&mut relay), [Outcome::TimedOut]);
     }
 
     #[test]
     fn a_question_that_goes_away_is_noted_as_cancelled() {
-        let cancels: [fn(&mut KeyRelay); 6] = [
+        let cancels: [fn(&mut KeyRelay); 5] = [
             |r| {
                 send(r, &message(CID, Command::CANCEL, &[]), T0);
             },
@@ -994,9 +1464,6 @@ mod tests {
                 r.hold();
             },
             |r| r.link_down(T0),
-            |r| {
-                r.set_approval(false);
-            },
         ];
         for cancel in cancels {
             let (mut relay, ..) = asking();
@@ -1006,9 +1473,19 @@ mod tests {
     }
 
     #[test]
+    fn switching_approval_refuses_what_is_asked() {
+        let (mut relay, ..) = asking();
+        assert_eq!(
+            relay.set_approval(false, T0),
+            [answer(CID, Status::OPERATION_DENIED)]
+        );
+        assert_eq!(outcomes(&mut relay), [Outcome::Refused]);
+    }
+
+    #[test]
     fn a_refusal_without_asking_is_noted_and_what_passes_is_not() {
         let (mut relay, request, id) = asking();
-        relay.decide(id, false, T0);
+        relay.deny(id, T0);
         send(&mut relay, &request, after(100));
         assert_eq!(outcomes(&mut relay), [Outcome::Denied, Outcome::Refused]);
         // Silent, unreadable and unknown requests name nothing to note.
@@ -1025,7 +1502,7 @@ mod tests {
         send(&mut relay, &request, T0);
         send(&mut relay, &request, after(500));
         let id = relay.asking().unwrap().id;
-        relay.decide(id, false, after(600));
+        relay.deny(id, after(600));
         send(&mut relay, &request, after(1000));
         assert_eq!(outcomes(&mut relay), [Outcome::Denied]);
 

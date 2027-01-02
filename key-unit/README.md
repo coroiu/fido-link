@@ -110,48 +110,72 @@ FEATURES=plaintext-link ./dev.sh build         # with WiFi developer mode
 
 On by default (menu, Device, `APPROVAL`). A registration, sign-in or reset from
 the computer (CTAP2 `makeCredential`, `getAssertion` and `reset`, U2F register
-and authenticate) does not reach the YubiKey until it is allowed: the screen
-shows which and the site, and `ALLOW` and `DENY`. **Only a tap allows.** The
-side button denies and switches 5V off. No answer in 30 s
-is a denial, and for 3 s after a denial nothing more is asked. A question that
-follows another arms `ALLOW` after 1 s. The YubiKey's own touch is still needed
-afterwards. U2F names no site, only its hash. A wrapped site name has `>` at the
-end of each line that goes on.
+and authenticate) goes to the YubiKey at once, and the screen shows which and
+the site, with `DENY`. **Touching the YubiKey allows**; there is no button on
+the key unit for that. Nothing reaches the YubiKey before the screen shows it,
+so it does not blink for a request that cannot be shown.
 
-Passed without asking: silent pre-flight requests, U2F version and check-only,
-`getInfo`, `clientPIN`, `getNextAssertion`, `selection` and the PIN-protected
-management commands. Refused: other CBOR commands, other U2F instructions
-(CTAP2 wrapped in an APDU included) and CTAPHID vendor commands, so vendor
-tools such as `ykman`'s FIDO-interface extras do not work through the bridge
-while approval is on.
+**Accepted tradeoff:** the YubiKey blinks without a tap on the key unit, so a
+touch meant for something else can approve a request you did not look at. The
+site on the screen is the check: read it before you touch.
+
+- `DENY` or the side button denies. The computer gets a denial
+  (`OPERATION_DENIED`; U2F has none and is told "touch me" until it gives up),
+  the YubiKey is sent `CTAPHID_CANCEL`, and whatever it says afterwards is
+  dropped. The side button also switches 5V off, which stops the YubiKey
+  whether or not the `CANCEL` got there.
+- A touch that beats `DENY` cannot be undone. If the YubiKey's reply had already
+  arrived, the question is gone and it was passed on. If it arrives after the
+  tap, it is not passed on, and `ACTIVITY` says `DONE: UNSENT`: the YubiKey did
+  it (a passkey made by a registration, or a reset, is there) but the computer
+  did not hear of it.
+- No touch in 30 s is a denial. For 3 s after a denial nothing more is asked. A
+  denied U2F request stays denied while the computer repeats it.
+- One question at a time: other requests are told the YubiKey is busy.
+- With 5V on, the screen is never dark, and a question keeps 5V on.
+
+U2F names no site, only its hash. A wrapped site name has `>` at the end of each
+line that goes on.
+
+Not shown: silent pre-flight requests, U2F version and check-only, `getInfo`,
+`clientPIN`, `getNextAssertion`, `selection` and the PIN-protected management
+commands. Refused: other CBOR commands, other U2F instructions (CTAP2 wrapped in
+an APDU included) and CTAPHID vendor commands, so vendor tools such as `ykman`'s
+FIDO-interface extras do not work through the bridge while approval is on. With
+approval off there is no screen and no `DENY`.
 
 Requests only reach a powered YubiKey, so this changes nothing while 5V is off:
 the computer gets an error, and 5V is not switched on for it.
 
 The touch controller shares the PMU's I2C bus and is otherwise held in reset
 while 5V is on; while a question is up it runs, and it is put back in reset
-before 5V is switched off. **Unverified on hardware**, as is the touch driver
-itself: if touch does not work, nothing can be allowed until approval is off.
+before 5V is switched off. If touch does not work, the side button still denies.
 
 ## Activity log
 
 Menu, `ACTIVITY`: the last 16 registrations, sign-ins and resets, newest first,
-each with the site, how long ago and how it ended: `ALLOWED`, `DENIED`,
-`TIMED OUT`, `REFUSED` (turned down unasked just after a denial or timeout;
-repeats share one entry) or `CANCELLED` (the computer gave up, or the link or the
-YubiKey was lost, before an answer). A long site keeps its end. U2F shows the
-start of the site's hash.
+each with the site, how long ago and how it ended:
 
-`ALLOWED` only says that the request was let through to the YubiKey: **not**
-that it got there, that the YubiKey was touched or that the sign-in worked. For
-U2F it is the permission; the computer may never come back for it. A button
-that denies counts as `DENIED`.
+| Label | Meaning |
+|---|---|
+| `SUCCEEDED` | the YubiKey answered with success, so it was touched |
+| `FAILED` | the YubiKey answered with an error; whether it was touched is not known |
+| `DENIED` | denied on the key unit |
+| `TIMED OUT` | nobody touched or denied in time |
+| `REFUSED` | turned down unasked just after a denial or timeout (repeats share one entry), or out of range |
+| `CANCELLED` | the computer gave up, or the link or the YubiKey was lost, before an answer |
+| `DONE: UNSENT` | taken back here, but the YubiKey had already done it; the computer got no answer |
+
+`SUCCEEDED` does not say that the sign-in worked at the site. An entry for a
+denied request appears once the YubiKey has answered the `CANCEL`, or after 3 s.
+If 5V is switched off or the YubiKey removed before that, it says what the key
+unit did (`DENIED`), not what the YubiKey may have done. A long site keeps its
+end. U2F shows the start of the site's hash.
 
 Recorded only while approval is on. Silent pre-flights and requests turned away
 before they are read (no YubiKey or 5V off, a menu job, another question
 waiting, unreadable or unknown) are not listed. Kept in RAM only, never logged:
-a restart clears it, and so does `FORGET DONGLE`. **Built and run in the
-emulator only.**
+a restart clears it, and so does `FORGET DONGLE`.
 
 ## WiFi developer mode
 
@@ -220,8 +244,9 @@ refused while the dongle is out of range, judged from the signal of the link:
   gives no reading is treated as weak.
 - A new request gets `CTAPHID_ERROR` (`ERR_OTHER`). A question on screen goes
   away: a CTAP2 request is answered `OPERATION_DENIED` and `ACTIVITY` says
-  `REFUSED`; an allowed U2F request loses its permission.
-- What has already been passed to the YubiKey is not interrupted: its reply goes
+  `REFUSED`. That includes a request the YubiKey is waiting to be touched for:
+  it is sent `CTAPHID_CANCEL`.
+- Anything else already passed to the YubiKey is not interrupted: its reply goes
   to the computer, and the computer can still cancel it.
 - The YubiKey menu on the key unit is not affected.
 
@@ -248,7 +273,7 @@ board awake until 5V is switched on again or the board is reset.
 ## Behaviour
 
 - Hold BOOT (GPIO0) for 3 s: toggle developer mode.
-- While a registration or sign-in waits for approval, see Approval above.
+- While a registration or sign-in waits for a touch, see Approval above.
 - Pixel art shows what is going on, unless an approval, companion question,
   menu, pairing or the demo has the screen.
 - **Home screen**, at rest with 5V confirmed off and a dongle paired: `5V OFF`,
@@ -308,7 +333,7 @@ board awake until 5V is switched on again or the board is reset.
   with any 5V off. The screen goes dark and the board sleeps as usual after that.
   Idle means that for 2 minutes no report or keepalive passed between the
   computer and the YubiKey in either direction (switching 5V on starts the
-  time), with no request being read or waiting for approval, no YubiKey menu job
+  time), with no request being read or waiting for a touch, no YubiKey menu job
   and no dongle in the port. A request the YubiKey stops answering is idle too.
   **Typing a PIN in the browser for over 2 minutes fails**: nothing is sent
   meanwhile, so 5V goes off under it. Press the side button and start over.
@@ -329,9 +354,9 @@ board awake until 5V is switched on again or the board is reset.
   see the checklist).
 - Internal memory is tight with WiFi and Bluetooth both up (PSRAM is off). The
   job thread is made at boot, after WiFi has started and before Bluetooth.
-  About 40 KB should then be left with both up, for the USB host's tasks and the
-  rest (worked out, not measured). The log says what is left (`heap at ...`,
-  repeated once WiFi is up, and in each `alive` line).
+  The lowest free measured, with 5V off, is about 28 KB; with 5V on it is not
+  measured. The log says what is left (`heap at ...`, repeated once WiFi is up,
+  and in each `alive` line).
 - A USB host that keeps running but misses a removal is not noticed: the tasks
   still report. The idle limit switches 5V off only once the computer has also
   been quiet for 2 minutes: each request it goes on sending restarts the time,
@@ -466,17 +491,24 @@ key unit that will hold a real YubiKey).
      off 2 minutes after the last sign-in. Leave a YubiKey touch unanswered and
      check that the request ends before 5V goes off. With the dongle in the
      port, 5V stays on until the pairing screen gives up, not the idle time.
-27. Approval on (the default), 5V on, linked: sign in. The question shows the
-    site, `ALLOW` by tap works and 5V stays on. **The YubiKey's touch comes
-    after the tap**: it must not ask for a touch before `ALLOW`.
-28. Deny by tap, by the side button (5V goes off) and by waiting 30 s: each is refused at the computer
-    and the YubiKey does not blink.
-29. Press the side button during a question: 5V goes off and reads 0 V. Repeat with a
-    finger on the screen.
-30. A site that only speaks U2F: register and sign in. The question shows the
-    hash, and works as above.
+27. Approval on (the default), 5V on, linked: sign in. The screen shows the site
+    with `TOUCH YOUR KEY` and `DENY` only, **and is up no later than the YubiKey
+    starts to blink**. Touch the YubiKey: signed in, the screen goes back, 5V
+    stays on.
+28. Deny by tap: the computer is refused at once and the YubiKey stops blinking.
+    Touch it afterwards: nothing happens. Sign in again 5 s later and it works.
+    Repeat with the side button (5V goes off and reads 0 V), and by waiting 30 s.
+    Then touch and tap `DENY` as close together as you can, a few times: the
+    computer is either signed in (`SUCCEEDED`) or refused (`DENIED` or `DONE:
+    UNSENT`), never refused while `SUCCEEDED`.
+29. Press the side button during a question: 5V goes off and reads 0 V. Repeat
+    with a finger on the screen.
+30. A site that only speaks U2F: register and sign in. The screen shows the hash,
+    and touching works as above. Again, tap `DENY`: the YubiKey stops blinking
+    within a few seconds and the screen does not come back while the browser goes
+    on asking.
 31. Menu, `ACTIVITY`: the requests above are listed newest first with the right
-    site and `ALLOWED`, `DENIED` or `TIMED OUT`. Press RESET: the list is empty.
+    site and outcome. Press RESET: the list is empty.
 
 ### F. YubiKey menu
 

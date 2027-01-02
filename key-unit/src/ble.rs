@@ -239,8 +239,10 @@ pub fn hold(held: bool) {
 /// Whether registrations and sign-ins have to be approved. For the control
 /// loop.
 pub fn set_approval(on: bool) {
-    let replies = relay().set_approval(on);
+    let replies = relay().set_approval(on, crate::uptime());
     replies.into_iter().for_each(to_link);
+    // A `CANCEL` may be queued.
+    usb_host::wake();
 }
 
 /// How many links have been lost. For the control loop.
@@ -251,7 +253,11 @@ pub fn link_drops() -> u32 {
 /// Whether the range lock is on, and on which link the dongle is near. For the
 /// control loop.
 pub fn set_range(lock: bool, near_on: Option<u32>) {
-    let replies = relay().set_range(lock, near_on);
+    let replies = relay().set_range(lock, near_on, crate::uptime());
+    if !replies.is_empty() {
+        // A `CANCEL` may be queued.
+        usb_host::wake();
+    }
     replies.into_iter().for_each(to_link);
 }
 
@@ -270,13 +276,24 @@ pub fn take_event() -> Option<Event> {
     relay().take_event()
 }
 
-/// The user's answer. For the control loop.
-pub fn decide(id: u32, allow: bool) {
-    let error = relay().decide(id, allow, crate::uptime());
+/// The request with that `id` is on screen. For the control loop, on every
+/// pass that it shows.
+pub fn shown(id: u32) {
+    let error = relay().shown(id, crate::uptime());
     if let Some(report) = error {
         to_link(report);
     }
-    // An allowed request is now queued for the authenticator.
+    // The request may now be queued for the authenticator.
+    usb_host::wake();
+}
+
+/// The user denies the request with that `id`. For the control loop.
+pub fn deny(id: u32) {
+    let reply = relay().deny(id, crate::uptime());
+    if let Some(report) = reply {
+        to_link(report);
+    }
+    // For the `CANCEL`.
     usb_host::wake();
 }
 
@@ -634,6 +651,8 @@ async fn relay_over(
         let due = relay().poll(crate::uptime());
         if let Some(report) = due {
             to_link(report);
+            // A timeout queues a `CANCEL`.
+            usb_host::wake();
         }
         if !tunnel.is_up() && crate::uptime() >= deadline {
             return Err(Error::Handshake);

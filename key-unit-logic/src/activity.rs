@@ -17,21 +17,27 @@ pub const CAPACITY: usize = 16;
 /// Characters of a site kept: its end, where the domain is.
 pub const SITE_KEPT: usize = 64;
 
-/// How a request ended on the key unit. None of these says what the YubiKey
-/// then did.
+/// How a request ended. Only [`Succeeded`](Self::Succeeded) and
+/// [`Withheld`](Self::Withheld) say that the YubiKey was touched; nothing else
+/// says whether it was.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// The user allowed it to go to the YubiKey.
-    Allowed,
+    /// The YubiKey answered with success.
+    Succeeded,
+    /// The YubiKey answered with an error.
+    Failed,
     Denied,
     /// Nobody answered in time.
     TimedOut,
     /// Turned down without the user: asked just after a denial or a timeout,
-    /// or the dongle went out of range.
+    /// the dongle went out of range, or approval was switched.
     Refused,
     /// It went away unanswered: the computer gave up, or the link or the
     /// YubiKey was lost.
     Cancelled,
+    /// Denied, timed out, refused or given up here, but too late: the YubiKey
+    /// had already done it. The computer did not get the answer.
+    Withheld,
 }
 
 /// One ended request.
@@ -130,7 +136,7 @@ mod tests {
     fn keeps_the_newest_first_up_to_its_size() {
         let mut log = Log::default();
         for i in 0..CAPACITY + 3 {
-            log.record(event(&i.to_string(), Outcome::Allowed), Duration::ZERO);
+            log.record(event(&i.to_string(), Outcome::Succeeded), Duration::ZERO);
         }
         let sites = sites(&log);
         assert_eq!(sites.len(), CAPACITY);
@@ -151,22 +157,22 @@ mod tests {
         assert_eq!(log.entries().len(), 2);
         assert_eq!(log.entries().next().map(|e| e.at), Some(at(49)));
         log.record(event("b.io", Outcome::Refused), at(50));
-        log.record(event("b.io", Outcome::Allowed), at(51));
-        log.record(event("b.io", Outcome::Allowed), at(52));
+        log.record(event("b.io", Outcome::Succeeded), at(51));
+        log.record(event("b.io", Outcome::Succeeded), at(52));
         assert_eq!(log.entries().len(), 5);
     }
 
     #[test]
     fn a_long_site_keeps_its_end() {
         let long = format!("{}.\u{e9}vil.example", "a".repeat(5000));
-        let Name::Domain(kept) = event(&long, Outcome::Allowed).site else {
+        let Name::Domain(kept) = event(&long, Outcome::Succeeded).site else {
             panic!("not a domain");
         };
         assert_eq!(kept.chars().count(), SITE_KEPT);
         assert!(long.ends_with(&kept));
         assert!(kept.capacity() <= 2 * SITE_KEPT);
         assert_eq!(
-            event("a.io", Outcome::Allowed).site,
+            event("a.io", Outcome::Succeeded).site,
             Name::Domain("a.io".into())
         );
     }

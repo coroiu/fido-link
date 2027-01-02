@@ -489,8 +489,12 @@ impl Platform for Board {
         ble::take_event()
     }
 
-    fn decide(&mut self, id: u32, allow: bool) {
-        ble::decide(id, allow);
+    fn shown(&mut self, id: u32) {
+        ble::shown(id);
+    }
+
+    fn deny(&mut self, id: u32) {
+        ble::deny(id);
     }
 
     fn nonce(&mut self) -> [u8; 8] {

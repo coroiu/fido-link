@@ -479,7 +479,7 @@ proptest! {
         let mut dongle = DongleRelay::new();
         dongle.link_up();
         let mut key = KeyRelay::new();
-        key.set_approval(approval_on);
+        key.set_approval(approval_on, Duration::ZERO);
         key.open();
         let mut device = PairingDevice::new();
         let mut store = {
@@ -501,7 +501,11 @@ proptest! {
             }
             key.poll(time);
             if let Some(ask) = key.asking() {
-                key.decide(ask.id, report[63] & 1 == 0, time);
+                if report[63] & 1 == 0 {
+                    key.shown(ask.id, time);
+                } else {
+                    key.deny(ask.id, time);
+                }
             }
             let mut handed = 0;
             while let Some(out) = key.next_to_usb(time) {

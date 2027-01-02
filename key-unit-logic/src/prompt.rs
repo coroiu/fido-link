@@ -1,5 +1,5 @@
-//! The screen that asks the user to allow or deny a registration or sign-in,
-//! drawn on the pixel grid like the menu.
+//! The screen that shows a registration or sign-in while the YubiKey waits for
+//! the touch that allows it, with `DENY`. Drawn on the pixel grid like the menu.
 
 use alloc::format;
 use alloc::string::String;
@@ -11,16 +11,15 @@ use bridge_core::approval::Operation;
 use crate::approval::{Ask, Name, APPROVAL_TIMEOUT};
 use crate::icons::{Icon, SIZE as ICON_SIZE};
 use crate::input::Touch;
-use crate::menu::{centred, SETTLE_TIME};
+use crate::menu::centred;
 use crate::scene::{Frame, Ink};
 use crate::ui::{Gesture, Gestures, TouchButton};
 
-const ALLOW: TouchButton = TouchButton::new(4, 92, 66, 30, Ink::Ok, Ink::Bg);
 const DENY: TouchButton = TouchButton::new(4, 132, 66, 22, Ink::Bad, Ink::Bg);
-/// How long a question that follows another ignores `ALLOW`: long enough to
-/// see that it is not the one that was being answered.
+/// How long a confirmation of the computer's that follows a question ignores a
+/// hold: long enough to see that it is not what was being answered.
 pub(crate) const FOLLOW_ARM: Duration = Duration::from_secs(1);
-/// A question this soon after the last one follows it.
+/// A confirmation this soon after a question follows it.
 pub(crate) const FOLLOWS: Duration = Duration::from_secs(10);
 /// Characters of the site on a line, one fewer than fit so that a line that
 /// goes on can be marked, and lines of it.
@@ -33,63 +32,35 @@ const ICON_GAP: i32 = 2;
 pub(crate) struct Prompt {
     ask: Ask,
     since: Duration,
-    /// How long `ALLOW` does nothing.
-    arm: Duration,
-    /// `ALLOW` counts for a finger that lands now.
-    armed: bool,
-    /// The finger now down landed while armed.
-    landed_armed: bool,
     gestures: Gestures,
-    /// A tap on a button, not yet taken.
-    tapped: Option<bool>,
+    /// A tap on `DENY`, not yet taken.
+    denied: bool,
 }
 
 impl Prompt {
     /// The prompt for what is asked now, keeping the one on screen if that is
-    /// the same question. `last` is when a question was last on screen.
-    pub(crate) fn follow(
-        current: Option<Self>,
-        ask: Option<Ask>,
-        last: Option<Duration>,
-        now: Duration,
-    ) -> Option<Self> {
+    /// the same question.
+    pub(crate) fn follow(current: Option<Self>, ask: Option<Ask>, now: Duration) -> Option<Self> {
         let ask = ask?;
-        let mut prompt = match current {
+        Some(match current {
             Some(prompt) if prompt.ask.id == ask.id => prompt,
             _ => Self {
                 ask,
                 since: now,
-                arm: if last.is_some_and(|at| now.saturating_sub(at) < FOLLOWS) {
-                    FOLLOW_ARM
-                } else {
-                    SETTLE_TIME
-                },
-                armed: false,
-                landed_armed: false,
                 gestures: Gestures::default(),
-                tapped: None,
+                denied: false,
             },
-        };
-        prompt.armed = now.saturating_sub(prompt.since) >= prompt.arm;
-        Some(prompt)
+        })
     }
 
     pub(crate) fn ask(&self) -> &Ask {
         &self.ask
     }
 
-    /// `DENY` counts at once; `ALLOW` only for a finger that landed on an
-    /// armed question.
+    /// `DENY` counts at once, for a finger that landed on this question.
     pub(crate) fn touch(&mut self, touch: Touch) {
-        if matches!(touch, Touch::Down(_)) {
-            self.landed_armed = self.armed;
-        }
         if let Some(Gesture::Tap(at)) = self.gestures.feed(touch) {
-            if ALLOW.hit(at) && self.landed_armed {
-                self.tapped = Some(true);
-            } else if DENY.hit(at) {
-                self.tapped = Some(false);
-            }
+            self.denied |= DENY.hit(at);
         }
     }
 
@@ -97,9 +68,9 @@ impl Prompt {
         self.gestures.cancel();
     }
 
-    /// The question and the answer of a tap since the last call.
-    pub(crate) fn take_tap(&mut self) -> Option<(u32, bool)> {
-        self.tapped.take().map(|allow| (self.ask.id, allow))
+    /// The question, if `DENY` was tapped since the last call.
+    pub(crate) fn take_deny(&mut self) -> Option<u32> {
+        core::mem::take(&mut self.denied).then_some(self.ask.id)
     }
 
     /// Covers the whole frame.
@@ -152,19 +123,10 @@ impl Prompt {
         let left = APPROVAL_TIMEOUT.saturating_sub(now.saturating_sub(self.since));
         let width = (left.as_millis() * 66 / APPROVAL_TIMEOUT.as_millis()) as i32;
         frame.rect(4, 85, width, 2, Ink::Metal);
-        let pressed = self.gestures.pressed();
-        // Dim until it counts.
-        let allow = if self.armed {
-            ALLOW
-        } else {
-            TouchButton {
-                fill: Ink::Dark,
-                ink: Ink::Metal,
-                ..ALLOW
-            }
-        };
-        allow.draw(frame, "ALLOW", pressed);
-        DENY.draw(frame, "DENY", pressed);
+        // Allowing is not done here.
+        centred(frame, "TOUCH YOUR KEY", 100, Ink::Ok, 1);
+        centred(frame, "TO ALLOW", 108, Ink::Ok, 1);
+        DENY.draw(frame, "DENY", self.gestures.pressed());
     }
 }
 
@@ -199,7 +161,6 @@ mod tests {
 
     use super::*;
 
-    const ALLOW_AT: Point = Point::new(111, 320);
     const DENY_AT: Point = Point::new(111, 430);
 
     fn ask(id: u32) -> Ask {
@@ -214,53 +175,33 @@ mod tests {
         Duration::from_millis(millis)
     }
 
-    fn tap(prompt: &mut Prompt, at: Point) -> Option<(u32, bool)> {
+    fn tap(prompt: &mut Prompt, at: Point) -> Option<u32> {
         prompt.touch(Touch::Down(at));
         prompt.touch(Touch::Up(at));
-        prompt.take_tap()
+        prompt.take_deny()
     }
 
-    fn follow(prompt: Option<Prompt>, id: u32, last: Option<u64>, now: u64) -> Prompt {
-        Prompt::follow(prompt, Some(ask(id)), last.map(ms), ms(now)).unwrap()
+    fn follow(prompt: Option<Prompt>, id: u32) -> Prompt {
+        Prompt::follow(prompt, Some(ask(id)), ms(0)).unwrap()
     }
 
     #[test]
-    fn allow_waits_and_deny_does_not() {
-        let mut prompt = follow(None, 1, None, 0);
-        assert_eq!(tap(&mut prompt, ALLOW_AT), None);
-        assert_eq!(tap(&mut prompt, DENY_AT), Some((1, false)));
-        let mut prompt = follow(Some(prompt), 1, Some(0), 300);
+    fn only_deny_is_there_to_tap() {
+        let mut prompt = follow(None, 1);
+        // Where ALLOW used to be, and the site.
+        assert_eq!(tap(&mut prompt, Point::new(111, 320)), None);
         assert_eq!(tap(&mut prompt, Point::new(111, 60)), None);
-        assert_eq!(tap(&mut prompt, ALLOW_AT), Some((1, true)));
+        assert_eq!(tap(&mut prompt, DENY_AT), Some(1));
+        assert_eq!(prompt.take_deny(), None);
     }
 
     #[test]
-    fn a_question_that_follows_another_arms_later() {
-        for (id, last) in [(2, 500), (3, 100)] {
-            let mut prompt = follow(None, id, Some(last), 500);
-            prompt = follow(Some(prompt), id, Some(1499), 1499);
-            assert_eq!(tap(&mut prompt, ALLOW_AT), None);
-            // Landed too early, lifted after.
-            prompt.touch(Touch::Down(ALLOW_AT));
-            prompt = follow(Some(prompt), id, Some(1500), 1500);
-            prompt.touch(Touch::Up(ALLOW_AT));
-            assert_eq!(prompt.take_tap(), None);
-            assert_eq!(tap(&mut prompt, ALLOW_AT), Some((id, true)));
-        }
-        // Long after the last one, it is a first question again.
-        let prompt = follow(None, 4, Some(0), 10_000);
-        let mut prompt = follow(Some(prompt), 4, Some(10_000), 10_300);
-        assert_eq!(tap(&mut prompt, ALLOW_AT), Some((4, true)));
-    }
-
-    #[test]
-    fn a_finger_down_across_two_questions_answers_neither() {
-        let prompt = follow(None, 1, None, 0);
-        let mut prompt = follow(Some(prompt), 1, Some(0), 400);
-        prompt.touch(Touch::Down(ALLOW_AT));
-        let mut prompt = follow(Some(prompt), 2, Some(400), 500);
-        prompt.touch(Touch::Up(ALLOW_AT));
-        assert_eq!(prompt.take_tap(), None);
+    fn a_finger_down_across_two_questions_denies_neither() {
+        let mut prompt = follow(None, 1);
+        prompt.touch(Touch::Down(DENY_AT));
+        let mut prompt = follow(Some(prompt), 2);
+        prompt.touch(Touch::Up(DENY_AT));
+        assert_eq!(prompt.take_deny(), None);
     }
 
     #[test]
@@ -280,7 +221,7 @@ mod tests {
             site: Name::Domain("a".repeat(SITE_COLUMNS * SITE_LINES)),
             ..ask(1)
         };
-        let prompt = Prompt::follow(None, Some(question), None, ms(0)).unwrap();
+        let prompt = Prompt::follow(None, Some(question), ms(0)).unwrap();
         let mut frame = Frame::new();
         prompt.draw(&mut frame, ms(0));
         let blank = |y: usize| frame.row(y).iter().all(|&ink| ink == Ink::Bg);
@@ -295,7 +236,7 @@ mod tests {
                 site: Name::Domain(site.into()),
                 ..ask(1)
             };
-            let prompt = Prompt::follow(None, Some(question), None, ms(0)).unwrap();
+            let prompt = Prompt::follow(None, Some(question), ms(0)).unwrap();
             let mut frame = Frame::new();
             prompt.draw(&mut frame, ms(0));
             // The marker's column, between the title and the time bar.

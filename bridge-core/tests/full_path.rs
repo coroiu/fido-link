@@ -233,7 +233,7 @@ struct Rig {
     outbox: VecDeque<Report>,
     yubikey: FakeKey,
     tag: u32,
-    /// Every request the computer made, and whether the user has allowed it.
+    /// Every request the computer made, and whether it has been on screen.
     made: Vec<(Kind, Vec<u8>, bool)>,
     /// Successful responses the computer got.
     answered: usize,
@@ -491,14 +491,17 @@ impl Rig {
         let Some(ask) = self.key.asking() else {
             return;
         };
-        if allow {
+        let reply = if allow {
             // Which request is on the screen is not said; all outstanding ones
-            // may have been allowed.
+            // may have been shown.
             for made in &mut self.made {
                 made.2 = true;
             }
-        }
-        if let Some(report) = self.key.decide(ask.id, allow, self.time()) {
+            self.key.shown(ask.id, self.time())
+        } else {
+            self.key.deny(ask.id, self.time())
+        };
+        if let Some(report) = reply {
             self.key_sends(report);
         }
     }
@@ -621,7 +624,7 @@ impl Rig {
             let (kind, _, allowed) = made.expect("the key was given what nobody asked");
             assert!(
                 *kind != Kind::Assert || *allowed,
-                "an unapproved sign-in reached the key"
+                "a sign-in that was never on screen reached the key"
             );
         }
         let mut seen = HashSet::new();

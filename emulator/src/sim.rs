@@ -17,6 +17,7 @@ use bridge_core::companion::{
     decode_answer, Answer, DongleCompanion, FromPage, Inbox, Reports as CompanionReports,
     Wifi as Network,
 };
+use bridge_core::ctap2::Status;
 use bridge_core::ctap2::{Client, HidTransport};
 use bridge_core::ctaphid::{
     error_packet, keepalive_packet, Capabilities, Command, ErrorCode, Fragmenter, InitResponse,
@@ -180,6 +181,9 @@ pub struct World {
     pub key_waits: bool,
     /// The YubiKey has been touched; used up by the next request that waits.
     pub key_touched: bool,
+    /// The touch came just before a `CANCEL`: the fake YubiKey signs all the
+    /// same.
+    pub signs_first: bool,
     /// The 5V boost does not come up.
     pub boost_fault: bool,
     /// The PMU does not answer.
@@ -294,8 +298,9 @@ impl Default for World {
             card: fake_card(),
             unix_start: Some(UNIX_START),
             cbor_mute: false,
-            key_waits: false,
+            key_waits: true,
             key_touched: false,
+            signs_first: false,
             boost_fault: false,
             i2c_dead: false,
             adc_fault: false,
@@ -907,7 +912,7 @@ impl Platform for Board {
     }
 
     fn relay_approval(&mut self, on: bool) {
-        let replies = self.relay.set_approval(on);
+        let replies = self.relay.set_approval(on, self.now());
         self.computer_gets(replies);
     }
 
@@ -916,7 +921,7 @@ impl Platform for Board {
     }
 
     fn relay_range(&mut self, lock: bool, near_on: Option<u32>) {
-        let replies = self.relay.set_range(lock, near_on);
+        let replies = self.relay.set_range(lock, near_on, self.now());
         self.computer_gets(replies);
     }
 
@@ -932,8 +937,13 @@ impl Platform for Board {
         self.relay.take_event()
     }
 
-    fn decide(&mut self, id: u32, allow: bool) {
-        let reply = self.relay.decide(id, allow, self.now());
+    fn shown(&mut self, id: u32) {
+        let error = self.relay.shown(id, self.now());
+        self.computer_gets(error);
+    }
+
+    fn deny(&mut self, id: u32) {
+        let reply = self.relay.deny(id, self.now());
         self.computer_gets(reply);
     }
 
@@ -1252,6 +1262,18 @@ impl Board {
             Ok(message) => message?,
             Err(e) => return Some(error_packet(e.cid, e.code)),
         };
+        if message.command == Command::CANCEL {
+            if lock(&self.world).signs_first {
+                lock(&self.world).key_touched = true;
+                return None;
+            }
+            // Only a request that waits for a touch can still be stopped.
+            let (cid, _) = self.awaiting_touch.filter(|(c, _)| *c == message.cid)?;
+            self.awaiting_touch = None;
+            return Fragmenter::new(cid, Command::CBOR, &[Status::KEEPALIVE_CANCEL.0])
+                .ok()?
+                .next();
+        }
         if message.command == Command::CBOR {
             let asks = matches!(bridge_core::approval::ctap2(message.data), Class::Ask(..));
             if asks && lock(&self.world).key_waits {

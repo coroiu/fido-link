@@ -178,7 +178,7 @@ pub trait Platform {
     /// ([`KeyRelay::hold`](crate::relay::KeyRelay::hold)) or lets them through
     /// again. Held from before a job's 5V is switched on until it is off again.
     fn relay_hold(&mut self, held: bool);
-    /// Whether the relay has the user approve registrations and sign-ins
+    /// Whether the relay has registrations and sign-ins shown here
     /// ([`KeyRelay::set_approval`](crate::relay::KeyRelay::set_approval)).
     fn relay_approval(&mut self, on: bool);
     /// How many links to the dongle have been lost
@@ -196,8 +196,13 @@ pub trait Platform {
     /// How the oldest ended request not yet taken came out
     /// ([`KeyRelay::take_event`](crate::relay::KeyRelay::take_event)).
     fn take_event(&mut self) -> Option<Activity>;
-    /// The user's answer to the request with that `id`, without blocking.
-    fn decide(&mut self, id: u32, allow: bool);
+    /// The screen shows the request with that `id`: it may go to the
+    /// authenticator ([`KeyRelay::shown`](crate::relay::KeyRelay::shown)).
+    /// Without blocking.
+    fn shown(&mut self, id: u32);
+    /// The user denies the request with that `id`
+    /// ([`KeyRelay::deny`](crate::relay::KeyRelay::deny)), without blocking.
+    fn deny(&mut self, id: u32);
     /// Random bytes to tell our replies from others. Not for keys.
     fn nonce(&mut self) -> [u8; 8];
     /// Random bytes for keys, or an error while none can be made.
@@ -554,7 +559,7 @@ impl App {
     /// A touch on the screen. A tap opens the menu; like the demo, it is only
     /// there while 5V is confirmed off, and it does not cover a warning. A
     /// contact that starts on a dark screen only lights it. While a request
-    /// waits for approval, a tap answers it, and while the computer asks for a
+    /// is on screen, a tap on `DENY` denies it, and while the computer asks for a
     /// change, a held finger or a tap on `DENY`.
     pub fn touch(&mut self, touch: Touch) {
         self.touched = true;
@@ -738,8 +743,8 @@ impl App {
         }
         // Before the tap below: no answer counts once out of range.
         self.follow_range(board, link_drops, link, now);
-        if let Some((id, allow)) = self.prompt.as_mut().and_then(Prompt::take_tap) {
-            board.decide(id, allow);
+        if let Some(id) = self.prompt.as_mut().and_then(Prompt::take_deny) {
+            board.deny(id);
         }
         // Before the menu's commands, so that forgetting wipes these too.
         while let Some(event) = board.take_event() {
@@ -772,11 +777,10 @@ impl App {
         // No switching on while the last switch-off is unconfirmed, or with a
         // reboot due.
         let action = match self.reboot {
-            // Only the touchscreen allows. The side button denies, and still
-            // switches 5V off.
+            // The side button denies, and still switches 5V off.
             None if self.prompt.is_some() && clicked => {
                 if let Some(prompt) = self.prompt.as_ref() {
-                    board.decide(prompt.ask().id, false);
+                    board.deny(prompt.ask().id);
                 }
                 Some(Action::PowerOff)
             }
@@ -985,7 +989,7 @@ impl App {
         } else {
             None
         };
-        self.prompt = Prompt::follow(self.prompt.take(), ask, self.asked_at, now);
+        self.prompt = Prompt::follow(self.prompt.take(), ask, now);
         if self.prompt.is_some() {
             self.asked_at = Some(now);
         }
@@ -1062,6 +1066,9 @@ impl App {
         let mut live = None;
         if let Some(prompt) = &self.prompt {
             screen.show_frame(|frame| prompt.draw(frame, now));
+            // Only now, so that the authenticator never asks for a touch that
+            // the screen does not explain.
+            board.shown(prompt.ask().id);
         } else if let Some(question) = &self.companion.question {
             screen.show_frame(|frame| question.draw(frame, now));
         } else if self.menu.title().is_some() {
