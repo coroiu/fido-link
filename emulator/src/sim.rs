@@ -440,7 +440,11 @@ impl World {
         match register {
             // VBUS_STAT 7 is OTG, 1 a computer; bit 2 is power good.
             REG_STATUS if self.boosting() => 7 << 5,
-            REG_STATUS if self.cable => (1 << 5) | (1 << 2),
+            REG_STATUS if self.cable => {
+                // Fast charge, or done with a full cell.
+                let charge = if self.battery_mv < 4200 { 2 } else { 3 };
+                (1 << 5) | (charge << 3) | (1 << 2)
+            }
             REG_STATUS => 0,
             REG_FAULT if self.five_volts() && self.boost_fault => 1 << 6,
             REG_FAULT => 0,
@@ -1574,6 +1578,22 @@ impl Sim {
 
     pub fn menu_title(&self) -> Option<&'static str> {
         self.app.menu_title()
+    }
+
+    /// What the status bar says, showing or not.
+    pub fn bar(&self) -> String {
+        let Some(bar) = self.screen.bar() else {
+            return String::new();
+        };
+        let on = |on| if on { "on" } else { "off" };
+        let battery = bar.battery.map_or_else(|| "?".into(), |p| p.to_string());
+        format!(
+            "battery={battery} low={} charging={} dongle={:?} dev={}",
+            on(bar.low_battery),
+            on(bar.charging),
+            bar.dongle,
+            on(bar.dev_mode),
+        )
     }
 
     pub fn showing_art(&self) -> bool {

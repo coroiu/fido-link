@@ -6,6 +6,7 @@ use std::fs::{self, File};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 
+use key_unit_logic::bar::{Bar, Dongle};
 use key_unit_logic::scene::{Frame, Scene, HEIGHT, SCALE, WIDTH};
 
 /// Scene, tick and file name.
@@ -41,6 +42,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut frame = Frame::new();
     for (i, (scene, tick, name)) in SHOTS.into_iter().enumerate() {
         frame.render(scene, tick);
+        Bar {
+            battery: Some(80),
+            low_battery: false,
+            charging: true,
+            dongle: Dongle::Up,
+            dev_mode: true,
+        }
+        .draw(&mut frame);
         let pixels = scaled(&frame);
         let path = directory.join(format!("{name}.png"));
         write_png(&path, PANEL_WIDTH, &pixels)?;

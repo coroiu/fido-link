@@ -22,7 +22,8 @@ use log::{error, info, warn};
 use crate::activity::{Event as Activity, Log};
 use crate::approval::Ask;
 use crate::auto_brightness::{AutoBrightness, READ_PERIOD};
-use crate::battery::LowBattery;
+use crate::bar::{Bar, Dongle};
+use crate::battery::{LowBattery, NO_READING_MV};
 use crate::companion::{
     rule, Change, Companion, Decided, Question, Rule, QUESTION_PAUSE, REPORTS_PER_PASS,
     STORE_PERIOD,
@@ -420,6 +421,8 @@ pub struct App {
     /// Millivolts, from the last health check.
     battery_mv: Option<u16>,
     low_battery: LowBattery,
+    /// From the last health check.
+    charging: bool,
     link: Link,
     /// Developer mode's, while on the network.
     address: Option<Ipv4Addr>,
@@ -529,6 +532,7 @@ impl App {
             paired: None,
             battery_mv: None,
             low_battery: LowBattery::default(),
+            charging: false,
             link: Link::default(),
             address: None,
             version: "",
@@ -664,6 +668,29 @@ impl App {
             last_error: self.last_error,
             version: self.version,
             codes: self.codes,
+        }
+    }
+
+    /// What the status bar shows.
+    fn bar(&self) -> Bar {
+        let dongle = if self.paired != Some(true) {
+            Dongle::Unpaired
+        } else if !matches!(self.link, Link::Up { .. }) {
+            Dongle::Down
+        } else if self.out_of_range {
+            Dongle::OutOfRange
+        } else {
+            Dongle::Up
+        };
+        Bar {
+            battery: self
+                .battery_mv
+                .filter(|&mv| mv >= NO_READING_MV)
+                .map(battery_percent),
+            low_battery: self.low_battery.is_low(),
+            charging: self.charging,
+            dongle,
+            dev_mode: self.dev_mode,
         }
     }
 
@@ -934,6 +961,7 @@ impl App {
                 self.last_input = now;
             }
             screen.set_low_battery(self.low_battery.is_low());
+            self.charging = pmu.charging().unwrap_or(false);
             let failed_before = core::mem::replace(&mut self.read_failed, read.is_err());
             match read {
                 Ok(mv) if self.low_battery.is_low() => {
@@ -1063,6 +1091,7 @@ impl App {
                 }),
         }
         .filter(|_| !warning && self.reboot.is_none());
+        screen.set_bar(self.bar());
         let mut live = None;
         if let Some(prompt) = &self.prompt {
             screen.show_frame(|frame| prompt.draw(frame, now));

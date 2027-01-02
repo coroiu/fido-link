@@ -10,7 +10,7 @@ pub const RECOVERED_MV: u16 = 3700;
 const STREAK: u8 = 3;
 /// Below this there was no conversion (the ADC reads 2304 mV then): a cell
 /// that low could not run the board.
-const NO_READING_MV: u16 = 2500;
+pub(crate) const NO_READING_MV: u16 = 2500;
 
 #[derive(Debug, Default)]
 pub struct LowBattery {

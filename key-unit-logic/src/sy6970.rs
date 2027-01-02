@@ -41,6 +41,8 @@ const TIMERS_WATCHDOG: u8 = 0b0011_0000;
 /// 40 s, the shortest setting.
 const TIMERS_WATCHDOG_40S: u8 = 0b0001_0000;
 const STATUS_POWER_GOOD: u8 = 1 << 2;
+/// `CHRG_STAT`: 1 is precharge, 2 fast charge, 3 done.
+const STATUS_CHARGE_SHIFT: u8 = 3;
 const FAULT_BOOST: u8 = 1 << 6;
 const VBUS_GOOD: u8 = 1 << 7;
 const BUS_NO_INPUT: u8 = 0;
@@ -358,6 +360,12 @@ impl<I: I2c, D: DelayNs> Sy6970<I, D> {
             vbus_good: vbus & VBUS_GOOD != 0,
             vbus_mv: 2600 + 100 * u16::from(vbus & 0x7F),
         })
+    }
+
+    /// Whether the cell is taking charge; not once it is full.
+    pub fn charging(&mut self) -> Result<bool, Error<I::Error>> {
+        let state = (self.read(REG_STATUS)? >> STATUS_CHARGE_SHIFT) & 0b11;
+        Ok(state == 1 || state == 2)
     }
 
     pub fn battery_mv(&mut self) -> Result<u16, Error<I::Error>> {

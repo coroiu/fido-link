@@ -82,7 +82,7 @@ impl Prompt {
             Operation::SignIn => "SIGN IN?",
             Operation::Reset => "RESET?",
         };
-        centred(frame, title, 5, Ink::Gold, 2);
+        centred(frame, title, 8, Ink::Gold, 2);
         let (lines, ink) = match &self.ask.site {
             Name::Domain(id) => (site_lines(id), Ink::Text),
             Name::Hash([a, b, c, d]) => (
