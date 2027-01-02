@@ -16,6 +16,22 @@ CONFIG_ESP_TASK_WDT_INIT=y
 CONFIG_ESP_TASK_WDT_PANIC=y
 # Longer than the slowest step, switching 5V on (about 5 s).
 CONFIG_ESP_TASK_WDT_TIMEOUT_S=10
+# The 8 MB octal PSRAM of the ESP32-S3R8 (it takes GPIO33-37). All set up by the
+# app, so an update over WiFi brings it: the bootloader stays as it is.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_40M=y
+# `malloc`, and so everything Rust allocates, stays internal: keys, PINs and
+# tokens never reach PSRAM. Enforced in src/psram.rs.
+CONFIG_SPIRAM_USE_CAPS_ALLOC=y
+# PSRAM that does not answer must not stop the boot, and a failed memory test
+# would: it aborts.
+CONFIG_SPIRAM_IGNORE_NOTFOUND=y
+CONFIG_SPIRAM_MEMTEST=n
+# What may live there: WiFi and lwIP (falling back to internal memory) and the
+# NimBLE host (no fallback: without PSRAM the link is not started).
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
 # BLE to the dongle (NimBLE).
 CONFIG_BT_ENABLED=y
 CONFIG_BT_BLE_ENABLED=y

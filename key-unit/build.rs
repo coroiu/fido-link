@@ -6,6 +6,16 @@ fn main() {
     revision();
     // Set by ESP-IDF's configuration when Bluetooth is built in.
     println!("cargo::rustc-check-cfg=cfg(esp_idf_bt_enabled)");
+    // Checked by src/psram.rs; each is set only if the option is.
+    for option in [
+        "spiram_use_caps_alloc",
+        "spiram_use_malloc",
+        "spiram_allow_bss_seg_external_memory",
+        "nvs_allocate_cache_in_spiram",
+        "mbedtls_internal_mem_alloc",
+    ] {
+        println!("cargo::rustc-check-cfg=cfg(esp_idf_{option})");
+    }
     embuild::espidf::sysenv::output();
 }
 

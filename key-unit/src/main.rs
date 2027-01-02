@@ -10,6 +10,7 @@ mod i2c_bus;
 mod manage;
 mod ota;
 mod pairing_store;
+mod psram;
 mod session;
 mod sleep;
 mod stack;
@@ -198,6 +199,11 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
 
     // With the display's DMA buffer taken.
     stack::log_heap("boot");
+    let psram = psram::present();
+    if !psram {
+        error!("PSRAM not found: the link to the dongle is off");
+        screen.set(Line::Detail, "No PSRAM: dongle link off");
+    }
 
     // Developer mode carries only logs and updates, so its failure is not
     // fatal. A new image that cannot start it is rolled back.
@@ -216,6 +222,9 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
     if let Some(nvs) = nvs.clone() {
         trial_note::init(nvs, running.trial);
         trial_note::report();
+        if !psram {
+            trial_note::failed("PSRAM not found");
+        }
     }
     let settings = nvs.clone().and_then(|nvs| {
         EspDefaultNvs::new(nvs, SETTINGS, true)
@@ -297,9 +306,12 @@ fn run(running: ota::Running) -> Result<(), Box<dyn Error>> {
         .ok();
     stack::log_heap("after job thread");
 
-    // Not fatal: the key unit's own functions work without the radio.
-    if let Err(e) = ble::start() {
-        error!("BLE task not started: {e}");
+    // Not fatal: the key unit's own functions work without the radio. NimBLE
+    // allocates in PSRAM and panics without it.
+    if psram {
+        if let Err(e) = ble::start() {
+            error!("BLE task not started: {e}");
+        }
     }
 
     // The side button's two ends on GPIO12 and GPIO16, developer mode on BOOT,
@@ -632,6 +644,10 @@ impl Platform for Board {
     }
 
     fn keep_image(&mut self) -> Result<(), String> {
+        // Left unconfirmed, the image gives way to the previous one.
+        if !psram::present() {
+            return Err("PSRAM not found".into());
+        }
         ota::confirm().map_err(|e| e.to_string())?;
         CONFIRMED.store(true, Ordering::Relaxed);
         trial_note::clear();
